@@ -1,0 +1,32 @@
+# FastAPI + Server
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.18
+
+# Database
+sqlalchemy[asyncio]==2.0.36
+asyncpg==0.30.0
+alembic==1.14.0
+
+# Redis
+redis[hiredis]==5.2.1
+
+# Telegram
+telethon==1.38.1
+aiogram==3.16.0
+
+# Scheduler
+apscheduler==3.11.0
+
+# Config & Security
+pydantic==2.10.3
+pydantic-settings==2.7.0
+python-dotenv==1.0.1
+cryptography==44.0.0
+pyjwt==2.10.1
+
+# Logging
+loguru==0.7.3
+
+# HTTP (for proxy support)
+httpx==0.28.1

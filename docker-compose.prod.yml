@@ -1,0 +1,22 @@
+services:
+  app:
+    ports:
+      - "13000:8000"
+    # 生产环境使用镜像内代码，避免宿主机源码挂载带来的热更新和权限问题。
+    volumes:
+      - sessions_data:/app/sessions
+
+  web:
+    ports:
+      - "18080:3000"
+
+  postgres:
+    # 生产默认不直接暴露数据库端口到公网；需要临时维护时再手动映射。
+    ports: []
+
+  redis:
+    # 生产默认不直接暴露 Redis 端口到公网；需要临时维护时再手动映射。
+    ports: []
+
+volumes:
+  sessions_data:

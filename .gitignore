@@ -1,0 +1,53 @@
+# =========================
+# 敏感配置
+# =========================
+.env
+.env.*
+!.env.example
+
+# =========================
+# AI / 代理协作文件
+# =========================
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.agents/
+.claude/
+.codex/
+.trellis/
+
+# =========================
+# Python 运行产物
+# =========================
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# =========================
+# Node / 前端构建产物
+# =========================
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# =========================
+# 运行时数据
+# =========================
+logs/
+sessions/
+*.log
+*.pid
+*.session
+*.session-journal
+
+# =========================
+# IDE / 系统文件
+# =========================
+.DS_Store
+.idea/
+.vscode/
