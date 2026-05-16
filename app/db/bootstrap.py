@@ -6,6 +6,7 @@ from app.db.session import async_session_factory, engine
 from app.models.account import Account, AccountType
 from app.services.account_service import AccountService
 from app.services.admin_user_service import AdminUserService
+from app.services.system_setting_service import SystemSettingService
 
 settings = get_settings()
 
@@ -114,6 +115,8 @@ async def prepare_database() -> None:
         await _backfill_account_api_credentials(db)
         await _backfill_bot_token_account(db, bootstrap_user.id if bootstrap_user else None)
         await AccountService.encrypt_existing_secrets(db)
+        # 系统配置采用键值表存储，启动时补齐默认值，避免页面和执行器读取到空配置。
+        await SystemSettingService.ensure_defaults(db)
         if bootstrap_user:
             await AdminUserService.backfill_owned_resources(db, bootstrap_user.id)
         await db.commit()

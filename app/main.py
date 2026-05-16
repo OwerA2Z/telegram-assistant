@@ -27,6 +27,7 @@ from app.api.tasks import router as tasks_router
 from app.api.auth import router as auth_router
 from app.api.logs import router as logs_router
 from app.api.bot_replies import router as bot_replies_router
+from app.api.system_settings import router as system_settings_router
 
 settings = get_settings()
 
@@ -81,6 +82,7 @@ app.include_router(groups_router)
 app.include_router(tasks_router)
 app.include_router(logs_router)
 app.include_router(bot_replies_router)
+app.include_router(system_settings_router)
 
 # Auth middleware — protect all /api routes except auth/login
 @app.middleware("http")

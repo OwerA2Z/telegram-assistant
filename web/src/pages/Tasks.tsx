@@ -375,6 +375,9 @@ export function Tasks() {
       <div style={{ marginBottom: 12, color: "#666" }}>
         一个任务可配置多条消息。每次任务触发后，会先等待任务级随机延迟，再按消息顺序全部发完；每条消息发完后，再按该消息配置的间隔等待下一条。
       </div>
+      <div style={{ marginBottom: 12, color: "#666" }}>
+        任务列表中的“下次发送窗口”只表示调度触发时间叠加任务级随机延迟，不包含同账号排队带来的额外等待；若同一账号下还有前序任务，实际执行时间可能更晚。
+      </div>
       <Button
         type="primary"
         icon={<PlusOutlined />}

@@ -10,6 +10,7 @@ import {
   FileTextOutlined,
   SafetyCertificateOutlined,
   AuditOutlined,
+  SettingOutlined,
 } from "@ant-design/icons";
 
 const { Sider, Content, Header } = Layout;
@@ -23,6 +24,7 @@ const menuItems = [
   { key: "/logs", icon: <FileTextOutlined />, label: "发送日志" },
   { key: "/account-secret-audit-logs", icon: <AuditOutlined />, label: "密钥审计日志" },
   { key: "/admin-users", icon: <SafetyCertificateOutlined />, label: "管理员管理" },
+  { key: "/system-settings", icon: <SettingOutlined />, label: "系统设置" },
 ];
 
 export function AppLayout() {

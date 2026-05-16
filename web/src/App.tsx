@@ -12,6 +12,7 @@ import { Logs } from "./pages/Logs";
 import { Login } from "./pages/Login";
 import { AdminUsers } from "./pages/AdminUsers";
 import { AccountSecretAuditLogs } from "./pages/AccountSecretAuditLogs";
+import { SystemSettings } from "./pages/SystemSettings";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { isAuthenticated } = useAuth();
@@ -46,6 +47,7 @@ function AppRoutes() {
         <Route path="/logs" element={<Logs />} />
         <Route path="/account-secret-audit-logs" element={<AccountSecretAuditLogs />} />
         <Route path="/admin-users" element={<AdminUsers />} />
+        <Route path="/system-settings" element={<SystemSettings />} />
       </Route>
       <Route path="*" element={<Navigate to="/dashboard" replace />} />
     </Routes>
