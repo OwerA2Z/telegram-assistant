@@ -41,12 +41,147 @@ def _ensure_columns(sync_conn) -> None:
         sync_conn.execute(text("ALTER TABLE groups DROP CONSTRAINT groups_chat_id_key"))
 
 
+def _ensure_queue_columns(sync_conn) -> None:
+    """补齐发布窗口中可能已经创建但字段不完整的队列表，保持启动迁移幂等。"""
+    inspector = inspect(sync_conn)
+    table_columns = {
+        table_name: {column["name"] for column in inspector.get_columns(table_name)}
+        for table_name in inspector.get_table_names()
+    }
+
+    if "system_settings" in table_columns:
+        system_setting_columns = {
+            "value": "TEXT NOT NULL DEFAULT ''",
+            "description": "TEXT NOT NULL DEFAULT ''",
+            "created_at": "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "updated_at": "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
+        }
+        for name, definition in system_setting_columns.items():
+            if name not in table_columns["system_settings"]:
+                sync_conn.execute(
+                    text(f"ALTER TABLE system_settings ADD COLUMN {name} {definition}")
+                )
+
+    if "task_queue_items" in table_columns:
+        queue_columns = {
+            "task_id": "INTEGER",
+            "owner_user_id": "INTEGER",
+            "account_id": "INTEGER",
+            "group_id": "INTEGER",
+            "message_content": "TEXT NOT NULL DEFAULT ''",
+            "messages_json": "TEXT NOT NULL DEFAULT '[]'",
+            "random_delay_min": "DOUBLE PRECISION NOT NULL DEFAULT 0",
+            "random_delay_max": "DOUBLE PRECISION NOT NULL DEFAULT 0",
+            "max_retries": "INTEGER NOT NULL DEFAULT 0",
+            "end_time": "TIMESTAMPTZ",
+            "status": "VARCHAR(20) NOT NULL DEFAULT 'pending'",
+            "available_at": "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "attempts": "INTEGER NOT NULL DEFAULT 0",
+            "max_attempts": "INTEGER NOT NULL DEFAULT 1",
+            "execution_token": "VARCHAR(100)",
+            "last_error": "TEXT",
+            "started_at": "TIMESTAMPTZ",
+            "heartbeat_at": "TIMESTAMPTZ",
+            "completed_at": "TIMESTAMPTZ",
+            "created_at": "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "updated_at": "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
+        }
+        for name, definition in queue_columns.items():
+            if name not in table_columns["task_queue_items"]:
+                sync_conn.execute(
+                    text(f"ALTER TABLE task_queue_items ADD COLUMN {name} {definition}")
+                )
+
+        # 老版本若先手工创建表，create_all 不会补外键和索引；先检查约束名称再新增。
+        # 旧队列可能保留已删除资源的 ID，先置空孤儿关联，避免新增外键时阻断服务启动。
+        for column_name, table_name in {
+            "task_id": "tasks",
+            "owner_user_id": "admin_users",
+            "account_id": "accounts",
+            "group_id": "groups",
+        }.items():
+            if table_name in table_columns:
+                sync_conn.execute(
+                    text(
+                        f"UPDATE task_queue_items queue_item "
+                        f"SET {column_name} = NULL "
+                        f"WHERE {column_name} IS NOT NULL "
+                        f"AND NOT EXISTS ("
+                        f"SELECT 1 FROM {table_name} parent "
+                        f"WHERE parent.id = queue_item.{column_name})"
+                    )
+                )
+        foreign_keys = {
+            foreign_key["name"]
+            for foreign_key in inspector.get_foreign_keys("task_queue_items")
+            if foreign_key.get("name")
+        }
+        for constraint_name, definition in {
+            "task_queue_items_task_id_fkey":
+            "FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE SET NULL",
+            "task_queue_items_owner_user_id_fkey":
+            "FOREIGN KEY (owner_user_id) REFERENCES admin_users(id) ON DELETE SET NULL",
+            "task_queue_items_account_id_fkey":
+            "FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE SET NULL",
+            "task_queue_items_group_id_fkey":
+            "FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE SET NULL",
+        }.items():
+            if constraint_name not in foreign_keys:
+                sync_conn.execute(
+                    text(
+                        f"ALTER TABLE task_queue_items ADD CONSTRAINT {constraint_name} "
+                        f"{definition}"
+                    )
+                )
+        for index_name, expression in {
+            "ix_task_queue_items_account_status": "account_id, status",
+            "ix_task_queue_items_available": "status, available_at",
+            "ix_task_queue_items_owner_created": "owner_user_id, created_at",
+        }.items():
+            sync_conn.execute(
+                text(
+                    f"CREATE INDEX IF NOT EXISTS {index_name} "
+                    f"ON task_queue_items ({expression})"
+                )
+            )
+
+        # 上一版队列没有保存任务内容；只对快照为空的历史记录回填，避免覆盖新版本已固定的执行实例。
+        table_names = set(inspector.get_table_names())
+        if {"tasks", "task_messages"}.issubset(table_names):
+            sync_conn.execute(
+                text(
+                    "UPDATE task_queue_items AS queue_item "
+                    "SET message_content = COALESCE(task.message_content, ''), "
+                    "    messages_json = COALESCE(("
+                    "        SELECT (json_agg(json_build_object("
+                    "            'content', message.content, "
+                    "            'delay_after_min', message.delay_after_min, "
+                    "            'delay_after_max', message.delay_after_max"
+                    "        ) ORDER BY message.sort_order) "
+                    "        FILTER (WHERE message.content <> ''))::text "
+                    "        FROM task_messages AS message "
+                    "        WHERE message.task_id = task.id"
+                    "    ), '[]'), "
+                    "    random_delay_min = COALESCE(task.random_delay_min, 0), "
+                    "    random_delay_max = COALESCE(task.random_delay_max, 0), "
+                    "    max_retries = COALESCE(task.max_retries, 0), "
+                    "    max_attempts = 1, "
+                    "    end_time = task.end_time "
+                    "FROM tasks AS task "
+                    "WHERE queue_item.task_id = task.id "
+                    "AND queue_item.messages_json = '[]' "
+                    "AND queue_item.message_content = ''"
+                )
+            )
+
+
 async def prepare_database() -> None:
     # 每次启动都做一次轻量自检，确保新增表和关键列能自动补齐。
     register_models()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_ensure_columns)
+        await conn.run_sync(_ensure_queue_columns)
 
     async with async_session_factory() as db:
         bootstrap_user = await AdminUserService.ensure_bootstrap_admin(

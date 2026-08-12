@@ -2,7 +2,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Optional
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -39,6 +39,15 @@ class TaskQueueItem(Base, TimestampMixin):
     group_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("groups.id", ondelete="SET NULL"), nullable=True
     )
+    # 队列实例保存触发时的任务内容，避免后台修改任务后改变已经排队的执行实例。
+    message_content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    messages_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    random_delay_min: Mapped[float] = mapped_column(Float, default=0, nullable=False)
+    random_delay_max: Mapped[float] = mapped_column(Float, default=0, nullable=False)
+    max_retries: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    end_time: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     status: Mapped[str] = mapped_column(
         String(20), default=TaskQueueStatus.PENDING, nullable=False, index=True
     )
@@ -46,7 +55,9 @@ class TaskQueueItem(Base, TimestampMixin):
         DateTime(timezone=True), nullable=False, index=True
     )
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # 每次领取生成独立令牌，防止租约失效后的旧 worker 覆盖新状态。
+    execution_token: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     started_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True

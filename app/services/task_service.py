@@ -231,6 +231,7 @@ class TaskService:
 
         if was_active and not new_active:
             await remove_task_job(task.id)
+            await TaskQueueService.cancel_pending_for_task(db, task.id)
         elif not was_active and new_active:
             await add_task_job(task)
         elif new_active:

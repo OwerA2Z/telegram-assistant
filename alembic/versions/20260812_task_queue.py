@@ -34,6 +34,19 @@ def upgrade() -> None:
             sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
             sa.PrimaryKeyConstraint("key"),
         )
+    else:
+        existing_columns = {
+            column["name"] for column in inspect(bind).get_columns("system_settings")
+        }
+        missing_columns = {
+            "value": sa.Column("value", sa.Text(), nullable=False, server_default=""),
+            "description": sa.Column("description", sa.Text(), nullable=False, server_default=""),
+            "created_at": sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+            "updated_at": sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        }
+        for name, column in missing_columns.items():
+            if name not in existing_columns:
+                op.add_column("system_settings", column)
 
     if "task_queue_items" not in tables:
         op.create_table(
@@ -43,10 +56,17 @@ def upgrade() -> None:
             sa.Column("owner_user_id", sa.Integer(), nullable=True),
             sa.Column("account_id", sa.Integer(), nullable=True),
             sa.Column("group_id", sa.Integer(), nullable=True),
+            sa.Column("message_content", sa.Text(), nullable=False, server_default=""),
+            sa.Column("messages_json", sa.Text(), nullable=False, server_default="[]"),
+            sa.Column("random_delay_min", sa.Float(), nullable=False, server_default="0"),
+            sa.Column("random_delay_max", sa.Float(), nullable=False, server_default="0"),
+            sa.Column("max_retries", sa.Integer(), nullable=False, server_default="0"),
+            sa.Column("end_time", sa.DateTime(timezone=True), nullable=True),
             sa.Column("status", sa.String(length=20), nullable=False, server_default="pending"),
             sa.Column("available_at", sa.DateTime(timezone=True), nullable=False),
             sa.Column("attempts", sa.Integer(), nullable=False, server_default="0"),
             sa.Column("max_attempts", sa.Integer(), nullable=False, server_default="1"),
+            sa.Column("execution_token", sa.String(length=100), nullable=True),
             sa.Column("last_error", sa.Text(), nullable=True),
             sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
             sa.Column("heartbeat_at", sa.DateTime(timezone=True), nullable=True),
@@ -59,6 +79,106 @@ def upgrade() -> None:
             sa.ForeignKeyConstraint(["task_id"], ["tasks.id"], ondelete="SET NULL"),
             sa.PrimaryKeyConstraint("id"),
         )
+    else:
+        existing_columns = {
+            column["name"] for column in inspect(bind).get_columns("task_queue_items")
+        }
+        # 兼容上一轮只创建了基础队列表的数据库，不能只补快照字段。
+        # 这里与启动自检保持同一组字段，确保直接执行 Alembic 也能完成升级。
+        missing_columns = {
+            "task_id": sa.Column("task_id", sa.Integer(), nullable=True),
+            "owner_user_id": sa.Column("owner_user_id", sa.Integer(), nullable=True),
+            "account_id": sa.Column("account_id", sa.Integer(), nullable=True),
+            "group_id": sa.Column("group_id", sa.Integer(), nullable=True),
+            "message_content": sa.Column("message_content", sa.Text(), nullable=False, server_default=""),
+            "messages_json": sa.Column("messages_json", sa.Text(), nullable=False, server_default="[]"),
+            "random_delay_min": sa.Column("random_delay_min", sa.Float(), nullable=False, server_default="0"),
+            "random_delay_max": sa.Column("random_delay_max", sa.Float(), nullable=False, server_default="0"),
+            "max_retries": sa.Column("max_retries", sa.Integer(), nullable=False, server_default="0"),
+            "end_time": sa.Column("end_time", sa.DateTime(timezone=True), nullable=True),
+            "status": sa.Column("status", sa.String(length=20), nullable=False, server_default="pending"),
+            "available_at": sa.Column("available_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+            "attempts": sa.Column("attempts", sa.Integer(), nullable=False, server_default="0"),
+            "max_attempts": sa.Column("max_attempts", sa.Integer(), nullable=False, server_default="1"),
+            "execution_token": sa.Column("execution_token", sa.String(length=100), nullable=True),
+            "last_error": sa.Column("last_error", sa.Text(), nullable=True),
+            "started_at": sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
+            "heartbeat_at": sa.Column("heartbeat_at", sa.DateTime(timezone=True), nullable=True),
+            "completed_at": sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
+            "created_at": sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+            "updated_at": sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        }
+        for name, column in missing_columns.items():
+            if name not in existing_columns:
+                op.add_column("task_queue_items", column)
+
+        # 上一版队列只保存任务 ID，升级时补齐固定执行快照，避免旧队列变成空任务。
+        # 半成品数据库可能尚未创建任务表，此时跳过回填，不能阻断后续幂等升级。
+        existing_tables = set(inspect(bind).get_table_names())
+        if {"tasks", "task_messages"}.issubset(existing_tables):
+            op.execute(
+                sa.text(
+                    "UPDATE task_queue_items AS queue_item "
+                    "SET message_content = COALESCE(task.message_content, ''), "
+                    "    messages_json = COALESCE(("
+                    "        SELECT (json_agg(json_build_object("
+                    "            'content', message.content, "
+                    "            'delay_after_min', message.delay_after_min, "
+                    "            'delay_after_max', message.delay_after_max"
+                    "        ) ORDER BY message.sort_order) "
+                    "        FILTER (WHERE message.content <> ''))::text "
+                    "        FROM task_messages AS message WHERE message.task_id = task.id"
+                    "    ), '[]'), "
+                    "    random_delay_min = COALESCE(task.random_delay_min, 0), "
+                    "    random_delay_max = COALESCE(task.random_delay_max, 0), "
+                    "    max_retries = COALESCE(task.max_retries, 0), "
+                    "    max_attempts = 1, "
+                    "    end_time = task.end_time "
+                    "FROM tasks AS task "
+                    "WHERE queue_item.task_id = task.id "
+                    "AND queue_item.messages_json = '[]' "
+                    "AND queue_item.message_content = ''"
+                )
+            )
+
+        # 旧队列可能引用已删除资源，先清理孤儿 ID，再补充外键约束。
+        for column_name, table_name in {
+            "task_id": "tasks",
+            "owner_user_id": "admin_users",
+            "account_id": "accounts",
+            "group_id": "groups",
+        }.items():
+            if table_name in existing_tables:
+                op.execute(
+                    sa.text(
+                        f"UPDATE task_queue_items AS queue_item "
+                        f"SET {column_name} = NULL "
+                        f"WHERE {column_name} IS NOT NULL "
+                        f"AND NOT EXISTS (SELECT 1 FROM {table_name} AS parent "
+                        f"WHERE parent.id = queue_item.{column_name})"
+                    )
+                )
+
+        existing_foreign_keys = {
+            foreign_key["name"]
+            for foreign_key in inspect(bind).get_foreign_keys("task_queue_items")
+            if foreign_key.get("name")
+        }
+        for constraint_name, referred_table, column_name in (
+            ("task_queue_items_task_id_fkey", "tasks", "task_id"),
+            ("task_queue_items_owner_user_id_fkey", "admin_users", "owner_user_id"),
+            ("task_queue_items_account_id_fkey", "accounts", "account_id"),
+            ("task_queue_items_group_id_fkey", "groups", "group_id"),
+        ):
+            if constraint_name not in existing_foreign_keys and referred_table in existing_tables:
+                op.create_foreign_key(
+                    constraint_name,
+                    "task_queue_items",
+                    referred_table,
+                    [column_name],
+                    ["id"],
+                    ondelete="SET NULL",
+                )
 
     # 索引采用 IF NOT EXISTS，兼容 create_all 已经先创建索引的发布窗口。
     op.execute("CREATE INDEX IF NOT EXISTS ix_task_queue_items_account_status ON task_queue_items (account_id, status)")
@@ -73,9 +193,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    bind = op.get_bind()
-    inspector = inspect(bind)
-    if "task_queue_items" in inspector.get_table_names():
-        op.drop_table("task_queue_items")
-    if "system_settings" in inspector.get_table_names():
-        op.drop_table("system_settings")
+    # 本 revision 用于兼容没有历史 revision 的存量库，无法判断表是否由本次升级创建。
+    # 保守保留表和数据，避免降级误删已有队列与系统配置。
+    pass
