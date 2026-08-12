@@ -10,6 +10,8 @@ from app.models.admin_user import AdminUser
 from app.schemas.task import (
     TaskCreate,
     TaskExecuteResponse,
+    TaskQueueItemOut,
+    TaskQueueListResponse,
     TaskListResponse,
     TaskTestSendRequest,
     TaskUpdate,
@@ -21,9 +23,47 @@ from app.services.message_log_service import MessageLogService
 from app.services.task_service import TaskService
 from app.models.message_log import LogStatus
 from app.workers.task_executor import task_executor
+from app.services.task_queue_service import TaskQueueService
 from app.utils.response import error_response, success_response
 
 router = APIRouter(prefix="/api/tasks", tags=["Tasks"])
+
+
+@router.get("/queue")
+async def list_task_queue(
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    status: str | None = None,
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    items = await TaskQueueService.get_all(
+        db, current_user.id, skip=skip, limit=limit, status=status
+    )
+    total = await TaskQueueService.count(db, current_user.id, status=status)
+    return success_response(
+        TaskQueueListResponse(
+            items=[
+                TaskQueueItemOut(
+                    id=item.id,
+                    task_id=item.task_id,
+                    task_name=item.task.name if item.task else "已删除任务",
+                    account_id=item.account_id,
+                    group_id=item.group_id,
+                    status=item.status,
+                    available_at=item.available_at,
+                    attempts=item.attempts,
+                    max_attempts=item.max_attempts,
+                    last_error=item.last_error,
+                    started_at=item.started_at,
+                    completed_at=item.completed_at,
+                    created_at=item.created_at,
+                )
+                for item in items
+            ],
+            total=total,
+        ).model_dump()
+    )
 
 
 @router.get("")
@@ -220,12 +260,14 @@ async def run_task_now(
     if not task:
         return error_response("Task not found")
 
-    await task_executor.execute(task, db_factory=async_session_factory)
-    await db.refresh(task)
+    queue_item = await task_executor.enqueue(task.id, db_factory=async_session_factory)
+    if not queue_item:
+        return error_response("Task not found")
     return success_response(
         TaskExecuteResponse(
             success=True,
-            message="任务已触发执行，请到日志页查看结果",
+            message="任务已进入队列，请到任务队列查看执行状态",
             task_id=task.id,
+            queue_id=queue_item.id,
         ).model_dump()
     )

@@ -14,6 +14,7 @@ from app.workers.scheduler import (
     remove_task_job,
     resume_task_job,
 )
+from app.services.task_queue_service import TaskQueueService
 
 
 class TaskService:
@@ -244,6 +245,7 @@ class TaskService:
         if not task:
             return False
         await remove_task_job(task.id)
+        await TaskQueueService.cancel_pending_for_task(db, task.id)
         await db.delete(task)
         await db.flush()
         return True
@@ -259,6 +261,7 @@ class TaskService:
             return None
         task.status = TaskStatus.PAUSED
         await pause_task_job(task.id)
+        await TaskQueueService.cancel_pending_for_task(db, task.id)
         await db.flush()
         return task
 

@@ -6,10 +6,9 @@ import {
   UserOutlined,
   TeamOutlined,
   ClockCircleOutlined,
-  RobotOutlined,
   FileTextOutlined,
   SafetyCertificateOutlined,
-  AuditOutlined,
+  UnorderedListOutlined,
   SettingOutlined,
 } from "@ant-design/icons";
 
@@ -20,9 +19,8 @@ const menuItems = [
   { key: "/accounts", icon: <UserOutlined />, label: "账号管理" },
   { key: "/groups", icon: <TeamOutlined />, label: "群组管理" },
   { key: "/tasks", icon: <ClockCircleOutlined />, label: "任务管理" },
-  { key: "/bot-replies", icon: <RobotOutlined />, label: "Bot 回复规则" },
   { key: "/logs", icon: <FileTextOutlined />, label: "发送日志" },
-  { key: "/account-secret-audit-logs", icon: <AuditOutlined />, label: "密钥审计日志" },
+  { key: "/task-queue", icon: <UnorderedListOutlined />, label: "任务队列" },
   { key: "/admin-users", icon: <SafetyCertificateOutlined />, label: "管理员管理" },
   { key: "/system-settings", icon: <SettingOutlined />, label: "系统设置" },
 ];
@@ -53,7 +51,7 @@ export function AppLayout() {
             overflow: "hidden",
           }}
         >
-          {collapsed ? "TG" : "Telegram Assistant"}
+          {collapsed ? "TG" : "Telegram Auto"}
         </div>
         <Menu
           theme="dark"

@@ -13,7 +13,6 @@ redis[hiredis]==5.2.1
 
 # Telegram
 telethon==1.38.1
-aiogram==3.16.0
 
 # Scheduler
 apscheduler==3.11.0

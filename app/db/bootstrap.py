@@ -1,59 +1,13 @@
-from sqlalchemy import inspect, select, text
+from sqlalchemy import inspect, text
 
 from app.core.config import get_settings
 from app.db.base import Base, register_models
 from app.db.session import async_session_factory, engine
-from app.models.account import Account, AccountType
-from app.services.account_service import AccountService
 from app.services.admin_user_service import AdminUserService
+from app.services.account_service import AccountService
 from app.services.system_setting_service import SystemSettingService
 
 settings = get_settings()
-
-
-async def _backfill_account_api_credentials(db) -> None:
-    # 历史版本把 Telethon API 凭据放在全局 .env，这里只在账号未填写时做一次兜底迁移。
-    legacy_api_id = settings.TELEGRAM_API_ID
-    legacy_api_hash = (settings.TELEGRAM_API_HASH or "").strip()
-    if not legacy_api_id or not legacy_api_hash:
-        return
-
-    await db.execute(
-        text(
-            "UPDATE accounts "
-            "SET api_id = CASE WHEN api_id IS NULL OR api_id = 0 THEN :api_id ELSE api_id END, "
-            "    api_hash = CASE WHEN api_hash IS NULL OR api_hash = '' THEN :api_hash ELSE api_hash END "
-            "WHERE account_type = 'user' "
-            "AND ((api_id IS NULL OR api_id = 0) OR (api_hash IS NULL OR api_hash = ''))"
-        ),
-        {"api_id": legacy_api_id, "api_hash": AccountService._encrypt_api_hash(legacy_api_hash)},
-    )
-
-
-async def _backfill_bot_token_account(db, owner_user_id: int | None) -> None:
-    # 历史版本把 Bot Token 配在全局 .env，这里在目标管理员尚未拥有 Bot 账号时自动导入一次。
-    legacy_bot_token = (settings.BOT_TOKEN or "").strip()
-    if not owner_user_id or not legacy_bot_token:
-        return
-
-    result = await db.execute(
-        select(Account).where(
-            Account.owner_user_id == owner_user_id,
-            Account.account_type == AccountType.BOT,
-        )
-    )
-    if result.scalar_one_or_none():
-        return
-
-    account = await AccountService.create(
-        db,
-        owner_user_id=owner_user_id,
-        account_type=AccountType.BOT,
-        name="默认 Bot",
-        bot_token=legacy_bot_token,
-    )
-    account.is_active = True
-    await db.flush()
 
 
 def _ensure_columns(sync_conn) -> None:
@@ -75,19 +29,7 @@ def _ensure_columns(sync_conn) -> None:
     ensure_owner_column("accounts")
     ensure_owner_column("groups")
     ensure_owner_column("tasks")
-    ensure_owner_column("bot_reply_rules")
     ensure_owner_column("message_logs")
-
-    account_columns = {
-        column["name"]: column
-        for column in inspector.get_columns("accounts")
-    }
-    api_hash_column = account_columns.get("api_hash")
-    api_hash_column_type = str(api_hash_column.get("type", "")).lower() if api_hash_column else ""
-    if api_hash_column and (
-        "character varying" in api_hash_column_type or "varchar" in api_hash_column_type
-    ):
-        sync_conn.execute(text("ALTER TABLE accounts ALTER COLUMN api_hash TYPE TEXT"))
 
     # 多后台用户模式下，同一个 Telegram 群可能被不同后台用户分别管理，不能继续做全局唯一约束。
     group_constraints = {
@@ -112,11 +54,10 @@ async def prepare_database() -> None:
             settings.ADMIN_USERNAME,
             settings.ADMIN_PASSWORD,
         )
-        await _backfill_account_api_credentials(db)
-        await _backfill_bot_token_account(db, bootstrap_user.id if bootstrap_user else None)
-        await AccountService.encrypt_existing_secrets(db)
-        # 系统配置采用键值表存储，启动时补齐默认值，避免页面和执行器读取到空配置。
-        await SystemSettingService.ensure_defaults(db)
         if bootstrap_user:
             await AdminUserService.backfill_owned_resources(db, bootstrap_user.id)
+        # 兼容旧 API 和发布窗口内写入的明文凭据，提交前统一加密并保持幂等。
+        await AccountService.encrypt_existing_secrets(db)
+        # 新增配置采用键值表，启动时幂等补齐，兼容旧数据库和首次部署。
+        await SystemSettingService.ensure_defaults(db)
         await db.commit()

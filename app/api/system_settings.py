@@ -16,7 +16,6 @@ async def get_telegram_task_queue_settings(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    # 该接口只对已登录后台开放；current_user 仅用于复用统一鉴权依赖。
     _ = current_user
     settings = await SystemSettingService.get_telegram_task_queue_settings(db)
     return success_response(settings.model_dump())

@@ -48,7 +48,7 @@ export function Dashboard() {
         type="info"
         showIcon
         style={{ marginBottom: 16 }}
-        message="当前看板展示的是多后台用户隔离后的核心运营数据：用户发送账号定时发送 + 各后台用户自有 Bot 自动回复。"
+        message="当前看板展示：Telegram 用户账号定时发送的执行概况。"
       />
       <Row gutter={[16, 16]}>
         <Col xs={24} sm={12} lg={6}>

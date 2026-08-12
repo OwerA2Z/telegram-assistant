@@ -186,13 +186,13 @@ export function Groups() {
               options={(accountsData?.items ?? [])
                 .filter((account: Account) => account.status === "active")
                 .map((account: Account) => ({
-                  label: `${account.account_type === "bot" ? "[Bot] " : "[用户] "}${account.name || `账号 ${account.id}`}${account.phone ? ` (${account.phone})` : ""}`,
+                  label: `${account.name || `账号 ${account.id}`}${account.phone ? ` (${account.phone})` : ""}`,
                   value: account.id,
                 }))}
             />
           </Form.Item>
           <div style={{ color: "#666", fontSize: 12 }}>
-            这里可使用用户账号或 Bot 账号校验目标是否可解析，真正的发言权限请再用“测试发送”确认。
+            这里只校验目标群是否可解析，真正的发言权限请再用“测试发送”确认。
           </div>
         </Form>
       </Modal>
@@ -227,7 +227,7 @@ export function Groups() {
               options={(accountsData?.items ?? [])
                 .filter((account: Account) => account.status === "active")
                 .map((account: Account) => ({
-                  label: `${account.account_type === "bot" ? "[Bot] " : "[用户] "}${account.name || `账号 ${account.id}`}${account.phone ? ` (${account.phone})` : ""}`,
+                  label: `${account.name || `账号 ${account.id}`}${account.phone ? ` (${account.phone})` : ""}`,
                   value: account.id,
                 }))}
             />

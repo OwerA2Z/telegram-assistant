@@ -10,6 +10,3 @@ class SystemSetting(Base, TimestampMixin):
     key: Mapped[str] = mapped_column(String(100), primary_key=True)
     value: Mapped[str] = mapped_column(Text, default="")
     description: Mapped[str] = mapped_column(Text, default="")
-
-    def __repr__(self) -> str:
-        return f"<SystemSetting key={self.key}>"

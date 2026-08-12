@@ -130,10 +130,6 @@ class AdminUserService:
                 "WHERE owner_user_id IS NULL"
             ),
             text(
-                "UPDATE bot_reply_rules SET owner_user_id = :owner_user_id "
-                "WHERE owner_user_id IS NULL"
-            ),
-            text(
                 "UPDATE message_logs AS logs "
                 "SET owner_user_id = COALESCE("
                 "    (SELECT owner_user_id FROM tasks WHERE tasks.id = logs.task_id),"

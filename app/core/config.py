@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     # ── App ──────────────────────────
-    APP_NAME: str = "Telegram Assistant"
+    APP_NAME: str = "Telegram Auto Sender"
     DEBUG: bool = False
     SECRET_KEY: str = "change-me-in-production"
     API_HOST: str = "0.0.0.0"
@@ -20,13 +20,8 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://redis:6379/0"
 
     # ── Telegram API ──────────────────
-    # 仅保留给历史版本做启动迁移使用，运行期的用户发送账号已改为读取数据库中的 accounts.api_id/api_hash。
     TELEGRAM_API_ID: int = 0
     TELEGRAM_API_HASH: str = ""
-
-    # ── Bot ───────────────────────────
-    # 仅保留给历史版本做启动迁移使用，运行期的 Bot 发送与自动回复已改为读取数据库中的 accounts.bot_token。
-    BOT_TOKEN: str = ""
 
     # ── Encryption ────────────────────
     SESSION_ENCRYPT_KEY: str = ""

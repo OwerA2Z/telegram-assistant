@@ -1,47 +1,240 @@
 import asyncio
 import random
+import secrets
 import time
-import uuid
 from datetime import datetime, timezone
 
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from app.core.config import get_settings
 from app.db.redis import redis
 from app.models.account import Account
 from app.models.group import Group
 from app.models.message_log import LogStatus
 from app.models.task import Task, TaskStatus
+from app.models.task_queue_item import TaskQueueItem
 from app.services.message_engine import message_engine
 from app.services.message_log_service import MessageLogService
-from app.services.system_setting_service import SystemSettingService
+from app.services.task_queue_service import TaskQueueService
 from app.workers.rate_limiter import rate_limiter
 
-settings = get_settings()
 
-DISTRIBUTED_LOCK_TTL = 60
-LOCK_REFRESH_INTERVAL = 20
-ACCOUNT_QUEUE_WAIT_INTERVAL = 1
+DISTRIBUTED_LOCK_TTL = 3600
+QUEUE_POLL_INTERVAL = 1
+RUNNING_LEASE_SECONDS = DISTRIBUTED_LOCK_TTL
+
+_COMPARE_AND_DELETE_LOCK = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
+_COMPARE_AND_EXTEND_LOCK = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('expire', KEYS[1], ARGV[2])
+end
+return 0
+"""
 
 
 class TaskExecutor:
-    @staticmethod
-    def _task_lock_key(task_id: int) -> str:
-        return f"lock:task:{task_id}"
+    def __init__(self):
+        self._worker_task: asyncio.Task | None = None
+        self._running_tasks: set[asyncio.Task] = set()
+        self._stopping = False
+
+    def start_worker(self) -> None:
+        if self._worker_task is None or self._worker_task.done():
+            self._stopping = False
+            self._worker_task = asyncio.create_task(self._worker_loop())
+            logger.info("Task queue worker started")
+
+    async def stop_worker(self) -> None:
+        self._stopping = True
+        if self._worker_task:
+            self._worker_task.cancel()
+            await asyncio.gather(self._worker_task, return_exceptions=True)
+            self._worker_task = None
+        # 优雅关停时等待当前队列实例完成，避免已发送的消息因强制取消而被重复执行。
+        if self._running_tasks:
+            await asyncio.gather(*self._running_tasks, return_exceptions=True)
+        logger.info("Task queue worker stopped")
+
+    async def _worker_loop(self) -> None:
+        while not self._stopping:
+            try:
+                await self._recover_stale_items()
+                await self._dispatch_available_items()
+                await asyncio.sleep(QUEUE_POLL_INTERVAL)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception(f"Task queue polling error: {exc}")
+                await asyncio.sleep(QUEUE_POLL_INTERVAL)
+
+    async def _recover_stale_items(self) -> None:
+        from app.db.session import async_session_factory
+
+        async with async_session_factory() as db:
+            recovered = await TaskQueueService.recover_stale_running(
+                db, RUNNING_LEASE_SECONDS
+            )
+            if recovered:
+                logger.warning(f"Recovered {recovered} stale task queue item(s)")
+
+    async def _dispatch_available_items(self) -> None:
+        from app.db.session import async_session_factory
+
+        # 一次最多领取 20 条，不同账号可以并发；先抢账号锁再写 running，避免误领下一条。
+        for _ in range(20):
+            async with async_session_factory() as db:
+                candidate = await TaskQueueService.find_candidate(db)
+                if not candidate:
+                    return
+                account_lock_token = None
+                if candidate.account_id is not None:
+                    account_lock_token = await self.acquire_account_lock(candidate.account_id)
+                    if not account_lock_token:
+                        return
+                item = await TaskQueueService.claim(db, candidate.id)
+            if not item:
+                if candidate.account_id is not None and account_lock_token:
+                    await self.release_account_lock(candidate.account_id, account_lock_token)
+                continue
+            task = asyncio.create_task(
+                self._run_queue_item(item.id, async_session_factory, account_lock_token)
+            )
+            self._running_tasks.add(task)
+            task.add_done_callback(self._running_tasks.discard)
+
+    async def enqueue(self, task_id: int, db_factory) -> TaskQueueItem | None:
+        """创建持久化队列记录；调用方不等待实际发送完成。"""
+        async with db_factory() as db:
+            task = await db.get(Task, task_id)
+            if not task:
+                return None
+            item = await TaskQueueService.enqueue(db, task)
+            await db.commit()
+            return item
+
+    async def acquire_account_lock(self, account_id: int) -> str | None:
+        key = f"lock:telegram-account:{account_id}"
+        token = secrets.token_urlsafe(32)
+        acquired = await redis.set(key, token, nx=True, ex=DISTRIBUTED_LOCK_TTL)
+        return token if acquired else None
+
+    async def release_account_lock(self, account_id: int, token: str) -> None:
+        await redis.eval(
+            _COMPARE_AND_DELETE_LOCK,
+            1,
+            f"lock:telegram-account:{account_id}",
+            token,
+        )
+
+    async def renew_account_lock(self, account_id: int, token: str) -> bool:
+        renewed = await redis.eval(
+            _COMPARE_AND_EXTEND_LOCK,
+            1,
+            f"lock:telegram-account:{account_id}",
+            token,
+            DISTRIBUTED_LOCK_TTL,
+        )
+        return bool(renewed)
+
+    async def _heartbeat(
+        self,
+        item_id: int,
+        account_id: int | None,
+        token: str | None,
+        stop_event: asyncio.Event,
+        db_factory,
+    ) -> None:
+        # 心跳频率独立于锁 TTL，确保较短的恢复窗口不会误判长任务。
+        interval = 30
+        while True:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                return
+            except TimeoutError:
+                if account_id is not None and token is not None:
+                    if not await self.renew_account_lock(account_id, token):
+                        logger.warning(f"Queue item {item_id}: account lock ownership lost")
+                        return
+                async with db_factory() as db:
+                    await TaskQueueService.touch(db, item_id)
+
+    async def _run_queue_item(
+        self,
+        item_id: int,
+        db_factory,
+        account_lock_token: str | None = None,
+    ) -> None:
+        account_id: int | None = None
+        heartbeat_stop = asyncio.Event()
+        heartbeat_task: asyncio.Task | None = None
+        try:
+            async with db_factory() as db:
+                item = await self._load_queue_item(db, item_id)
+                if not item:
+                    logger.error(f"Queue item {item_id} not found")
+                    return
+                account_id = item.account_id
+
+            if account_id is not None and account_lock_token is None:
+                account_lock_token = await self.acquire_account_lock(account_id)
+                if not account_lock_token:
+                    # 领取成功但账号锁被其他实例占用，恢复为可重试状态，不丢失队列记录。
+                    async with db_factory() as db:
+                        await TaskQueueService.fail(db, item_id, "账号正在其他 worker 执行")
+                    return
+
+            heartbeat_task = asyncio.create_task(
+                self._heartbeat(
+                    item_id,
+                    account_id,
+                    account_lock_token,
+                    heartbeat_stop,
+                    db_factory,
+                )
+            )
+            success = await self._run(item_id, db_factory)
+            async with db_factory() as db:
+                if success:
+                    await TaskQueueService.complete(db, item_id)
+                else:
+                    await TaskQueueService.fail(db, item_id, "任务执行失败，请查看发送日志")
+        except asyncio.CancelledError:
+            # 应用优雅关停时不要留下长时间 running；进程崩溃则由 heartbeat 租约恢复。
+            try:
+                async with db_factory() as db:
+                    await TaskQueueService.requeue_running(db, item_id)
+            except Exception as exc:
+                logger.error(f"Queue item {item_id}: requeue on cancellation failed: {exc}")
+            raise
+        except Exception as exc:
+            logger.exception(f"Queue item {item_id} failed unexpectedly: {exc}")
+            async with db_factory() as db:
+                await TaskQueueService.fail(db, item_id, str(exc))
+        finally:
+            heartbeat_stop.set()
+            if heartbeat_task:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
+            if account_id is not None and account_lock_token:
+                await self.release_account_lock(account_id, account_lock_token)
 
     @staticmethod
-    def _account_lock_key(account_id: int) -> str:
-        return f"lock:account:{account_id}"
-
-    @staticmethod
-    def _account_queue_key(account_id: int) -> str:
-        return f"queue:account:{account_id}"
+    async def _load_queue_item(db, item_id: int) -> TaskQueueItem | None:
+        result = await db.execute(
+            select(TaskQueueItem)
+            .options(selectinload(TaskQueueItem.task).selectinload(Task.messages))
+            .where(TaskQueueItem.id == item_id)
+        )
+        return result.scalar_one_or_none()
 
     @staticmethod
     def _build_message_batch(task: Task) -> list[dict]:
-        # 优先使用结构化消息列表；旧数据仍兼容单条 message_content。
         if getattr(task, "messages", None):
             return [
                 {
@@ -53,222 +246,54 @@ class TaskExecutor:
                 if item.content
             ]
         if task.message_content:
-            return [
-                {
-                    "content": task.message_content,
-                    "delay_after_min": 0.0,
-                    "delay_after_max": 0.0,
-                }
-            ]
+            return [{"content": task.message_content, "delay_after_min": 0.0, "delay_after_max": 0.0}]
         return []
 
-    @staticmethod
-    async def _load_task_with_messages(db, task_id: int) -> Task | None:
-        # 显式预加载 messages，避免异步环境里在发送阶段触发关系懒加载。
-        result = await db.execute(
-            select(Task)
-            .options(selectinload(Task.messages))
-            .where(Task.id == task_id)
-        )
-        return result.scalar_one_or_none()
-
-    async def _acquire_lock(self, key: str) -> str | None:
-        token = str(uuid.uuid4())
-        acquired = await redis.set(key, token, nx=True, ex=DISTRIBUTED_LOCK_TTL)
-        return token if acquired else None
-
-    async def _refresh_lock(self, key: str, token: str) -> bool:
-        # 只有仍然持有锁的执行器才能续租，避免误续租其他实例的锁。
-        script = """
-            if redis.call('GET', KEYS[1]) == ARGV[1] then
-                return redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
-            end
-            return 0
-        """
-        result = await redis.eval(script, 1, key, token, DISTRIBUTED_LOCK_TTL)
-        return bool(result)
-
-    async def _release_lock(self, key: str, token: str) -> None:
-        script = """
-            if redis.call('GET', KEYS[1]) == ARGV[1] then
-                return redis.call('DEL', KEYS[1])
-            end
-            return 0
-        """
-        await redis.eval(script, 1, key, token)
-
-    async def _lock_heartbeat(self, key: str, token: str) -> None:
-        while True:
-            await asyncio.sleep(LOCK_REFRESH_INTERVAL)
-            refreshed = await self._refresh_lock(key, token)
-            if not refreshed:
-                logger.warning(f"Lock heartbeat stopped because lock was lost: {key}")
-                return
-
-    async def _enqueue_account_task(self, account_id: int, task_id: int) -> None:
-        queue_key = self._account_queue_key(account_id)
-        # 使用分数保存入队顺序，确保同账号任务按先到先执行。
-        await redis.zadd(queue_key, {str(task_id): time.time()})
-        await redis.expire(queue_key, 24 * 3600)
-
-    async def _dequeue_account_task(self, account_id: int, task_id: int) -> None:
-        queue_key = self._account_queue_key(account_id)
-        await redis.zrem(queue_key, str(task_id))
-        if await redis.zcard(queue_key) == 0:
-            await redis.delete(queue_key)
-
-    async def _prune_stale_account_queue_head(self, account_id: int) -> None:
-        queue_key = self._account_queue_key(account_id)
-        head = await redis.zrange(queue_key, 0, 0)
-        if not head:
-            return
-
-        try:
-            head_task_id = int(head[0])
-        except ValueError:
-            await redis.zrem(queue_key, head[0])
-            return
-
-        # 队头任务若既没有任务锁、账号锁也未被当前进程接管，说明大概率是历史残留，直接清理。
-        task_lock_exists = await redis.exists(self._task_lock_key(head_task_id))
-        account_lock_exists = await redis.exists(self._account_lock_key(account_id))
-        if not task_lock_exists and not account_lock_exists:
-            await redis.zrem(queue_key, str(head_task_id))
-            logger.warning(
-                f"Account queue head removed because task lock disappeared: "
-                f"account={account_id} task={head_task_id}"
-            )
-
-    async def _wait_for_account_turn(self, account_id: int, task_id: int) -> str:
-        queue_key = self._account_queue_key(account_id)
-        lock_key = self._account_lock_key(account_id)
-        while True:
-            await self._prune_stale_account_queue_head(account_id)
-            head = await redis.zrange(queue_key, 0, 0)
-            if head and head[0] == str(task_id):
-                token = await self._acquire_lock(lock_key)
-                if token:
-                    return token
-            await asyncio.sleep(ACCOUNT_QUEUE_WAIT_INTERVAL)
-
-    async def _get_queue_delay_seconds(self, db_factory) -> tuple[float, float]:
-        async with db_factory() as db:
-            settings = await SystemSettingService.get_telegram_task_queue_settings(db)
-            return settings.queue_delay_min, settings.queue_delay_max
-
-    async def execute(self, task: Task, db_factory) -> None:
-        task_lock_key = self._task_lock_key(task.id)
-        task_lock_token = await self._acquire_lock(task_lock_key)
-        if not task_lock_token:
-            logger.info(f"Task {task.id} already running, skip")
-            return
-
-        task_heartbeat = asyncio.create_task(
-            self._lock_heartbeat(task_lock_key, task_lock_token)
-        )
-        account_lock_key = None
-        account_lock_token = None
-        was_queued = False
-        try:
-            if task.account_id:
-                await self._enqueue_account_task(task.account_id, task.id)
-                was_queued = bool((await redis.zrank(self._account_queue_key(task.account_id), str(task.id))) or 0)
-                account_lock_key = self._account_lock_key(task.account_id)
-                account_lock_token = await self._wait_for_account_turn(task.account_id, task.id)
-                logger.info(f"Task {task.id}: acquired account queue slot for account {task.account_id}")
-
-            account_heartbeat = (
-                asyncio.create_task(self._lock_heartbeat(account_lock_key, account_lock_token))
-                if account_lock_key and account_lock_token
-                else None
-            )
-            try:
-                if was_queued:
-                    delay_min, delay_max = await self._get_queue_delay_seconds(db_factory)
-                    queue_delay = random.uniform(delay_min, delay_max)
-                    if queue_delay > 0:
-                        # 仅在同账号确实发生排队时生效，不影响首个直接执行的任务。
-                        logger.info(
-                            f"Task {task.id}: wait {queue_delay:.2f}s before running queued account task"
-                        )
-                        await asyncio.sleep(queue_delay)
-                await self._run(task, db_factory)
-            finally:
-                if account_heartbeat:
-                    account_heartbeat.cancel()
-                    await asyncio.gather(account_heartbeat, return_exceptions=True)
-        finally:
-            task_heartbeat.cancel()
-            await asyncio.gather(task_heartbeat, return_exceptions=True)
-            if task.account_id:
-                await self._dequeue_account_task(task.account_id, task.id)
-            if account_lock_key and account_lock_token:
-                await self._release_lock(account_lock_key, account_lock_token)
-            await self._release_lock(task_lock_key, task_lock_token)
-
-    async def _run(self, task: Task, db_factory) -> None:
+    async def _run(self, item_id: int, db_factory) -> bool:
         start_time = time.time()
-
-        if not task.account_id or not task.group_id:
-            logger.error(f"Task {task.id}: missing account or group")
-            return
-
         async with db_factory() as db:
-            current_task = await self._load_task_with_messages(db, task.id)
-            if not current_task:
-                logger.error(f"Task {task.id}: task record not found")
-                return
+            queue_item = await self._load_queue_item(db, item_id)
+            if not queue_item or not queue_item.task:
+                logger.error(f"Queue item {item_id}: task record not found")
+                return False
+            task = queue_item.task
 
-            account = await db.get(Account, current_task.account_id)
-            group = await db.get(Group, current_task.group_id)
+            if not queue_item.account_id or not queue_item.group_id:
+                logger.error(f"Queue item {item_id}: missing account or group")
+                return False
 
-            if not account:
-                logger.error(f"Task {task.id}: account {current_task.account_id} not found")
-                return
-            if not group:
-                logger.error(f"Task {task.id}: group {current_task.group_id} not found")
-                return
-            if (
-                account.owner_user_id != current_task.owner_user_id
-                or group.owner_user_id != current_task.owner_user_id
-            ):
-                logger.error(f"Task {task.id}: owner mismatch between task/account/group")
-                return
+            account = await db.get(Account, queue_item.account_id)
+            group = await db.get(Group, queue_item.group_id)
+            if not account or not group:
+                logger.error(f"Queue item {item_id}: account or group not found")
+                return False
+            if account.owner_user_id != task.owner_user_id or group.owner_user_id != task.owner_user_id:
+                logger.error(f"Queue item {item_id}: owner mismatch")
+                return False
 
-            message_batch = self._build_message_batch(current_task)
+            message_batch = self._build_message_batch(task)
             if not message_batch:
-                logger.error(f"Task {task.id}: no message content configured")
-                return
+                logger.error(f"Queue item {item_id}: no message content configured")
+                return False
 
-            delay = random.uniform(
-                current_task.random_delay_min,
-                current_task.random_delay_max,
-            )
+            # 任务定义自身的随机延迟仍然保留；账号队列间隔由 available_at 控制。
+            delay = random.uniform(task.random_delay_min, task.random_delay_max)
             await asyncio.sleep(delay)
 
             any_failed = False
-            for index, item in enumerate(message_batch):
-                if current_task.end_time and datetime.now(timezone.utc) > current_task.end_time:
-                    logger.warning(f"Task {task.id}: batch stopped because task end_time was reached")
+            for index, message in enumerate(message_batch):
+                if task.end_time and datetime.now(timezone.utc) > task.end_time:
                     any_failed = True
                     break
-
                 rate_check = await rate_limiter.check_all(account.id, group.id)
                 if not rate_check["allowed"]:
-                    logger.warning(f"Task {task.id}: {rate_check['reason']}")
                     log = await MessageLogService.create(
-                        db,
-                        owner_user_id=current_task.owner_user_id,
-                        task_id=task.id,
-                        account_id=account.id,
-                        group_id=group.id,
-                        message_content=item["content"],
-                        status=LogStatus.FAILED,
+                        db, owner_user_id=task.owner_user_id, task_id=task.id,
+                        account_id=account.id, group_id=group.id,
+                        message_content=message["content"], status=LogStatus.FAILED,
                     )
                     await MessageLogService.update_result(
-                        db,
-                        log.id,
-                        LogStatus.FAILED,
+                        db, log.id, LogStatus.FAILED,
                         error_message=rate_check["reason"],
                         execution_time_ms=(time.time() - start_time) * 1000,
                     )
@@ -276,61 +301,38 @@ class TaskExecutor:
                     break
 
                 log = await MessageLogService.create(
-                    db,
-                    owner_user_id=current_task.owner_user_id,
-                    task_id=task.id,
-                    account_id=account.id,
-                    group_id=group.id,
-                    message_content=item["content"],
-                    status=LogStatus.PENDING,
+                    db, owner_user_id=task.owner_user_id, task_id=task.id,
+                    account_id=account.id, group_id=group.id,
+                    message_content=message["content"], status=LogStatus.PENDING,
                 )
-
                 result = await message_engine.send(
-                    account,
-                    group,
-                    item["content"],
-                    max_retries=current_task.max_retries,
+                    account, group, message["content"], max_retries=task.max_retries
                 )
-
+                await MessageLogService.update_result(
+                    db, log.id,
+                    LogStatus.SUCCESS if result.success else LogStatus.FAILED,
+                    error_message=result.error,
+                    execution_time_ms=result.execution_time_ms,
+                )
                 if result.success:
-                    await MessageLogService.update_result(
-                        db,
-                        log.id,
-                        LogStatus.SUCCESS,
-                        execution_time_ms=result.execution_time_ms,
-                    )
                     group.last_sent_at = datetime.now(timezone.utc)
-                    logger.info(
-                        f"Task {task.id}: message {index + 1}/{len(message_batch)} sent to group {group.id}"
-                    )
                 else:
-                    await MessageLogService.update_result(
-                        db,
-                        log.id,
-                        LogStatus.FAILED,
-                        error_message=result.error,
-                        execution_time_ms=result.execution_time_ms,
-                    )
                     any_failed = True
-                    logger.error(f"Task {task.id}: failed - {result.error}")
+                    break
 
                 if index < len(message_batch) - 1:
                     next_delay = random.uniform(
-                        item["delay_after_min"],
-                        item["delay_after_max"],
+                        message["delay_after_min"], message["delay_after_max"]
                     )
                     if next_delay > 0:
                         await asyncio.sleep(next_delay)
 
-            current_task.last_run_at = datetime.now(timezone.utc)
-            if any_failed:
-                current_task.retry_count += 1
-                if current_task.retry_count >= current_task.max_retries:
-                    current_task.status = TaskStatus.FAILED
-            else:
-                current_task.retry_count = 0
-
+            task.last_run_at = datetime.now(timezone.utc)
+            task.retry_count = task.retry_count + 1 if any_failed else 0
+            if any_failed and task.retry_count >= task.max_retries:
+                task.status = TaskStatus.FAILED
             await db.commit()
+            return not any_failed
 
 
 task_executor = TaskExecutor()

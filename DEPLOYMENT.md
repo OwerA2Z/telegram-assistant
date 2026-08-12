@@ -1,6 +1,6 @@
-# Telegram Assistant 部署文档
+# Telegram Auto Sender 部署文档
 
-本文档面向单台 Linux 服务器部署 `telegram-assistant`，默认使用 Docker Compose。
+本文档面向单台 Linux 服务器部署 `telegram-auto-sender`，默认使用 Docker Compose。
 
 ## 1. 部署目标
 
@@ -33,14 +33,14 @@
 把项目上传到服务器，例如：
 
 ```bash
-mkdir -p /opt/telegram-assistant
-cd /opt/telegram-assistant
+mkdir -p /opt/telegram-auto-sender
+cd /opt/telegram-auto-sender
 ```
 
 然后把当前项目文件放到该目录，最终目录应包含：
 
 ```bash
-/opt/telegram-assistant/
+/opt/telegram-auto-sender/
 ├── Dockerfile
 ├── docker-compose.yml
 ├── docker-compose.prod.yml
@@ -64,7 +64,6 @@ SECRET_KEY=请改成长度足够的随机字符串
 SESSION_ENCRYPT_KEY=请改成固定的随机字符串
 TELEGRAM_API_ID=你的 Telegram API ID
 TELEGRAM_API_HASH=你的 Telegram API HASH
-BOT_TOKEN=你的全局 Bot Token
 ADMIN_USERNAME=后台管理员账号
 ADMIN_PASSWORD=后台管理员密码
 ```
@@ -73,7 +72,6 @@ ADMIN_PASSWORD=后台管理员密码
 
 - `SECRET_KEY` 用于后台登录 Token 签名
 - `SESSION_ENCRYPT_KEY` 用于加密 Telegram 登录会话，生产环境不要留空
-- `BOT_TOKEN` 是全局 Bot 自动回复使用的唯一 Bot
 
 ## 5. 启动命令
 

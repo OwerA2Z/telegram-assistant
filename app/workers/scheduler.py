@@ -120,6 +120,8 @@ async def resume_task_job(task_id: int) -> bool:
 
 
 async def _execute_task(task_id: int) -> None:
+    # 这里只做“该不该产生执行实例”的快速检查，真正发送由持久化队列 worker 消费。
+    should_run = False
     async with async_session_factory() as db:
         try:
             task = await db.get(Task, task_id)
@@ -139,10 +141,16 @@ async def _execute_task(task_id: int) -> None:
                 logger.info(f"Task {task_id} outside time window")
                 return
 
-            await task_executor.execute(task, async_session_factory)
-
+            should_run = True
         except Exception as e:
-            logger.error(f"Task {task_id} execution error: {e}")
+            logger.error(f"Task {task_id} precheck error: {e}")
+            return
+
+    if should_run:
+        try:
+            await task_executor.enqueue(task_id, async_session_factory)
+        except Exception as e:
+            logger.error(f"Task {task_id} enqueue error: {e}")
 
 
 def start_scheduler():

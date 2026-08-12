@@ -97,3 +97,25 @@ class TaskExecuteResponse(BaseModel):
     message: str
     task_id: Optional[int] = None
     log_id: Optional[int] = None
+    queue_id: Optional[int] = None
+
+
+class TaskQueueItemOut(BaseModel):
+    id: int
+    task_id: Optional[int] = None
+    task_name: str
+    account_id: Optional[int] = None
+    group_id: Optional[int] = None
+    status: str
+    available_at: datetime
+    attempts: int
+    max_attempts: int
+    last_error: Optional[str] = None
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+
+
+class TaskQueueListResponse(BaseModel):
+    items: list[TaskQueueItemOut]
+    total: int

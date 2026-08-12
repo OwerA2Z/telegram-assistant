@@ -49,20 +49,15 @@ class MessageEngine:
                 execution_time_ms=(time_module.time() - start) * 1000,
             )
 
-        if account.account_type == AccountType.USER:
-            return await self._send_via_telethon(
-                account, group, content, max_retries, start
-            )
-        elif account.account_type == AccountType.BOT:
-            return await self._send_via_bot(
-                account, group, content, max_retries, start
-            )
-        else:
+        if account.account_type != AccountType.USER:
             return SendResult(
                 success=False,
-                error=f"Unknown account type: {account.account_type}",
+                error=f"Unsupported account type: {account.account_type}",
                 execution_time_ms=(time_module.time() - start) * 1000,
             )
+        return await self._send_via_telethon(
+            account, group, content, max_retries, start
+        )
 
     async def _send_via_telethon(
         self,
@@ -73,28 +68,11 @@ class MessageEngine:
         start: float,
     ) -> SendResult:
         last_error = None
-        api_hash = AccountService.get_api_hash(account)
-        if not account.session_data:
-            return SendResult(
-                success=False,
-                error="账号未登录或缺少会话信息",
-                execution_time_ms=(time_module.time() - start) * 1000,
-            )
-        if not account.api_id or not api_hash:
-            return SendResult(
-                success=False,
-                error="账号未配置 Telegram API ID 或 API HASH",
-                execution_time_ms=(time_module.time() - start) * 1000,
-            )
 
         for attempt in range(max_retries + 1):
             client = None
             try:
-                client = await telethon_manager.get_client(
-                    account.session_data,
-                    account.api_id,
-                    api_hash,
-                )
+                client = await telethon_manager.get_client(account.session_data)
                 if not client:
                     return SendResult(
                         success=False,
@@ -190,78 +168,6 @@ class MessageEngine:
             execution_time_ms=(time_module.time() - start) * 1000,
         )
 
-    async def _send_via_bot(
-        self,
-        account: Account,
-        group: Group,
-        content: str,
-        max_retries: int,
-        start: float,
-    ) -> SendResult:
-        from aiogram import Bot
-        from aiogram.client.default import DefaultBotProperties
-        from aiogram.enums import ParseMode
-        from aiogram.exceptions import TelegramRetryAfter
-
-        bot_token = AccountService.get_bot_token(account)
-        if not bot_token:
-            return SendResult(
-                success=False,
-                error="Bot token not configured",
-                execution_time_ms=(time_module.time() - start) * 1000,
-            )
-
-        bot = Bot(
-            token=bot_token,
-            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-        )
-
-        target = group.chat_id or group.username
-        if not target:
-            await bot.session.close()
-            return SendResult(
-                success=False,
-                error="No chat_id or username for group",
-                execution_time_ms=(time_module.time() - start) * 1000,
-            )
-
-        last_error = None
-        for attempt in range(max_retries + 1):
-            try:
-                msg = await bot.send_message(chat_id=target, text=content)
-                await bot.session.close()
-
-                logger.info(f"Bot: sent to {target}, msg_id={msg.message_id}")
-                return SendResult(
-                    success=True,
-                    message_id=msg.message_id,
-                    execution_time_ms=(time_module.time() - start) * 1000,
-                )
-
-            except TelegramRetryAfter as e:
-                logger.warning(f"Bot FloodWait {e.retry_after}s, attempt {attempt + 1}")
-                if attempt < max_retries:
-                    await asyncio.sleep(e.retry_after + 1)
-                await bot.session.close()
-                return SendResult(
-                    success=False,
-                    error=f"FloodWait: {e.retry_after}s",
-                    flood_wait_seconds=e.retry_after,
-                    execution_time_ms=(time_module.time() - start) * 1000,
-                )
-
-            except Exception as e:
-                logger.error(f"Bot send error (attempt {attempt + 1}): {e}")
-                last_error = str(e)
-                if attempt < max_retries:
-                    await asyncio.sleep(2 ** attempt)
-
-        await bot.session.close()
-        return SendResult(
-            success=False,
-            error=last_error or "Max retries exceeded",
-            execution_time_ms=(time_module.time() - start) * 1000,
-        )
 
     async def _resolve_entity(self, client, group: Group):
         topic_target = self._parse_topic_link(group.invite_link)
@@ -317,7 +223,13 @@ class MessageEngine:
         message_id = topic_target["message_id"]
         message = await client.get_messages(entity, ids=message_id)
         if not message:
-            raise ValueError("主题不存在或目标消息不可访问")
+            # 话题创建消息可能已被删除，但话题本身可能还在。
+            # 尝试直接用 message_id 作为 top_msg_id 发送，Telegram 会返回错误如果话题不存在。
+            logger.warning(
+                f"Topic creation message {message_id} not found, "
+                f"but the topic may still exist. Will try sending with topic_id={message_id}"
+            )
+            return message_id
 
         reply_to = getattr(message, "reply_to", None)
         if reply_to and getattr(reply_to, "forum_topic", False):
@@ -342,14 +254,7 @@ class MessageEngine:
         if account.account_type == AccountType.USER:
             if not account.session_data:
                 return False, "账号未登录或缺少会话信息"
-            api_hash = AccountService.get_api_hash(account)
-            if not account.api_id or not api_hash:
-                return False, "账号未配置 Telegram API ID 或 API HASH"
-            client = await telethon_manager.get_client(
-                account.session_data,
-                account.api_id,
-                api_hash,
-            )
+            client = await telethon_manager.get_client(account.session_data)
             if not client:
                 return False, "账号未登录或登录态已失效"
             try:
@@ -367,24 +272,7 @@ class MessageEngine:
                 except Exception:
                     pass
 
-        from aiogram import Bot
-
-        target = group.chat_id or group.username
-        if not target:
-            return False, "群组未配置 chat_id 或 username"
-        bot_token = AccountService.get_bot_token(account)
-        if not bot_token:
-            return False, "Bot token not configured"
-
-        bot = Bot(token=bot_token)
-        try:
-            await bot.get_chat(target)
-            return True, "Bot 可以解析该目标，可进一步使用测试发送确认发言权限"
-        except Exception as exc:
-            logger.error(f"Validate bot target failed: group={group.id}, error={exc}")
-            return False, str(exc)
-        finally:
-            await bot.session.close()
+        return False, f"Unsupported account type: {account.account_type}"
 
     async def send_direct(
         self,
@@ -396,24 +284,7 @@ class MessageEngine:
         start = time_module.time()
 
         if account.account_type == AccountType.USER:
-            if not account.session_data:
-                return SendResult(
-                    success=False,
-                    error="账号未登录或缺少会话信息",
-                    execution_time_ms=(time_module.time() - start) * 1000,
-                )
-            api_hash = AccountService.get_api_hash(account)
-            if not account.api_id or not api_hash:
-                return SendResult(
-                    success=False,
-                    error="账号未配置 Telegram API ID 或 API HASH",
-                    execution_time_ms=(time_module.time() - start) * 1000,
-                )
-            client = await telethon_manager.get_client(
-                account.session_data,
-                account.api_id,
-                api_hash,
-            )
+            client = await telethon_manager.get_client(account.session_data)
             if not client:
                 return SendResult(
                     success=False,
@@ -439,21 +310,11 @@ class MessageEngine:
                     await client.disconnect()
                 except Exception:
                     pass
-        else:
-            from app.services.bot_sender import bot_sender
-            bot_token = AccountService.get_bot_token(account)
-            if not bot_token:
-                return SendResult(
-                    success=False,
-                    error="Bot token not configured",
-                    execution_time_ms=(time_module.time() - start) * 1000,
-                )
-            result = await bot_sender.send_message(bot_token, target, content)
-            return SendResult(
-                success=result["success"],
-                message_id=result.get("message_id"),
-                execution_time_ms=(time_module.time() - start) * 1000,
-            )
+        return SendResult(
+            success=False,
+            error=f"Unsupported account type: {account.account_type}",
+            execution_time_ms=(time_module.time() - start) * 1000,
+        )
 
 
 message_engine = MessageEngine()

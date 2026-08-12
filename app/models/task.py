@@ -81,6 +81,11 @@ class Task(Base, TimestampMixin):
         order_by="TaskMessage.sort_order",
         cascade="all, delete-orphan",
     )
+    queue_items = relationship(
+        "TaskQueueItem",
+        back_populates="task",
+        passive_deletes=True,
+    )
 
     def __repr__(self) -> str:
         return f"<Task id={self.id} name={self.name} trigger={self.trigger_type}>"

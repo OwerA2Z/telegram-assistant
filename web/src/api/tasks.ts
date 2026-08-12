@@ -39,6 +39,7 @@ export interface TaskExecuteResult {
   message: string;
   task_id?: number;
   log_id?: number;
+  queue_id?: number;
 }
 
 export async function fetchTasks(skip = 0, limit = 20, status?: string) {

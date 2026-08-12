@@ -14,19 +14,18 @@ from app.db.redis import check_redis, redis
 from app.db.session import async_session_factory, engine
 from app.models.task import Task as TaskModel
 from app.models.task import TaskStatus
-from app.workers.bot_poller import start_bot_pollers, stop_bot_pollers
 from app.workers.scheduler import (
     add_task_job,
     shutdown_scheduler,
     start_scheduler,
 )
+from app.workers.task_executor import task_executor
 from app.api.accounts import router as accounts_router
 from app.api.admin_users import router as admin_users_router
 from app.api.groups import router as groups_router
 from app.api.tasks import router as tasks_router
 from app.api.auth import router as auth_router
 from app.api.logs import router as logs_router
-from app.api.bot_replies import router as bot_replies_router
 from app.api.system_settings import router as system_settings_router
 
 settings = get_settings()
@@ -50,12 +49,12 @@ async def _load_active_tasks():
 async def lifespan(app: FastAPI):
     logger.info(f"{settings.APP_NAME} starting...")
     await prepare_database()
+    task_executor.start_worker()
     start_scheduler()
     await _load_active_tasks()
-    await start_bot_pollers()
     yield
-    await stop_bot_pollers()
     shutdown_scheduler()
+    await task_executor.stop_worker()
     await redis.close()
     await engine.dispose()
     logger.info(f"{settings.APP_NAME} shut down")
@@ -81,7 +80,6 @@ app.include_router(accounts_router)
 app.include_router(groups_router)
 app.include_router(tasks_router)
 app.include_router(logs_router)
-app.include_router(bot_replies_router)
 app.include_router(system_settings_router)
 
 # Auth middleware — protect all /api routes except auth/login

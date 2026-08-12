@@ -9,7 +9,6 @@ from app.db.base import Base, TimestampMixin
 
 class AccountType(StrEnum):
     USER = "user"
-    BOT = "bot"
 
 
 class AccountStatus(StrEnum):
@@ -29,8 +28,9 @@ class Account(Base, TimestampMixin):
     account_type: Mapped[str] = mapped_column(String(10), default=AccountType.USER)
     name: Mapped[str] = mapped_column(String(120), default="")
     phone: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
-    bot_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     api_id: Mapped[int] = mapped_column(Integer, default=0)
+    # Fernet 密文会明显长于 Telegram 原始 API HASH，使用 Text 避免新库截断。
+    # 历史数据库通常已是 TEXT，保留字段名以兼容旧账户 API。
     api_hash: Mapped[str] = mapped_column(Text, default="")
     session_data: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default=AccountStatus.PENDING_CODE)

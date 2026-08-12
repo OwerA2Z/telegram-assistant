@@ -5,86 +5,20 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account, AccountStatus, AccountType
-from app.schemas.account import AccountOut
-from app.services.session_store import (
-    decrypt_secret_or_plaintext,
-    encrypt_secret,
-    is_encrypted_secret,
-)
+from app.services.session_store import encrypt_secret, is_encrypted_secret
 from app.services.telethon_client import telethon_manager
 
 
 class AccountService:
-    @staticmethod
-    def _has_api_credentials(account: Account) -> bool:
-        return bool(account.api_id and AccountService.get_api_hash(account))
-
-    @staticmethod
-    def _credentials_error() -> dict:
-        return {"success": False, "message": "账号未配置 Telegram API ID 或 API HASH"}
-
-    @staticmethod
-    def _normalize_account_status(account_type: str, bot_token: Optional[str] = None) -> str:
-        # Bot 账号没有短信登录流程，配置好 token 后即可直接参与发送与轮询。
-        if account_type == AccountType.BOT:
-            return AccountStatus.ACTIVE if (bot_token or "").strip() else AccountStatus.LOGGED_OUT
-        return AccountStatus.PENDING_CODE
-
-    @staticmethod
-    def _encrypt_api_hash(raw_api_hash: Optional[str]) -> str:
-        normalized = (raw_api_hash or "").strip()
-        if not normalized:
-            return ""
-        return encrypt_secret(normalized)
-
-    @staticmethod
-    def _encrypt_bot_token(raw_bot_token: Optional[str]) -> Optional[str]:
-        normalized = (raw_bot_token or "").strip()
-        if not normalized:
-            return None
-        return encrypt_secret(normalized)
-
-    @staticmethod
-    def get_api_hash(account: Account) -> str:
-        return decrypt_secret_or_plaintext(account.api_hash or "").strip()
-
-    @staticmethod
-    def get_bot_token(account: Account) -> str:
-        return decrypt_secret_or_plaintext(account.bot_token or "").strip()
-
-    @staticmethod
-    def is_api_hash_configured(account: Account) -> bool:
-        return bool(AccountService.get_api_hash(account))
-
-    @staticmethod
-    def is_bot_token_configured(account: Account) -> bool:
-        return bool(AccountService.get_bot_token(account))
-
-    @staticmethod
-    def to_out(account: Account) -> AccountOut:
-        return AccountOut(
-            id=account.id,
-            account_type=account.account_type,
-            name=account.name,
-            phone=account.phone,
-            api_id=account.api_id,
-            api_hash_configured=AccountService.is_api_hash_configured(account),
-            bot_token_configured=AccountService.is_bot_token_configured(account),
-            status=account.status,
-            is_active=account.is_active,
-            created_at=account.created_at,
-            updated_at=account.updated_at,
-        )
 
     @staticmethod
     async def encrypt_existing_secrets(db: AsyncSession) -> None:
+        """将历史或发布窗口写入的明文兼容字段收口为密文。"""
         result = await db.execute(select(Account))
-        accounts = list(result.scalars().all())
-        for account in accounts:
+        for account in result.scalars():
+            # 无法被当前密钥解密的值视为旧明文；已加密数据保持不变，保证多次启动幂等。
             if account.api_hash and not is_encrypted_secret(account.api_hash):
-                account.api_hash = encrypt_secret(account.api_hash.strip())
-            if account.bot_token and not is_encrypted_secret(account.bot_token):
-                account.bot_token = encrypt_secret(account.bot_token.strip())
+                account.api_hash = encrypt_secret(account.api_hash)
         await db.flush()
 
     @staticmethod
@@ -94,15 +28,18 @@ class AccountService:
         account_type: str = AccountType.USER,
         name: str = "",
         phone: Optional[str] = None,
-        bot_token: Optional[str] = None,
+        api_id: int = 0,
+        api_hash: str = "",
     ) -> Account:
         account = Account(
             owner_user_id=owner_user_id,
             account_type=account_type,
             name=name,
             phone=phone,
-            bot_token=AccountService._encrypt_bot_token(bot_token),
-            status=AccountService._normalize_account_status(account_type, (bot_token or "").strip()),
+            # 兼容旧账户 API 的字段仍可能写入数据库，必须在服务边界加密，
+            # 不能依赖调用方自行处理。
+            api_id=api_id,
+            api_hash=encrypt_secret(api_hash) if api_hash else api_hash,
         )
         db.add(account)
         await db.flush()
@@ -138,20 +75,6 @@ class AccountService:
         return list(result.scalars().all())
 
     @staticmethod
-    async def get_active_bot_accounts(db: AsyncSession) -> list[Account]:
-        result = await db.execute(
-            select(Account)
-            .where(
-                Account.account_type == AccountType.BOT,
-                Account.is_active == True,
-                Account.bot_token.is_not(None),
-                Account.bot_token != "",
-            )
-            .order_by(Account.id.asc())
-        )
-        return list(result.scalars().all())
-
-    @staticmethod
     async def update(
         db: AsyncSession,
         account_id: int,
@@ -162,25 +85,12 @@ class AccountService:
         if not account:
             return None
         for key, value in kwargs.items():
-            if key == "api_hash":
-                if value is not None:
-                    normalized_api_hash = (value or "").strip()
-                    if normalized_api_hash:
-                        account.api_hash = AccountService._encrypt_api_hash(normalized_api_hash)
-                continue
-            if key == "bot_token":
-                if value is not None:
-                    normalized_bot_token = (value or "").strip()
-                    if normalized_bot_token:
-                        account.bot_token = AccountService._encrypt_bot_token(normalized_bot_token)
-                continue
             if hasattr(account, key):
+                # 旧 API 可以更新该兼容字段；统一在此加密，避免新增调用方
+                # 绕过 API 层时把 Telegram 凭据以明文写入数据库。
+                if key == "api_hash" and value:
+                    value = encrypt_secret(value)
                 setattr(account, key, value)
-        if account.account_type == AccountType.BOT:
-            account.status = AccountService._normalize_account_status(
-                account.account_type,
-                AccountService.get_bot_token(account),
-            )
         await db.flush()
         return account
 
@@ -198,14 +108,8 @@ class AccountService:
         account = await AccountService.get_by_id(db, account_id, owner_user_id)
         if not account or not account.phone:
             return {"success": False, "message": "Account not found or no phone number"}
-        if not AccountService._has_api_credentials(account):
-            return AccountService._credentials_error()
 
-        result = await telethon_manager.send_code(
-            account.phone,
-            account.api_id,
-            AccountService.get_api_hash(account),
-        )
+        result = await telethon_manager.send_code(account.phone)
         account.status = AccountStatus.PENDING_CODE
         await db.flush()
         return result
@@ -221,15 +125,8 @@ class AccountService:
         account = await AccountService.get_by_id(db, account_id, owner_user_id)
         if not account or not account.phone:
             return {"success": False, "message": "Account not found"}
-        if not AccountService._has_api_credentials(account):
-            return AccountService._credentials_error()
 
-        result = await telethon_manager.sign_in(
-            account.phone,
-            account.api_id,
-            code,
-            password,
-        )
+        result = await telethon_manager.sign_in(account.phone, code, password)
 
         if result.get("need_2fa"):
             return result
@@ -251,18 +148,8 @@ class AccountService:
         account = await AccountService.get_by_id(db, account_id, owner_user_id)
         if not account or not account.session_data:
             return {"status": "logged_out", "user_info": None}
-        if not AccountService._has_api_credentials(account):
-            return {
-                "status": "logged_out",
-                "user_info": None,
-                "message": "账号未配置 Telegram API ID 或 API HASH",
-            }
 
-        status = await telethon_manager.check_status(
-            account.session_data,
-            account.api_id,
-            AccountService.get_api_hash(account),
-        )
+        status = await telethon_manager.check_status(account.session_data)
 
         if status["status"] == "active":
             account.status = AccountStatus.ACTIVE
@@ -279,7 +166,7 @@ class AccountService:
             return {"success": False, "message": "Account not found"}
 
         if account.phone:
-            await telethon_manager.disconnect_phone(account.phone, account.api_id)
+            await telethon_manager.disconnect_phone(account.phone)
 
         account.session_data = None
         account.status = AccountStatus.LOGGED_OUT
