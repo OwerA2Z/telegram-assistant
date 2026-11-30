@@ -84,6 +84,10 @@ class TaskListResponse(BaseModel):
     total: int
 
 
+class TaskBatchDeleteRequest(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=200)
+
+
 class TaskTestSendRequest(BaseModel):
     account_id: int = Field(ge=1)
     group_id: int = Field(ge=1)
@@ -105,7 +109,9 @@ class TaskQueueItemOut(BaseModel):
     task_id: Optional[int] = None
     task_name: str
     account_id: Optional[int] = None
+    account_name: Optional[str] = None
     group_id: Optional[int] = None
+    group_name: Optional[str] = None
     status: str
     available_at: datetime
     attempts: int

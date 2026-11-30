@@ -62,6 +62,14 @@ export async function deleteTask(id: number) {
   return res.data;
 }
 
+export async function batchDeleteTasks(ids: number[]) {
+  const res = await api.post("/api/tasks/batch-delete", { ids });
+  return {
+    deleted_count: (res.data.data?.deleted_count as number) ?? 0,
+    message: (res.data.message as string) || "批量删除完成",
+  };
+}
+
 export async function pauseTask(id: number) {
   const res = await api.post(`/api/tasks/${id}/pause`);
   return res.data.data;

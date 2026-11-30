@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class MessageLogOut(BaseModel):
@@ -25,3 +25,7 @@ class MessageLogOut(BaseModel):
 class MessageLogListResponse(BaseModel):
     items: list[MessageLogOut]
     total: int
+
+
+class MessageLogBatchDeleteRequest(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)

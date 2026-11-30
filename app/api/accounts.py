@@ -30,7 +30,7 @@ async def list_accounts(
         skip=skip,
         limit=limit,
     )
-    total = len(items)
+    total = await AccountService.count(db, owner_user_id=current_user.id)
     return success_response(
         AccountListResponse(
             items=[AccountOut.model_validate(a) for a in items],

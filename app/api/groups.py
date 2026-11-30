@@ -33,7 +33,7 @@ async def list_groups(
         skip=skip,
         limit=limit,
     )
-    total = len(items)
+    total = await GroupService.count(db, owner_user_id=current_user.id)
     return success_response(
         GroupListResponse(
             items=[GroupOut.model_validate(g) for g in items],

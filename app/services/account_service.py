@@ -1,7 +1,7 @@
 from typing import Optional
 
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account, AccountStatus, AccountType
@@ -73,6 +73,15 @@ class AccountService:
             .order_by(Account.id.desc())
         )
         return list(result.scalars().all())
+
+    @staticmethod
+    async def count(db: AsyncSession, owner_user_id: int) -> int:
+        result = await db.execute(
+            select(func.count(Account.id)).where(
+                Account.owner_user_id == owner_user_id
+            )
+        )
+        return result.scalar() or 0
 
     @staticmethod
     async def update(

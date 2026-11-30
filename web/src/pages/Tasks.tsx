@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type Key, useState } from "react";
 import {
   Button,
   Table,
@@ -16,13 +16,14 @@ import {
   message,
   Card,
 } from "antd";
-import { PlusOutlined } from "@ant-design/icons";
+import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   fetchTasks,
   createTask,
   updateTask,
   deleteTask,
+  batchDeleteTasks,
   pauseTask,
   resumeTask,
   runTaskNow,
@@ -112,6 +113,7 @@ function normalizeMessages(task: Task): TaskMessageItem[] {
 export function Tasks() {
   const [open, setOpen] = useState(false);
   const [editRecord, setEditRecord] = useState<Task | null>(null);
+  const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
   const [form] = Form.useForm<TaskFormValues>();
   const qc = useQueryClient();
 
@@ -155,7 +157,28 @@ export function Tasks() {
 
   const deleteMut = useMutation({
     mutationFn: (id: number) => deleteTask(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["tasks"] }),
+    onSuccess: (_res, id) => {
+      message.success("任务已删除");
+      setSelectedRowKeys((prev) => prev.filter((key) => Number(key) !== id));
+      qc.invalidateQueries({ queryKey: ["tasks"] });
+      qc.invalidateQueries({ queryKey: ["task-queue"] });
+    },
+    onError: (err: Error) => {
+      message.error(err.message || "删除任务失败");
+    },
+  });
+
+  const batchDeleteMut = useMutation({
+    mutationFn: (ids: number[]) => batchDeleteTasks(ids),
+    onSuccess: (res) => {
+      message.success(res.message);
+      setSelectedRowKeys([]);
+      qc.invalidateQueries({ queryKey: ["tasks"] });
+      qc.invalidateQueries({ queryKey: ["task-queue"] });
+    },
+    onError: (err: Error) => {
+      message.error(err.message || "批量删除任务失败");
+    },
   });
 
   const pauseMut = useMutation({
@@ -368,6 +391,7 @@ export function Tasks() {
   ];
 
   const triggerType = Form.useWatch("trigger_type", form);
+  const selectedIds = selectedRowKeys.map((key) => Number(key));
 
   return (
     <div>
@@ -375,16 +399,32 @@ export function Tasks() {
       <div style={{ marginBottom: 12, color: "#666" }}>
         一个任务可配置多条消息。每次任务触发后，会先等待任务级随机延迟，再按消息顺序全部发完；每条消息发完后，再按该消息配置的间隔等待下一条。
       </div>
-      <Button
-        type="primary"
-        icon={<PlusOutlined />}
-        onClick={openCreateModal}
-        style={{ marginBottom: 16 }}
-      >
-        创建任务
-      </Button>
+      <Space style={{ marginBottom: 16 }} wrap>
+        <Button type="primary" icon={<PlusOutlined />} onClick={openCreateModal}>
+          创建任务
+        </Button>
+        <Popconfirm
+          title={`确认删除选中的 ${selectedIds.length} 个任务？`}
+          description="将同时移除定时调度并取消这些任务尚未执行的排队记录"
+          disabled={selectedIds.length === 0}
+          onConfirm={() => batchDeleteMut.mutate(selectedIds)}
+        >
+          <Button
+            danger
+            icon={<DeleteOutlined />}
+            disabled={selectedIds.length === 0}
+            loading={batchDeleteMut.isPending}
+          >
+            批量删除{selectedIds.length > 0 ? ` (${selectedIds.length})` : ""}
+          </Button>
+        </Popconfirm>
+      </Space>
       <Table
         rowKey="id"
+        rowSelection={{
+          selectedRowKeys,
+          onChange: (keys) => setSelectedRowKeys(keys),
+        }}
         columns={columns}
         dataSource={data?.items ?? []}
         loading={isLoading}

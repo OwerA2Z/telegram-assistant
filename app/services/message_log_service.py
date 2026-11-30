@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import select, func
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -100,3 +100,58 @@ class MessageLogService:
             stmt = stmt.where(MessageLog.status == status)
         result = await db.execute(stmt)
         return result.scalar() or 0
+
+    @staticmethod
+    async def delete(
+        db: AsyncSession,
+        log_id: int,
+        owner_user_id: int,
+    ) -> bool:
+        """删除单条发送日志，严格按 owner_user_id 校验归属。"""
+        result = await db.execute(
+            delete(MessageLog).where(
+                MessageLog.id == log_id,
+                MessageLog.owner_user_id == owner_user_id,
+            )
+        )
+        await db.flush()
+        return bool(result.rowcount)
+
+    @staticmethod
+    async def batch_delete(
+        db: AsyncSession,
+        log_ids: list[int],
+        owner_user_id: int,
+    ) -> int:
+        """批量删除指定发送日志，忽略不属于当前用户的记录。"""
+        unique_ids = list(dict.fromkeys(log_ids))
+        if not unique_ids:
+            return 0
+        result = await db.execute(
+            delete(MessageLog).where(
+                MessageLog.id.in_(unique_ids),
+                MessageLog.owner_user_id == owner_user_id,
+            )
+        )
+        await db.flush()
+        return int(result.rowcount or 0)
+
+    @staticmethod
+    async def clear(
+        db: AsyncSession,
+        owner_user_id: int,
+        task_id: Optional[int] = None,
+        account_id: Optional[int] = None,
+        status: Optional[str] = None,
+    ) -> int:
+        """按可选筛选条件清空当前用户的发送日志。"""
+        stmt = delete(MessageLog).where(MessageLog.owner_user_id == owner_user_id)
+        if task_id is not None:
+            stmt = stmt.where(MessageLog.task_id == task_id)
+        if account_id is not None:
+            stmt = stmt.where(MessageLog.account_id == account_id)
+        if status:
+            stmt = stmt.where(MessageLog.status == status)
+        result = await db.execute(stmt)
+        await db.flush()
+        return int(result.rowcount or 0)

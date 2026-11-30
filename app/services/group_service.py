@@ -1,6 +1,6 @@
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.group import Group
@@ -67,6 +67,13 @@ class GroupService:
             .order_by(Group.id.desc())
         )
         return list(result.scalars().all())
+
+    @staticmethod
+    async def count(db: AsyncSession, owner_user_id: int) -> int:
+        result = await db.execute(
+            select(func.count(Group.id)).where(Group.owner_user_id == owner_user_id)
+        )
+        return result.scalar() or 0
 
     @staticmethod
     async def update(

@@ -1,14 +1,19 @@
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 from sqlalchemy import select, text
-from starlette.status import HTTP_401_UNAUTHORIZED
 
+from app.api.accounts import router as accounts_router
+from app.api.admin_users import router as admin_users_router
+from app.api.auth import router as auth_router
+from app.api.groups import router as groups_router
+from app.api.logs import router as logs_router
+from app.api.system_settings import router as system_settings_router
+from app.api.tasks import router as tasks_router
 from app.core.config import get_settings
-from app.core.security import decode_access_token
 from app.db.bootstrap import prepare_database
 from app.db.redis import check_redis, redis
 from app.db.session import async_session_factory, engine
@@ -20,13 +25,6 @@ from app.workers.scheduler import (
     start_scheduler,
 )
 from app.workers.task_executor import task_executor
-from app.api.accounts import router as accounts_router
-from app.api.admin_users import router as admin_users_router
-from app.api.groups import router as groups_router
-from app.api.tasks import router as tasks_router
-from app.api.auth import router as auth_router
-from app.api.logs import router as logs_router
-from app.api.system_settings import router as system_settings_router
 
 settings = get_settings()
 
@@ -40,15 +38,23 @@ async def _load_active_tasks():
             )
         )
         tasks = result.scalars().all()
+        loaded = 0
         for task in tasks:
-            await add_task_job(task)
-        logger.info(f"Loaded {len(tasks)} active tasks into scheduler")
+            try:
+                await add_task_job(task)
+                loaded += 1
+            except Exception as exc:
+                # 隔离单条损坏的触发器配置，避免个别脏任务阻断整个服务启动。
+                logger.error(f"Failed to load task {task.id} ({task.name}) into scheduler: {exc}")
+        logger.info(f"Loaded {loaded}/{len(tasks)} active tasks into scheduler")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info(f"{settings.APP_NAME} starting...")
-    await prepare_database()
+    # 容器入口脚本已完成建表与迁移时会显式跳过，避免单次启动重复执行两遍初始化。
+    if not settings.SKIP_STARTUP_DB_PREPARE:
+        await prepare_database()
     task_executor.start_worker()
     start_scheduler()
     await _load_active_tasks()
@@ -66,14 +72,17 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+cors_origins = settings.cors_origins_list
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=cors_origins,
+    # 当允许任意来源 '*' 时禁用 credentials，遵循浏览器 CORS 规范。
+    allow_credentials="*" not in cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# 除 /api/auth/login 与 /health 外，所有业务路由均通过 get_current_admin_user 统一完成鉴权。
 app.include_router(auth_router)
 app.include_router(admin_users_router)
 app.include_router(accounts_router)
@@ -81,38 +90,6 @@ app.include_router(groups_router)
 app.include_router(tasks_router)
 app.include_router(logs_router)
 app.include_router(system_settings_router)
-
-# Auth middleware — protect all /api routes except auth/login
-@app.middleware("http")
-async def auth_middleware(request: Request, call_next):
-    if _should_skip_auth(request.url.path):
-        return await call_next(request)
-
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        from starlette.responses import JSONResponse
-        return JSONResponse(
-            {"success": False, "data": None, "message": "Not authenticated"},
-            status_code=HTTP_401_UNAUTHORIZED,
-        )
-    try:
-        token = auth_header.removeprefix("Bearer ")
-        decode_access_token(token)
-    except Exception:
-        from starlette.responses import JSONResponse
-        return JSONResponse(
-            {"success": False, "data": None, "message": "Invalid or expired token"},
-            status_code=HTTP_401_UNAUTHORIZED,
-        )
-    return await call_next(request)
-
-
-def _should_skip_auth(path: str) -> bool:
-    return (
-        path == "/health"
-        or path == "/api/auth/login"
-        or not path.startswith("/api")
-    )
 
 
 @app.get("/health")

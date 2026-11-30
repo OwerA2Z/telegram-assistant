@@ -26,5 +26,32 @@ export async function fetchLogs(
   const res = await api.get("/api/logs", {
     params: { skip, limit, task_id, status, account_id },
   });
-  return res.data.data;
+  return res.data.data as { items: MessageLog[]; total: number };
+}
+
+export async function deleteLog(id: number) {
+  const res = await api.delete(`/api/logs/${id}`);
+  return {
+    message: (res.data.message as string) || "日志已删除",
+  };
+}
+
+export async function batchDeleteLogs(ids: number[]) {
+  const res = await api.post("/api/logs/batch-delete", { ids });
+  return {
+    deleted_count: (res.data.data?.deleted_count as number) ?? 0,
+    message: (res.data.message as string) || "批量删除完成",
+  };
+}
+
+export async function clearLogs(params: {
+  task_id?: number;
+  status?: string;
+  account_id?: number;
+} = {}) {
+  const res = await api.delete("/api/logs", { params });
+  return {
+    deleted_count: (res.data.data?.deleted_count as number) ?? 0,
+    message: (res.data.message as string) || "日志已清空",
+  };
 }
