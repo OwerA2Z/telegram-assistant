@@ -30,6 +30,7 @@ def build_trigger(task: Task):
             year=config.get("year"),
             month=config.get("month"),
             day=config.get("day"),
+            day_of_week=config.get("day_of_week"),
             hour=config.get("hour"),
             minute=config.get("minute"),
             second=config.get("second"),

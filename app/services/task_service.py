@@ -252,6 +252,32 @@ class TaskService:
         return True
 
     @staticmethod
+    async def batch_delete(
+        db: AsyncSession,
+        task_ids: list[int],
+        owner_user_id: int,
+    ) -> int:
+        """批量删除当前用户的任务，同步清理定时调度 job 与待执行队列记录。"""
+        unique_ids = list(dict.fromkeys(task_ids))
+        if not unique_ids:
+            return 0
+        result = await db.execute(
+            select(Task)
+            .options(selectinload(Task.messages))
+            .where(
+                Task.id.in_(unique_ids),
+                Task.owner_user_id == owner_user_id,
+            )
+        )
+        tasks = list(result.scalars().all())
+        for task in tasks:
+            await remove_task_job(task.id)
+            await TaskQueueService.cancel_pending_for_task(db, task.id)
+            await db.delete(task)
+        await db.flush()
+        return len(tasks)
+
+    @staticmethod
     async def pause(
         db: AsyncSession,
         task_id: int,
@@ -276,6 +302,9 @@ class TaskService:
         if not task:
             return None
         task.status = TaskStatus.ACTIVE
-        await resume_task_job(task.id)
+        resumed = await resume_task_job(task.id)
+        # 服务重启时不会加载 PAUSED 任务；恢复时若调度器中不存在对应 job，必须重新注册。
+        if not resumed and task.is_active:
+            await add_task_job(task)
         await db.flush()
         return task

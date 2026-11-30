@@ -1,6 +1,6 @@
 import asyncio
-import io
 from dataclasses import dataclass, field
+import time
 from typing import Optional
 
 from loguru import logger
@@ -20,6 +20,9 @@ from app.services.session_store import decrypt_session, encrypt_session
 settings = get_settings()
 
 
+PENDING_CLIENT_TTL_SECONDS = 600
+
+
 @dataclass
 class ClientState:
     phone: str
@@ -27,6 +30,7 @@ class ClientState:
     phone_code_hash: str = ""
     is_authorized: bool = False
     user_info: Optional[dict] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.monotonic)
 
 
 class TelethonManager:
@@ -50,8 +54,23 @@ class TelethonManager:
             system_version="4.16.30-vxCUSTOM",
         )
 
+    async def cleanup_expired_pending_clients(
+        self, ttl_seconds: float = PENDING_CLIENT_TTL_SECONDS
+    ) -> int:
+        """回收长时间未完成验证码登录的临时客户端，避免内存与 TCP 连接泄漏。"""
+        now = time.monotonic()
+        expired_phones = [
+            phone
+            for phone, state in self._clients.items()
+            if (now - state.created_at) >= ttl_seconds
+        ]
+        for phone in expired_phones:
+            await self.disconnect_phone(phone)
+        return len(expired_phones)
+
     async def send_code(self, phone: str) -> dict:
         async with self._lock:
+            await self.cleanup_expired_pending_clients()
             if phone in self._clients and self._clients[phone].client:
                 await self._clients[phone].client.disconnect()
 
@@ -115,14 +134,16 @@ class TelethonManager:
 
         session_str = state.client.session.save()
         encrypted = encrypt_session(session_str)
+        user_info = state.user_info
 
-        self._clients[phone] = state
+        # 登录凭据已持久化为 StringSession，立即断开并清理临时登录客户端，防止连接泄漏。
+        await self.disconnect_phone(phone)
 
         logger.info(f"Login successful for {phone} (user_id={me.id})")
         return {
             "success": True,
             "session_data": encrypted,
-            "user_info": state.user_info,
+            "user_info": user_info,
         }
 
     async def get_client(self, encrypted_session: str) -> Optional[TelegramClient]:

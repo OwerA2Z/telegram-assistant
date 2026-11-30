@@ -1,9 +1,9 @@
 import asyncio
-import time as time_module
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 import re
-from typing import Optional, Union
-from urllib.parse import urlparse
+import time as time_module
+from typing import Any, Optional, Union
 
 from loguru import logger
 from telethon import functions, types
@@ -14,9 +14,12 @@ from telethon.errors import (
     UserBannedInChannelError,
 )
 
+from app.core.config import get_settings
 from app.models.account import Account, AccountType
 from app.models.group import Group
 from app.services.telethon_client import telethon_manager
+
+settings = get_settings()
 
 
 @dataclass
@@ -28,10 +31,50 @@ class SendResult:
     execution_time_ms: float = 0.0
 
 
+@dataclass
+class TelethonSendSession:
+    """单批次消息复用的 Telethon 连接与目标实体缓存。"""
+
+    account: Account
+    client: Any = None
+    resolved_targets: dict[int, tuple[Any, Optional[int]]] = field(default_factory=dict)
+
+    async def ensure_client(self):
+        if self.client is not None:
+            if not hasattr(self.client, "is_connected") or self.client.is_connected():
+                return self.client
+            await self.close()
+        self.client = await telethon_manager.get_client(self.account.session_data)
+        return self.client
+
+    async def reset(self) -> None:
+        await self.close()
+        self.resolved_targets.clear()
+
+    async def close(self) -> None:
+        if self.client is not None:
+            try:
+                if not hasattr(self.client, "is_connected") or self.client.is_connected():
+                    await self.client.disconnect()
+            except Exception:
+                pass
+            finally:
+                self.client = None
+
+
 class MessageEngine:
     _TOPIC_LINK_PATTERN = re.compile(
         r"^https?://t\.me/(?:(?P<internal>c)/(?P<internal_chat>\d+)/(?P<internal_msg>\d+)|(?P<username>[A-Za-z0-9_]+)/(?P<public_msg>\d+))/?(?:\?.*)?$"
     )
+
+    @asynccontextmanager
+    async def batch_session(self, account: Account):
+        """在多条消息发送期间复用同一个 Telethon 客户端连接，退出时统一断开。"""
+        session = TelethonSendSession(account=account)
+        try:
+            yield session
+        finally:
+            await session.close()
 
     async def send(
         self,
@@ -39,6 +82,7 @@ class MessageEngine:
         group: Group,
         content: str,
         max_retries: int = 3,
+        session: Optional[TelethonSendSession] = None,
     ) -> SendResult:
         start = time_module.time()
 
@@ -56,7 +100,7 @@ class MessageEngine:
                 execution_time_ms=(time_module.time() - start) * 1000,
             )
         return await self._send_via_telethon(
-            account, group, content, max_retries, start
+            account, group, content, max_retries, start, session=session
         )
 
     async def _send_via_telethon(
@@ -66,13 +110,19 @@ class MessageEngine:
         content: str,
         max_retries: int,
         start: float,
+        session: Optional[TelethonSendSession] = None,
     ) -> SendResult:
         last_error = None
+        owns_client = session is None
 
         for attempt in range(max_retries + 1):
             client = None
             try:
-                client = await telethon_manager.get_client(account.session_data)
+                if session is not None:
+                    client = await session.ensure_client()
+                else:
+                    client = await telethon_manager.get_client(account.session_data)
+
                 if not client:
                     return SendResult(
                         success=False,
@@ -80,8 +130,15 @@ class MessageEngine:
                         execution_time_ms=(time_module.time() - start) * 1000,
                     )
 
-                entity = await self._resolve_entity(client, group)
-                topic_id = await self._resolve_topic_id(client, group, entity)
+                cached = session.resolved_targets.get(group.id) if session is not None else None
+                if cached is not None:
+                    entity, topic_id = cached
+                else:
+                    entity = await self._resolve_entity(client, group)
+                    topic_id = await self._resolve_topic_id(client, group, entity)
+                    if session is not None and group.id is not None:
+                        session.resolved_targets[group.id] = (entity, topic_id)
+
                 sent_message_id = None
                 if topic_id:
                     # 论坛主题使用 top_msg_id 约束目标线程；若主题不存在则直接失败，不降级到主群。
@@ -105,7 +162,9 @@ class MessageEngine:
                 else:
                     msg = await client.send_message(entity, content)
                     sent_message_id = msg.id
-                await client.disconnect()
+
+                if owns_client:
+                    await client.disconnect()
 
                 logger.info(
                     f"Telethon: sent to {group.chat_id or group.username}, msg_id={sent_message_id}"
@@ -118,12 +177,17 @@ class MessageEngine:
 
             except FloodWaitError as e:
                 logger.warning(f"FloodWait {e.seconds}s, attempt {attempt + 1}")
-                last_error = str(e)
-                if attempt < max_retries:
+                last_error = f"FloodWait: {e.seconds}s"
+                # 仅在等待秒数处于可容忍上限内且仍有重试次数时休眠并继续重试，否则快速失败避免长时间占协程。
+                if (
+                    attempt < max_retries
+                    and e.seconds <= settings.FLOOD_WAIT_MAX_SLEEP_SECONDS
+                ):
                     await asyncio.sleep(e.seconds + 1)
+                    continue
                 return SendResult(
                     success=False,
-                    error=f"FloodWait: {e.seconds}s",
+                    error=last_error,
                     flood_wait_seconds=e.seconds,
                     execution_time_ms=(time_module.time() - start) * 1000,
                 )
@@ -152,22 +216,25 @@ class MessageEngine:
             except Exception as e:
                 logger.error(f"Telethon send error (attempt {attempt + 1}): {e}")
                 last_error = str(e)
+                if session is not None:
+                    # 发生连接或实体异常时重置复用会话，确保下一次重试重新建连与解析。
+                    await session.reset()
                 if attempt < max_retries:
                     await asyncio.sleep(2 ** attempt)
 
             finally:
-                try:
-                    if client and client.is_connected():
-                        await client.disconnect()
-                except Exception:
-                    pass
+                if owns_client:
+                    try:
+                        if client and client.is_connected():
+                            await client.disconnect()
+                    except Exception:
+                        pass
 
         return SendResult(
             success=False,
             error=last_error or "Max retries exceeded",
             execution_time_ms=(time_module.time() - start) * 1000,
         )
-
 
     async def _resolve_entity(self, client, group: Group):
         topic_target = self._parse_topic_link(group.invite_link)
