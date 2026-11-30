@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "change-me-in-production"
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
+    CORS_ORIGINS: str = "*"
+    SKIP_STARTUP_DB_PREPARE: bool = False
 
     # ── Database ──────────────────────
     DATABASE_URL: str = "postgresql+asyncpg://telegram:telegram_secret@postgres:5432/telegram_auto"
@@ -32,6 +34,15 @@ class Settings(BaseSettings):
     GROUP_RATE_LIMIT: int = 5
     RATE_WINDOW_SECONDS: int = 60
 
+    # ── Task Queue & Worker ───────────
+    QUEUE_LOCK_TTL_SECONDS: int = 180
+    QUEUE_RUNNING_LEASE_SECONDS: int = 180
+    QUEUE_HEARTBEAT_INTERVAL_SECONDS: int = 30
+    QUEUE_POLL_INTERVAL_SECONDS: float = 1.0
+    QUEUE_MAX_CONCURRENCY: int = 20
+    QUEUE_SHUTDOWN_TIMEOUT_SECONDS: float = 30.0
+    FLOOD_WAIT_MAX_SLEEP_SECONDS: int = 60
+
     # ── Logging ───────────────────────
     LOG_LEVEL: str = "INFO"
     LOG_RETENTION_DAYS: int = 30
@@ -41,6 +52,11 @@ class Settings(BaseSettings):
     ADMIN_PASSWORD: str = "admin123"
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        origins = [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+        return origins or ["*"]
 
     @field_validator("TELEGRAM_API_ID", mode="before")
     @classmethod

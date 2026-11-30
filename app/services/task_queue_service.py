@@ -6,7 +6,7 @@ from typing import Optional
 
 from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 
 from app.models.task import Task
 from app.models.task_queue_item import TaskQueueItem, TaskQueueStatus
@@ -91,6 +91,13 @@ class TaskQueueService:
         limit: int = 100,
     ) -> list[TaskQueueItem]:
         now = datetime.now(timezone.utc)
+        # 单条 SQL 过滤掉“同账号存在更早活跃记录”的行，消除 N+1 查库并防止单账号积压饿死其他账号。
+        earlier = aliased(TaskQueueItem)
+        no_earlier_active = ~exists().where(
+            earlier.account_id == TaskQueueItem.account_id,
+            earlier.id < TaskQueueItem.id,
+            earlier.status.in_(TaskQueueService.ACTIVE_STATUSES),
+        )
         result = await db.execute(
             select(TaskQueueItem)
             .where(
@@ -98,22 +105,17 @@ class TaskQueueService:
                     (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
                 ),
                 TaskQueueItem.available_at <= now,
+                or_(TaskQueueItem.account_id.is_(None), no_earlier_active),
             )
             .order_by(TaskQueueItem.id)
             .limit(limit)
         )
-        candidates = []
-        for item in result.scalars().all():
-            if await TaskQueueService._has_earlier_active_item(db, item):
-                continue
-            candidates.append(item)
-        return candidates
+        return list(result.scalars().all())
 
     @staticmethod
     async def find_candidate(db: AsyncSession) -> Optional[TaskQueueItem]:
         """兼容单条领取场景，worker 批量扫描使用 find_candidates。"""
-        # 不能只查一行：首条可能被同账号前序任务挡住，后面的其他账号任务仍应继续消费。
-        candidates = await TaskQueueService.find_candidates(db, limit=100)
+        candidates = await TaskQueueService.find_candidates(db, limit=1)
         return candidates[0] if candidates else None
 
     @staticmethod
@@ -379,20 +381,110 @@ class TaskQueueService:
         await db.flush()
 
     @staticmethod
+    async def cancel_item(
+        db: AsyncSession,
+        item_id: int,
+        owner_user_id: int,
+    ) -> tuple[bool, str, Optional[TaskQueueItem]]:
+        """手动取消单条尚未执行的队列记录（仅 pending / delayed 可取消）。"""
+        result = await db.execute(
+            select(TaskQueueItem)
+            .options(
+                selectinload(TaskQueueItem.task),
+                selectinload(TaskQueueItem.account),
+                selectinload(TaskQueueItem.group),
+            )
+            .where(
+                TaskQueueItem.id == item_id,
+                TaskQueueItem.owner_user_id == owner_user_id,
+            )
+            .with_for_update()
+        )
+        item = result.scalar_one_or_none()
+        if not item:
+            return False, "队列记录不存在", None
+        if item.status not in (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED):
+            return False, "仅待执行或延迟等待状态的记录允许取消", item
+
+        item.status = TaskQueueStatus.CANCELLED
+        item.completed_at = datetime.now(timezone.utc)
+        item.last_error = "管理员手动取消"
+        await db.flush()
+        return True, "队列任务已取消", item
+
+    @staticmethod
+    async def retry_item(
+        db: AsyncSession,
+        item_id: int,
+        owner_user_id: int,
+    ) -> tuple[bool, str, Optional[TaskQueueItem]]:
+        """基于失败或已取消的队列快照新建待执行记录，保留原记录用于审计。"""
+        result = await db.execute(
+            select(TaskQueueItem).where(
+                TaskQueueItem.id == item_id,
+                TaskQueueItem.owner_user_id == owner_user_id,
+            )
+        )
+        source = result.scalar_one_or_none()
+        if not source:
+            return False, "队列记录不存在", None
+        if source.status not in (TaskQueueStatus.FAILED, TaskQueueStatus.CANCELLED):
+            return False, "仅失败或已取消状态的记录支持重试", source
+
+        now = datetime.now(timezone.utc)
+        new_item = TaskQueueItem(
+            task_id=source.task_id,
+            owner_user_id=source.owner_user_id,
+            account_id=source.account_id,
+            group_id=source.group_id,
+            status=TaskQueueStatus.PENDING,
+            available_at=now,
+            message_content=source.message_content,
+            messages_json=source.messages_json,
+            random_delay_min=source.random_delay_min,
+            random_delay_max=source.random_delay_max,
+            max_retries=source.max_retries,
+            end_time=source.end_time,
+            max_attempts=1,
+        )
+        db.add(new_item)
+        await db.flush()
+        loaded = await db.execute(
+            select(TaskQueueItem)
+            .options(
+                selectinload(TaskQueueItem.task),
+                selectinload(TaskQueueItem.account),
+                selectinload(TaskQueueItem.group),
+            )
+            .where(TaskQueueItem.id == new_item.id)
+        )
+        return True, "已重新加入任务队列", loaded.scalar_one()
+
+    @staticmethod
     async def get_all(
         db: AsyncSession,
         owner_user_id: int,
         skip: int = 0,
         limit: int = 50,
         status: Optional[str] = None,
+        account_id: Optional[int] = None,
+        task_id: Optional[int] = None,
     ) -> list[TaskQueueItem]:
         stmt = (
             select(TaskQueueItem)
-            .options(selectinload(TaskQueueItem.task))
+            .options(
+                selectinload(TaskQueueItem.task),
+                selectinload(TaskQueueItem.account),
+                selectinload(TaskQueueItem.group),
+            )
             .where(TaskQueueItem.owner_user_id == owner_user_id)
         )
         if status:
             stmt = stmt.where(TaskQueueItem.status == status)
+        if account_id is not None:
+            stmt = stmt.where(TaskQueueItem.account_id == account_id)
+        if task_id is not None:
+            stmt = stmt.where(TaskQueueItem.task_id == task_id)
         stmt = stmt.order_by(TaskQueueItem.id.desc()).offset(skip).limit(limit)
         result = await db.execute(stmt)
         return list(result.scalars().all())
@@ -402,11 +494,17 @@ class TaskQueueService:
         db: AsyncSession,
         owner_user_id: int,
         status: Optional[str] = None,
+        account_id: Optional[int] = None,
+        task_id: Optional[int] = None,
     ) -> int:
         stmt = select(func.count(TaskQueueItem.id)).where(
             TaskQueueItem.owner_user_id == owner_user_id
         )
         if status:
             stmt = stmt.where(TaskQueueItem.status == status)
+        if account_id is not None:
+            stmt = stmt.where(TaskQueueItem.account_id == account_id)
+        if task_id is not None:
+            stmt = stmt.where(TaskQueueItem.task_id == task_id)
         result = await db.execute(stmt)
         return result.scalar() or 0

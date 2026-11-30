@@ -70,6 +70,8 @@ class TaskQueueItem(Base, TimestampMixin):
     )
 
     task = relationship("Task", back_populates="queue_items", lazy="selectin")
+    account = relationship("Account", lazy="selectin")
+    group = relationship("Group", lazy="selectin")
 
     def __repr__(self) -> str:
         return f"<TaskQueueItem id={self.id} task={self.task_id} status={self.status}>"
