@@ -5,7 +5,11 @@ from app.core.security import get_current_admin_user
 from app.db.session import get_db
 from app.models.admin_user import AdminUser
 from app.schemas.command_set import CommandSetBundleV1
-from app.services.command_set_service import CommandSetService, CommandSetValidationError
+from app.services.command_set_service import (
+    CommandSetSchedulerSyncError,
+    CommandSetService,
+    CommandSetValidationError,
+)
 from app.utils.response import error_response, success_response
 
 router = APIRouter(prefix="/api/command-sets", tags=["CommandSets"])
@@ -26,6 +30,17 @@ async def import_command_set(
     try:
         result = await CommandSetService.import_bundle(
             db, current_user.id, body, dry_run=dry_run
+        )
+    except CommandSetSchedulerSyncError as exc:
+        return error_response(
+            str(exc),
+            data={
+                "result": exc.result.model_dump(),
+                "scheduler_sync_failed": True,
+                "failed_task_ids": exc.failed_task_ids,
+                "errors": exc.errors,
+                "recovery_hint": "请针对失败任务重试恢复或重启调度器触发启动重载",
+            },
         )
     except CommandSetValidationError as exc:
         return error_response(str(exc))

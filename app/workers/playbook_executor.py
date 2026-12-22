@@ -21,9 +21,12 @@ from app.models.playbook_run import (
     PlaybookRunStatus,
 )
 from app.models.playbook_run_step import PlaybookRunStep, PlaybookStepStatus
-from app.services.account_lock_service import AccountLockService
+from app.models.task import Task
+from app.models.task_set_account import TaskSetAccount
+from app.services.account_lock_service import AccountLockService, three_level_serial_guard
 from app.services.account_selector_service import AccountSelectorService
 from app.services.account_service import AccountService
+from app.services.maintenance_state import AdmissionHandle, MaintenanceBlockedError, maintenance_gate
 from app.services.message_engine import InteractiveResult, message_engine
 from app.services.message_log_service import MessageLogService
 from app.services.task_queue_service import TaskQueueService
@@ -228,47 +231,66 @@ class PlaybookExecutor:
         override_vars: Optional[dict[str, Any]] = None,
         wait_completion: bool = False,
     ) -> Optional[PlaybookRun]:
-        """创建 PlaybookRun 快照并异步执行；测试可设 wait_completion=True 同步等待结束。"""
-        now = datetime.now(timezone.utc)
-        execution_token = secrets.token_urlsafe(32)
+        """
+        创建 PlaybookRun 快照并异步执行；测试可设 wait_completion=True 同步等待结束。
+        CR-11：原子准入登记在首行 DB 查询前执行；剧本不存在或移交前任何异常均立即释放计数句柄。
+        """
+        admit_handle = await maintenance_gate.try_admit("playbook")
+        if admit_handle is None:
+            raise MaintenanceBlockedError("系统正在维护排空或更新中，暂不接受新的剧本运行")
 
-        async with db_factory() as db:
-            res = await db.execute(
-                select(Playbook).where(
-                    Playbook.id == playbook_id,
-                    Playbook.owner_user_id == owner_user_id,
+        handed_off = False
+        try:
+            now = datetime.now(timezone.utc)
+            execution_token = secrets.token_urlsafe(32)
+
+            async with db_factory() as db:
+                res = await db.execute(
+                    select(Playbook).where(
+                        Playbook.id == playbook_id,
+                        Playbook.owner_user_id == owner_user_id,
+                    )
+                )
+                pb = res.scalar_one_or_none()
+                if not pb:
+                    return None
+
+                snapshot = self._build_snapshot(pb, override_vars=override_vars)
+                run = PlaybookRun(
+                    playbook_id=pb.id,
+                    owner_user_id=owner_user_id,
+                    snapshot_json=json.dumps(snapshot, ensure_ascii=False),
+                    resolved_roles_json="{}",
+                    context_vars_json=json.dumps(snapshot["vars"], ensure_ascii=False),
+                    current_step_index=0,
+                    status=PlaybookRunStatus.PENDING,
+                    execution_token=execution_token,
+                    heartbeat_at=now,
+                    started_at=now,
+                )
+                pb.last_run_at = now
+                db.add(run)
+                await db.commit()
+                run_id = run.id
+
+            cancel_event = asyncio.Event()
+            self._cancel_events[run_id] = cancel_event
+
+            task = asyncio.create_task(
+                self._execute_run(
+                    run_id,
+                    execution_token,
+                    db_factory,
+                    cancel_event,
+                    admission_handle=admit_handle,
                 )
             )
-            pb = res.scalar_one_or_none()
-            if not pb:
-                return None
-
-            snapshot = self._build_snapshot(pb, override_vars=override_vars)
-            run = PlaybookRun(
-                playbook_id=pb.id,
-                owner_user_id=owner_user_id,
-                snapshot_json=json.dumps(snapshot, ensure_ascii=False),
-                resolved_roles_json="{}",
-                context_vars_json=json.dumps(snapshot["vars"], ensure_ascii=False),
-                current_step_index=0,
-                status=PlaybookRunStatus.PENDING,
-                execution_token=execution_token,
-                heartbeat_at=now,
-                started_at=now,
-            )
-            pb.last_run_at = now
-            db.add(run)
-            await db.commit()
-            run_id = run.id
-
-        cancel_event = asyncio.Event()
-        self._cancel_events[run_id] = cancel_event
-
-        task = asyncio.create_task(
-            self._execute_run(run_id, execution_token, db_factory, cancel_event)
-        )
-        self._running_tasks[run_id] = task
-        task.add_done_callback(lambda _t, rid=run_id: self._running_tasks.pop(rid, None))
+            handed_off = True
+            self._running_tasks[run_id] = task
+            task.add_done_callback(lambda _t, rid=run_id: self._running_tasks.pop(rid, None))
+        finally:
+            if not handed_off:
+                await admit_handle.release()
 
         if wait_completion:
             await task
@@ -491,6 +513,7 @@ class PlaybookExecutor:
         execution_token: str,
         db_factory,
         cancel_event: asyncio.Event,
+        admission_handle: Optional[AdmissionHandle] = None,
     ) -> None:
         heartbeat_stop = asyncio.Event()
         abort_event = asyncio.Event()
@@ -827,6 +850,8 @@ class PlaybookExecutor:
                 except Exception as exc:
                     logger.error(f"PlaybookRun {run_id} release lock error: {exc}")
             self._cancel_events.pop(run_id, None)
+            if admission_handle is not None:
+                await admission_handle.release()
 
     async def _run_step_list(
         self,
@@ -1326,75 +1351,128 @@ class PlaybookExecutor:
                     context_vars.update(extracted)
                     published_vars = dict(extracted)
 
-                # 短事务落盘步骤结果、日志、上下文；命中反挂机词时仍在持 Redis 发信锁期间提交 Account.is_active=False
+                # 短事务落盘步骤结果、日志、上下文；命中反挂机词时按三层锁序持锁至 commit() 提交跨绑定风控态
                 paused_task_ids: list[int] = []
-                async with db_factory() as db:
-                    s_row = await db.get(PlaybookRunStep, step_row_id)
-                    if s_row:
-                        s_row.status = final_step_status
-                        s_row.telegram_message_id = sent_msg_id
-                        s_row.bot_reply_text = reply_text
-                        s_row.bot_reply_msg_id = reply_msg_id
-                        s_row.extracted_vars_json = (
-                            json.dumps(published_vars, ensure_ascii=False)
-                            if published_vars
-                            else None
+                if is_human_verify:
+                    async with db_factory() as peek_db:
+                        pb_set_ids = list(
+                            (
+                                await peek_db.execute(
+                                    select(TaskSetAccount.task_set_id).where(
+                                        TaskSetAccount.account_id == account.id
+                                    )
+                                )
+                            ).scalars().all()
                         )
-                        s_row.error_message = err_msg
-                        s_row.duration_ms = duration_ms
-                        s_row.completed_at = datetime.now(timezone.utc)
-
-                    await MessageLogService.update_result(
-                        db,
-                        log_row_id,
-                        LogStatus.SUCCESS if is_success else LogStatus.FAILED,
-                        error_message=err_msg,
-                        execution_time_ms=duration_ms,
-                        telegram_message_id=sent_msg_id,
-                        bot_reply_text=reply_text,
-                        bot_reply_msg_id=reply_msg_id,
-                        extracted_vars=published_vars or None,
-                    )
-
-                    if published_vars:
-                        await db.execute(
-                            update(PlaybookRun)
-                            .where(
-                                PlaybookRun.id == run_id,
-                                PlaybookRun.execution_token == execution_token,
-                                PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
-                            )
-                            .values(
-                                context_vars_json=json.dumps(context_vars, ensure_ascii=False),
-                                heartbeat_at=datetime.now(timezone.utc),
-                            )
+                        pb_single_ids = list(
+                            (
+                                await peek_db.execute(
+                                    select(Task.id).where(
+                                        Task.account_id == account.id,
+                                        Task.account_selector_json.is_(None),
+                                    )
+                                )
+                            ).scalars().all()
                         )
+                    async with three_level_serial_guard(
+                        account_ids=[account.id],
+                        task_set_ids=pb_set_ids,
+                        task_ids=pb_single_ids,
+                    ):
+                        async with db_factory() as db:
+                            s_row = await db.get(PlaybookRunStep, step_row_id)
+                            if s_row:
+                                s_row.status = final_step_status
+                                s_row.telegram_message_id = sent_msg_id
+                                s_row.bot_reply_text = reply_text
+                                s_row.bot_reply_msg_id = reply_msg_id
+                                s_row.extracted_vars_json = (
+                                    json.dumps(published_vars, ensure_ascii=False)
+                                    if published_vars
+                                    else None
+                                )
+                                s_row.error_message = err_msg
+                                s_row.duration_ms = duration_ms
+                                s_row.completed_at = datetime.now(timezone.utc)
 
-                    if is_human_verify:
-                        paused_task_ids = await AccountService.deactivate_for_human_verify(
+                            await MessageLogService.update_result(
+                                db,
+                                log_row_id,
+                                LogStatus.FAILED,
+                                error_message=err_msg,
+                                execution_time_ms=duration_ms,
+                                telegram_message_id=sent_msg_id,
+                                bot_reply_text=reply_text,
+                                bot_reply_msg_id=reply_msg_id,
+                                extracted_vars=published_vars or None,
+                            )
+                            paused_task_ids = await AccountService.deactivate_for_human_verify(
+                                db,
+                                account.id,
+                                reason=err_msg or "协同剧本命中反挂机验证关键词",
+                                _locks_already_held=True,
+                            )
+                            await db.execute(
+                                update(PlaybookRun)
+                                .where(
+                                    PlaybookRun.id == run_id,
+                                    PlaybookRun.execution_token == execution_token,
+                                )
+                                .values(
+                                    status=PlaybookRunStatus.HUMAN_PAUSED,
+                                    completed_at=datetime.now(timezone.utc),
+                                    error_message=(err_msg or "命中反挂机验证关键词，已暂停账号")[:4000],
+                                )
+                            )
+                            await db.commit()
+                else:
+                    async with db_factory() as db:
+                        s_row = await db.get(PlaybookRunStep, step_row_id)
+                        if s_row:
+                            s_row.status = final_step_status
+                            s_row.telegram_message_id = sent_msg_id
+                            s_row.bot_reply_text = reply_text
+                            s_row.bot_reply_msg_id = reply_msg_id
+                            s_row.extracted_vars_json = (
+                                json.dumps(published_vars, ensure_ascii=False)
+                                if published_vars
+                                else None
+                            )
+                            s_row.error_message = err_msg
+                            s_row.duration_ms = duration_ms
+                            s_row.completed_at = datetime.now(timezone.utc)
+
+                        await MessageLogService.update_result(
                             db,
-                            account.id,
-                            reason=err_msg or "协同剧本命中反挂机验证关键词",
+                            log_row_id,
+                            LogStatus.SUCCESS if is_success else LogStatus.FAILED,
+                            error_message=err_msg,
+                            execution_time_ms=duration_ms,
+                            telegram_message_id=sent_msg_id,
+                            bot_reply_text=reply_text,
+                            bot_reply_msg_id=reply_msg_id,
+                            extracted_vars=published_vars or None,
                         )
-                        await db.execute(
-                            update(PlaybookRun)
-                            .where(
-                                PlaybookRun.id == run_id,
-                                PlaybookRun.execution_token == execution_token,
+
+                        if published_vars:
+                            await db.execute(
+                                update(PlaybookRun)
+                                .where(
+                                    PlaybookRun.id == run_id,
+                                    PlaybookRun.execution_token == execution_token,
+                                    PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
+                                )
+                                .values(
+                                    context_vars_json=json.dumps(context_vars, ensure_ascii=False),
+                                    heartbeat_at=datetime.now(timezone.utc),
+                                )
                             )
-                            .values(
-                                status=PlaybookRunStatus.HUMAN_PAUSED,
-                                completed_at=datetime.now(timezone.utc),
-                                error_message=(err_msg or "命中反挂机验证关键词，已暂停账号")[:4000],
-                            )
-                        )
-                    await db.commit()
+                        await db.commit()
 
                 if paused_task_ids:
-                    from app.workers.scheduler import remove_task_job
+                    from app.workers.scheduler import reconcile_task_jobs
 
-                    for ptid in paused_task_ids:
-                        await remove_task_job(ptid)
+                    await reconcile_task_jobs(paused_task_ids, db_factory=db_factory)
 
                 if is_human_verify:
                     return {
@@ -1566,55 +1644,86 @@ class PlaybookExecutor:
 
             is_human_verify = wait_res.status == "human_verify"
             paused_task_ids: list[int] = []
-            async with db_factory() as db:
-                row = await db.get(PlaybookRunStep, step_row_id)
-                if row:
-                    if is_human_verify:
-                        row.status = PlaybookStepStatus.HUMAN_PAUSED
-                        row.error_message = wait_res.error
-                    elif wait_res.status == "success":
-                        row.status = PlaybookStepStatus.SUCCESS
-                    elif wait_res.status == "failure":
-                        row.status = PlaybookStepStatus.FAILED
-                        row.error_message = wait_res.error
-                    elif cancel_event.is_set() or abort_event.is_set() or redis_lock_lost.is_set():
-                        row.status = PlaybookStepStatus.FAILED
-                        row.error_message = "等待被中止或锁已丢失"
-                    else:
-                        row.status = PlaybookStepStatus.TIMEOUT
-                    row.bot_reply_text = wait_res.bot_reply_text
-                    row.bot_reply_msg_id = wait_res.bot_reply_msg_id
-                    row.duration_ms = wait_res.execution_time_ms or (time.time() - start_ts) * 1000
-                    row.completed_at = datetime.now(timezone.utc)
-
-                if is_human_verify:
-                    # CR-01 & CR-C02：仍在持可续租 Redis 锁期间立即提交 Account.is_active=False 与 PlaybookRun=HUMAN_PAUSED
-                    paused_task_ids = await AccountService.deactivate_for_human_verify(
-                        db,
-                        account.id,
-                        reason=wait_res.error or "剧本等待观察期间命中反挂机验证关键词",
+            if is_human_verify:
+                async with db_factory() as peek_db:
+                    pb_set_ids = list(
+                        (
+                            await peek_db.execute(
+                                select(TaskSetAccount.task_set_id).where(
+                                    TaskSetAccount.account_id == account.id
+                                )
+                            )
+                        ).scalars().all()
                     )
-                    await db.execute(
-                        update(PlaybookRun)
-                        .where(
-                            PlaybookRun.id == run_id,
-                            PlaybookRun.execution_token == execution_token,
-                        )
-                        .values(
-                            status=PlaybookRunStatus.HUMAN_PAUSED,
-                            completed_at=datetime.now(timezone.utc),
-                            error_message=(
-                                wait_res.error or "等待观察期间命中反挂机验证关键词"
-                            )[:4000],
-                        )
+                    pb_single_ids = list(
+                        (
+                            await peek_db.execute(
+                                select(Task.id).where(
+                                    Task.account_id == account.id,
+                                    Task.account_selector_json.is_(None),
+                                )
+                            )
+                        ).scalars().all()
                     )
-                await db.commit()
+                async with three_level_serial_guard(
+                    account_ids=[account.id],
+                    task_set_ids=pb_set_ids,
+                    task_ids=pb_single_ids,
+                ):
+                    async with db_factory() as db:
+                        row = await db.get(PlaybookRunStep, step_row_id)
+                        if row:
+                            row.status = PlaybookStepStatus.HUMAN_PAUSED
+                            row.error_message = wait_res.error
+                            row.bot_reply_text = wait_res.bot_reply_text
+                            row.bot_reply_msg_id = wait_res.bot_reply_msg_id
+                            row.duration_ms = wait_res.execution_time_ms or (time.time() - start_ts) * 1000
+                            row.completed_at = datetime.now(timezone.utc)
+                        paused_task_ids = await AccountService.deactivate_for_human_verify(
+                            db,
+                            account.id,
+                            reason=wait_res.error or "剧本等待观察期间命中反挂机验证关键词",
+                            _locks_already_held=True,
+                        )
+                        await db.execute(
+                            update(PlaybookRun)
+                            .where(
+                                PlaybookRun.id == run_id,
+                                PlaybookRun.execution_token == execution_token,
+                            )
+                            .values(
+                                status=PlaybookRunStatus.HUMAN_PAUSED,
+                                completed_at=datetime.now(timezone.utc),
+                                error_message=(
+                                    wait_res.error or "等待观察期间命中反挂机验证关键词"
+                                )[:4000],
+                            )
+                        )
+                        await db.commit()
+            else:
+                async with db_factory() as db:
+                    row = await db.get(PlaybookRunStep, step_row_id)
+                    if row:
+                        if wait_res.status == "success":
+                            row.status = PlaybookStepStatus.SUCCESS
+                        elif wait_res.status == "failure":
+                            row.status = PlaybookStepStatus.FAILED
+                            row.error_message = wait_res.error
+                        elif cancel_event.is_set() or abort_event.is_set() or redis_lock_lost.is_set():
+                            row.status = PlaybookStepStatus.FAILED
+                            row.error_message = "等待被中止或锁已丢失"
+                        else:
+                            row.status = PlaybookStepStatus.TIMEOUT
+                        row.bot_reply_text = wait_res.bot_reply_text
+                        row.bot_reply_msg_id = wait_res.bot_reply_msg_id
+                        row.duration_ms = wait_res.execution_time_ms or (time.time() - start_ts) * 1000
+                        row.completed_at = datetime.now(timezone.utc)
+                    await db.commit()
 
             if paused_task_ids:
-                from app.workers.scheduler import remove_task_job
+                from app.workers.scheduler import reconcile_task_jobs
 
-                for ptid in paused_task_ids:
-                    await remove_task_job(ptid)
+                await reconcile_task_jobs(paused_task_ids, db_factory=db_factory)
 
             if is_human_verify:
                 return {

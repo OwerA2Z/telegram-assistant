@@ -4,6 +4,14 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.group import Group
+from app.models.task_set import TaskSet
+
+
+class GroupReferencedByTaskSetError(ValueError):
+    def __init__(self, referencing_sets: list[TaskSet]) -> None:
+        self.referencing_sets = referencing_sets
+        names = "、".join(f"#{ts.id} {ts.name}" for ts in referencing_sets)
+        super().__init__(f"该群组正被任务集合引用（{names}），请先修改集合目标群组或删除相关集合后再删除群组")
 
 
 class GroupService:
@@ -92,10 +100,31 @@ class GroupService:
         return group
 
     @staticmethod
+    async def get_referencing_task_sets(
+        db: AsyncSession,
+        group_id: int,
+        owner_user_id: int,
+    ) -> list[TaskSet]:
+        result = await db.execute(
+            select(TaskSet)
+            .where(
+                TaskSet.group_id == group_id,
+                TaskSet.owner_user_id == owner_user_id,
+            )
+            .order_by(TaskSet.id.asc())
+        )
+        return list(result.scalars().all())
+
+    @staticmethod
     async def delete(db: AsyncSession, group_id: int, owner_user_id: int) -> bool:
         group = await GroupService.get_by_id(db, group_id, owner_user_id)
         if not group:
             return False
+        referencing = await GroupService.get_referencing_task_sets(
+            db, group_id, owner_user_id
+        )
+        if referencing:
+            raise GroupReferencedByTaskSetError(referencing)
         await db.delete(group)
         await db.flush()
         return True

@@ -1,0 +1,17 @@
+[Unit]
+Description=Telegram Assistant Host Online Updater (Restricted Unix Socket)
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO_DIR__
+EnvironmentFile=__REPO_DIR__/.env
+ExecStart=/usr/bin/env python3 __REPO_DIR__/scripts/host_updater.py --repo-dir __REPO_DIR__ --branch __BRANCH__ --socket __REPO_DIR__/.updater/updater.sock
+Restart=on-failure
+RestartSec=3
+UMask=0027
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

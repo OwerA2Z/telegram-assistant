@@ -4,6 +4,9 @@ export interface TaskQueueItem {
   id: number;
   task_id?: number | null;
   task_name: string;
+  managed_task_set_id?: number | null;
+  task_set_name?: string | null;
+  is_managed?: boolean;
   account_id?: number | null;
   account_name?: string | null;
   group_id?: number | null;

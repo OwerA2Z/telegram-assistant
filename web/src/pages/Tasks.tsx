@@ -1,4 +1,5 @@
 import { type Key, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   Button,
   Card,
@@ -27,6 +28,7 @@ import {
   createTask,
   deleteTask,
   fetchTasks,
+  fetchTaskStats,
   pauseTask,
   resumeTask,
   runTaskNow,
@@ -135,15 +137,23 @@ function normalizeMessages(task: Task): TaskMessageItem[] {
 }
 
 export function Tasks() {
+  const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [editRecord, setEditRecord] = useState<Task | null>(null);
   const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
+  const [source, setSource] = useState<"manual" | "task_set" | "all">("manual");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   const [form] = Form.useForm<TaskFormValues>();
   const qc = useQueryClient();
 
   const { data, isLoading } = useQuery({
-    queryKey: ["tasks"],
-    queryFn: () => fetchTasks(0, 100),
+    queryKey: ["tasks", source, page, pageSize],
+    queryFn: () => fetchTasks((page - 1) * pageSize, pageSize, undefined, source),
+  });
+  const { data: statsData } = useQuery({
+    queryKey: ["tasks", "stats"],
+    queryFn: fetchTaskStats,
   });
   const { data: accountsData } = useQuery({
     queryKey: ["accounts", "senders"],
@@ -214,11 +224,13 @@ export function Tasks() {
   const pauseMut = useMutation({
     mutationFn: (id: number) => pauseTask(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["tasks"] }),
+    onError: (err: Error) => message.error(err.message || "暂停任务失败"),
   });
 
   const resumeMut = useMutation({
     mutationFn: (id: number) => resumeTask(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["tasks"] }),
+    onError: (err: Error) => message.error(err.message || "恢复任务失败"),
   });
 
   const runNowMut = useMutation({
@@ -430,6 +442,22 @@ export function Tasks() {
   const columns = [
     { title: "ID", dataIndex: "id", width: 60 },
     {
+      title: "来源",
+      width: 150,
+      render: (_: unknown, record: Task) =>
+        record.is_managed && record.task_set_id ? (
+          <Tag
+            color="purple"
+            style={{ cursor: "pointer" }}
+            onClick={() => navigate(`/task-sets?id=${record.task_set_id}`)}
+          >
+            任务集合: {record.task_set_name || `#${record.task_set_id}`}
+          </Tag>
+        ) : (
+          <Tag>手动任务</Tag>
+        ),
+    },
+    {
       title: "名称 / Code",
       width: 190,
       render: (_: unknown, record: Task) => (
@@ -527,29 +555,43 @@ export function Tasks() {
     {
       title: "操作",
       key: "actions",
-      width: 240,
+      width: 260,
       render: (_: unknown, record: Task) => (
         <Space wrap>
           <Button size="small" onClick={() => runNowMut.mutate(record.id)}>
             立即执行
           </Button>
-          {record.status === "active" ? (
-            <Button size="small" onClick={() => pauseMut.mutate(record.id)}>
-              暂停
+          {record.is_managed ? (
+            <Button
+              size="small"
+              type="link"
+              onClick={() =>
+                navigate(record.task_set_id ? `/task-sets?id=${record.task_set_id}` : "/task-sets")
+              }
+            >
+              前往集合管理
             </Button>
           ) : (
-            <Button size="small" onClick={() => resumeMut.mutate(record.id)}>
-              恢复
-            </Button>
+            <>
+              {record.status === "active" ? (
+                <Button size="small" onClick={() => pauseMut.mutate(record.id)}>
+                  暂停
+                </Button>
+              ) : (
+                <Button size="small" onClick={() => resumeMut.mutate(record.id)}>
+                  恢复
+                </Button>
+              )}
+              <Button size="small" onClick={() => openEditModal(record)}>
+                编辑
+              </Button>
+              <Popconfirm title="确认删除?" onConfirm={() => deleteMut.mutate(record.id)}>
+                <Button size="small" danger>
+                  删除
+                </Button>
+              </Popconfirm>
+            </>
           )}
-          <Button size="small" onClick={() => openEditModal(record)}>
-            编辑
-          </Button>
-          <Popconfirm title="确认删除?" onConfirm={() => deleteMut.mutate(record.id)}>
-            <Button size="small" danger>
-              删除
-            </Button>
-          </Popconfirm>
         </Space>
       ),
     },
@@ -558,45 +600,95 @@ export function Tasks() {
   const triggerType = Form.useWatch("trigger_type", form);
   const accountMode = Form.useWatch("account_mode", form);
   const captureReply = Form.useWatch("capture_reply", form);
-  const selectedIds = selectedRowKeys.map((key) => Number(key));
+  const managedIdSet = new Set(
+    (data?.items ?? []).filter((item) => item.is_managed).map((item) => item.id)
+  );
+  const selectedIds = selectedRowKeys
+    .map((key) => Number(key))
+    .filter((id) => !managedIdSet.has(id));
 
   return (
     <div>
       <h2>任务管理</h2>
       <div style={{ marginBottom: 12, color: "#666" }}>
-        支持传统单账号任务，以及按「标签池 / 多账号」错峰入队、每日活跃窗口、副本互斥避让、防重复入队与群限流自动顺延。
+        支持传统单账号任务，以及按「标签池 / 多账号」错峰入队、每日活跃窗口、副本互斥避让、防重复入队与群限流自动顺延。任务集合派生的受管任务默认隔离显示，如需修改请前往「任务集合」。
       </div>
-      <Space style={{ marginBottom: 16 }} wrap>
-        <Button type="primary" icon={<PlusOutlined />} onClick={openCreateModal}>
-          创建任务
-        </Button>
-        <Popconfirm
-          title={`确认删除选中的 ${selectedIds.length} 个任务？`}
-          description="将同时移除定时调度并取消这些任务尚未执行的排队记录"
-          disabled={selectedIds.length === 0}
-          onConfirm={() => batchDeleteMut.mutate(selectedIds)}
-        >
-          <Button
-            danger
-            icon={<DeleteOutlined />}
-            disabled={selectedIds.length === 0}
-            loading={batchDeleteMut.isPending}
-          >
-            批量删除{selectedIds.length > 0 ? ` (${selectedIds.length})` : ""}
+      <Space
+        style={{ marginBottom: 16, width: "100%", justifyContent: "space-between" }}
+        wrap
+      >
+        <Space wrap>
+          <Button type="primary" icon={<PlusOutlined />} onClick={openCreateModal}>
+            创建任务
           </Button>
-        </Popconfirm>
+          <Popconfirm
+            title={`确认删除选中的 ${selectedIds.length} 个普通任务？`}
+            description="将同时移除定时调度并取消这些任务尚未执行的排队记录"
+            disabled={selectedIds.length === 0}
+            onConfirm={() => batchDeleteMut.mutate(selectedIds)}
+          >
+            <Button
+              danger
+              icon={<DeleteOutlined />}
+              disabled={selectedIds.length === 0}
+              loading={batchDeleteMut.isPending}
+            >
+              批量删除{selectedIds.length > 0 ? ` (${selectedIds.length})` : ""}
+            </Button>
+          </Popconfirm>
+          <Radio.Group
+            value={source}
+            optionType="button"
+            buttonStyle="solid"
+            onChange={(e) => {
+              setSource(e.target.value);
+              setPage(1);
+              setSelectedRowKeys([]);
+            }}
+            options={[
+              {
+                label: `普通任务 (${statsData?.manual_total ?? "-"})`,
+                value: "manual",
+              },
+              {
+                label: `集合受管 (${statsData?.managed_total ?? "-"})`,
+                value: "task_set",
+              },
+              {
+                label: `全部 (${statsData?.total ?? "-"})`,
+                value: "all",
+              },
+            ]}
+          />
+        </Space>
+        <Button onClick={() => navigate("/task-sets")}>前往任务集合</Button>
       </Space>
       <Table
         rowKey="id"
         rowSelection={{
           selectedRowKeys,
           onChange: (keys) => setSelectedRowKeys(keys),
+          getCheckboxProps: (record: Task) => ({
+            disabled: Boolean(record.is_managed),
+          }),
         }}
         columns={columns}
         dataSource={data?.items ?? []}
         loading={isLoading}
-        pagination={false}
-        scroll={{ x: 1520 }}
+        pagination={{
+          current: page,
+          pageSize,
+          total: data?.total ?? 0,
+          showSizeChanger: true,
+          pageSizeOptions: ["10", "20", "50", "100"],
+          showTotal: (total) => `共 ${total} 条`,
+          onChange: (nextPage, nextPageSize) => {
+            setPage(nextPage);
+            setPageSize(nextPageSize);
+            setSelectedRowKeys([]);
+          },
+        }}
+        scroll={{ x: 1680 }}
       />
 
       <Modal

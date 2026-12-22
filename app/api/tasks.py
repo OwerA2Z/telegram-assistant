@@ -1,15 +1,19 @@
 import asyncio
 import random
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_current_admin_user
-from app.db.session import async_session_factory, get_db
+from app.db.session import async_session_factory, get_db, make_session_factory
 from app.models.account import Account
 from app.models.admin_user import AdminUser
 from app.models.message_log import LogStatus
+from app.models.task import Task
+from app.models.task_set import TaskSet
 from app.schemas.task import (
     AccountSelectorSchema,
     TaskBatchDeleteRequest,
@@ -18,27 +22,43 @@ from app.schemas.task import (
     TaskListResponse,
     TaskQueueItemOut,
     TaskQueueListResponse,
+    TaskStatsOut,
     TaskTestSendRequest,
     TaskUpdate,
 )
+from app.services.account_lock_service import lock_db_rows_in_order, three_level_serial_guard
 from app.services.account_service import AccountService
 from app.services.group_service import GroupService
+from app.services.maintenance_state import MaintenanceBlockedError, maintenance_gate
 from app.services.message_engine import message_engine
 from app.services.message_log_service import MessageLogService
 from app.services.task_queue_service import TaskQueueService
 from app.services.task_service import TaskService
 from app.services.template_renderer import TemplateRenderError, render_template
 from app.utils.response import error_response, success_response
+from app.workers.scheduler import reconcile_task_jobs
 from app.workers.task_executor import task_executor
 
 router = APIRouter(prefix="/api/tasks", tags=["Tasks"])
 
 
-def _build_queue_item_out(item) -> TaskQueueItemOut:
+def _build_queue_item_out(
+    item,
+    *,
+    task_set_names: dict[int, str] | None = None,
+) -> TaskQueueItemOut:
+    managed_set_id = getattr(item, "managed_task_set_id", None)
     return TaskQueueItemOut(
         id=item.id,
         task_id=item.task_id,
         task_name=item.task.name if item.task else "已删除任务",
+        managed_task_set_id=managed_set_id,
+        task_set_name=(
+            task_set_names.get(managed_set_id)
+            if (managed_set_id is not None and task_set_names)
+            else None
+        ),
+        is_managed=managed_set_id is not None,
         account_id=item.account_id,
         account_name=(
             item.account.name or item.account.phone
@@ -58,6 +78,20 @@ def _build_queue_item_out(item) -> TaskQueueItemOut:
         completed_at=item.completed_at,
         created_at=item.created_at,
     )
+
+
+async def _load_queue_set_names(db: AsyncSession, items: list) -> dict[int, str]:
+    set_ids = {
+        getattr(it, "managed_task_set_id", None)
+        for it in items
+        if getattr(it, "managed_task_set_id", None) is not None
+    }
+    if not set_ids:
+        return {}
+    rows = (
+        await db.execute(select(TaskSet.id, TaskSet.name).where(TaskSet.id.in_(set_ids)))
+    ).all()
+    return {rid: rname for rid, rname in rows}
 
 
 async def _validate_explicit_selector_accounts(
@@ -112,9 +146,10 @@ async def list_task_queue(
         account_id=account_id,
         task_id=task_id,
     )
+    set_names = await _load_queue_set_names(db, items)
     return success_response(
         TaskQueueListResponse(
-            items=[_build_queue_item_out(item) for item in items],
+            items=[_build_queue_item_out(item, task_set_names=set_names) for item in items],
             total=total,
         ).model_dump()
     )
@@ -129,7 +164,8 @@ async def cancel_task_queue_item(
     ok, msg, item = await TaskQueueService.cancel_item(db, item_id, current_user.id)
     if not ok:
         return error_response(msg)
-    return success_response(_build_queue_item_out(item).model_dump(), message=msg)
+    set_names = await _load_queue_set_names(db, [item] if item else [])
+    return success_response(_build_queue_item_out(item, task_set_names=set_names).model_dump(), message=msg)
 
 
 @router.post("/queue/{item_id}/retry")
@@ -138,10 +174,23 @@ async def retry_task_queue_item(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
+    if maintenance_gate.is_blocking():
+        return error_response("系统正在维护排空或更新中，暂不允许重试队列任务")
     ok, msg, new_item = await TaskQueueService.retry_item(db, item_id, current_user.id)
     if not ok:
         return error_response(msg)
-    return success_response(_build_queue_item_out(new_item).model_dump(), message=msg)
+    set_names = await _load_queue_set_names(db, [new_item] if new_item else [])
+    return success_response(_build_queue_item_out(new_item, task_set_names=set_names).model_dump(), message=msg)
+
+
+# 静态路由 /stats 必须注册在 /{task_id} 之前
+@router.get("/stats")
+async def get_task_stats(
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    stats = await TaskService.get_stats(db, current_user.id)
+    return success_response(TaskStatsOut(**stats).model_dump())
 
 
 @router.get("")
@@ -149,6 +198,9 @@ async def list_tasks(
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=20, ge=1, le=200),
     status: str | None = None,
+    source: Literal["manual", "task_set", "all"] = Query(default="all"),
+    task_set_id: int | None = None,
+    is_active: bool | None = None,
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -158,11 +210,27 @@ async def list_tasks(
         skip=skip,
         limit=limit,
         status=status,
+        source=source,
+        task_set_id=task_set_id,
+        is_active=is_active,
     )
-    total = await TaskService.count(db, owner_user_id=current_user.id, status=status)
+    total = await TaskService.count(
+        db,
+        owner_user_id=current_user.id,
+        status=status,
+        source=source,
+        task_set_id=task_set_id,
+        is_active=is_active,
+    )
+    set_names, item_names = await TaskService.load_managed_name_maps(db, items)
     return success_response(
         TaskListResponse(
-            items=[TaskService.build_task_out(t) for t in items],
+            items=[
+                TaskService.build_task_out(
+                    t, task_set_names=set_names, task_set_item_names=item_names
+                )
+                for t in items
+            ],
             total=total,
         ).model_dump()
     )
@@ -210,9 +278,21 @@ async def create_task(
         await db.rollback()
         return error_response(str(exc))
 
-    await TaskService.sync_scheduler_job(task)
+    reconcile_res = await reconcile_task_jobs([task.id], db_factory=make_session_factory(db))
     fresh_task = await TaskService.get_by_id(db, task.id)
-    return success_response(TaskService.build_task_out(fresh_task or task).model_dump())
+    task_out = TaskService.build_task_out(fresh_task or task).model_dump()
+    if not reconcile_res.ok:
+        return error_response(
+            "任务已创建，但调度器同步失败，请稍后重试或重新保存/恢复该任务",
+            data={
+                "task": task_out,
+                "scheduler_sync_failed": True,
+                "failed_task_ids": reconcile_res.failed_task_ids,
+                "errors": reconcile_res.errors,
+                "recovery_hint": "请重试恢复该任务或重启调度器触发启动全量重载",
+            },
+        )
+    return success_response(task_out)
 
 
 @router.post("/batch-delete")
@@ -221,7 +301,33 @@ async def batch_delete_tasks(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    deleted_count = await TaskService.batch_delete(db, body.ids, current_user.id)
+    unique_ids = sorted(set(body.ids))
+    async with three_level_serial_guard(task_ids=unique_ids):
+        try:
+            await lock_db_rows_in_order(db, task_ids=unique_ids)
+            deleted_count, deleted_ids = await TaskService.batch_delete(
+                db, unique_ids, current_user.id, sync_scheduler=False
+            )
+            await db.commit()
+        except ValueError as exc:
+            await db.rollback()
+            return error_response(str(exc))
+
+    if deleted_ids:
+        reconcile_res = await reconcile_task_jobs(
+            deleted_ids, db_factory=make_session_factory(db)
+        )
+        if not reconcile_res.ok:
+            return error_response(
+                f"已删除 {deleted_count} 个任务，但部分调度移除失败，请确认失败任务 ID 并重启调度器",
+                data={
+                    "deleted_count": deleted_count,
+                    "scheduler_sync_failed": True,
+                    "failed_task_ids": reconcile_res.failed_task_ids,
+                    "errors": reconcile_res.errors,
+                    "recovery_hint": "请检查失败任务 ID 并在必要时重启调度器清理残留 Job",
+                },
+            )
     return success_response(
         {"deleted_count": deleted_count},
         message=f"已删除 {deleted_count} 个任务",
@@ -234,101 +340,105 @@ async def test_send_task(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    account = await AccountService.get_by_id(db, body.account_id, current_user.id)
-    if not account:
-        return error_response("Account not found")
+    # CR-11：直发测试由 MaintenanceGate.admit("direct_send") 原子包裹至 finally（含多消息间隔等待）
+    try:
+        async with maintenance_gate.admit("direct_send"):
+            account = await AccountService.get_by_id(db, body.account_id, current_user.id)
+            if not account:
+                return error_response("Account not found")
 
-    group = await GroupService.get_by_id(db, body.group_id, current_user.id)
-    if not group:
-        return error_response("Group not found")
+            group = await GroupService.get_by_id(db, body.group_id, current_user.id)
+            if not group:
+                return error_response("Group not found")
 
-    message_items = TaskService.normalize_messages(body.messages, body.message_content or "")
-    if not message_items:
-        return error_response("At least one message is required")
+            message_items = TaskService.normalize_messages(body.messages, body.message_content or "")
+            if not message_items:
+                return error_response("At least one message is required")
 
-    # CR-C02：使用带自动续租与失锁通知的共享 Redis 发信锁，并在批内每条消息发送前复核账号启用状态
-    any_failed = False
-    last_log_id = None
-    async with task_executor.account_send_lock(account.id, timeout_seconds=0.5) as (
-        account_lock_token,
-        lock_lost_event,
-    ):
-        if not account_lock_token:
-            return error_response("该账号当前正在执行队列任务，请稍后再测试发送")
+            req_session_factory = make_session_factory(db)
+            any_failed = False
+            last_log_id = None
+            async with task_executor.account_send_lock(account.id, timeout_seconds=0.5) as (
+                account_lock_token,
+                lock_lost_event,
+            ):
+                if not account_lock_token:
+                    return error_response("该账号当前正在执行队列任务，请稍后再测试发送")
 
-        async with message_engine.batch_session(account) as send_session:
-            for index, item in enumerate(message_items):
-                if lock_lost_event.is_set():
-                    return error_response("测试发送期间账号发送锁丢失，已中止后续发送")
+                async with message_engine.batch_session(account) as send_session:
+                    for index, item in enumerate(message_items):
+                        if lock_lost_event.is_set():
+                            return error_response("测试发送期间账号发送锁丢失，已中止后续发送")
 
-                # CR-01 & CR-C02：每条消息发送前均短事务复核账号最新 is_active
-                async with async_session_factory() as check_db:
-                    latest_account = await AccountService.get_by_id(
-                        check_db, account.id, current_user.id
-                    )
-                    if not latest_account or not latest_account.is_active:
-                        return error_response("该账号已停用（可能命中了反挂机校验），禁止发送")
-                    account = latest_account
+                        async with req_session_factory() as check_db:
+                            latest_account = await AccountService.get_by_id(
+                                check_db, account.id, current_user.id
+                            )
+                            if not latest_account or not latest_account.is_active:
+                                return error_response("该账号已停用（可能命中了反挂机校验），禁止发送")
+                            account = latest_account
 
-                try:
-                    rendered = render_template(
-                        item["content"],
-                        account=account,
-                        normalize_dot_prefix=body.normalize_dot_prefix,
-                    )
-                except TemplateRenderError as exc:
-                    return error_response(str(exc))
+                        try:
+                            rendered = render_template(
+                                item["content"],
+                                account=account,
+                                normalize_dot_prefix=body.normalize_dot_prefix,
+                            )
+                        except TemplateRenderError as exc:
+                            return error_response(str(exc))
 
-                async with async_session_factory() as log_db:
-                    log = await MessageLogService.create(
-                        log_db,
-                        owner_user_id=current_user.id,
-                        account_id=account.id,
-                        group_id=group.id,
-                        message_content=rendered,
-                        status=LogStatus.PENDING,
-                    )
-                    log_id = log.id
-                    await log_db.commit()
-                last_log_id = log_id
+                        async with req_session_factory() as log_db:
+                            log = await MessageLogService.create(
+                                log_db,
+                                owner_user_id=current_user.id,
+                                account_id=account.id,
+                                group_id=group.id,
+                                message_content=rendered,
+                                status=LogStatus.PENDING,
+                            )
+                            log_id = log.id
+                            await log_db.commit()
+                        last_log_id = log_id
 
-                result = await message_engine.send(
-                    account,
-                    group,
-                    rendered,
-                    max_retries=body.max_retries,
-                    session=send_session,
-                )
-                async with async_session_factory() as log_db:
-                    await MessageLogService.update_result(
-                        log_db,
-                        log_id,
-                        LogStatus.SUCCESS if result.success else LogStatus.FAILED,
-                        error_message=result.error,
-                        execution_time_ms=result.execution_time_ms,
-                        telegram_message_id=result.message_id,
-                    )
-                    await log_db.commit()
-                if not result.success:
-                    any_failed = True
-
-                if index < len(message_items) - 1:
-                    delay_min = item["delay_after_min"]
-                    delay_max = item["delay_after_max"]
-                    if delay_max > 0 or delay_min > 0:
-                        completed = await task_executor._interruptible_sleep(
-                            random.uniform(delay_min, delay_max), lock_lost_event
+                        result = await message_engine.send(
+                            account,
+                            group,
+                            rendered,
+                            max_retries=body.max_retries,
+                            session=send_session,
                         )
-                        if not completed:
-                            return error_response("测试发送间隔等待期间账号发送锁丢失，已中止后续发送")
+                        async with req_session_factory() as log_db:
+                            await MessageLogService.update_result(
+                                log_db,
+                                log_id,
+                                LogStatus.SUCCESS if result.success else LogStatus.FAILED,
+                                error_message=result.error,
+                                execution_time_ms=result.execution_time_ms,
+                                telegram_message_id=result.message_id,
+                            )
+                            await log_db.commit()
+                        if not result.success:
+                            any_failed = True
 
-    return success_response(
-        TaskExecuteResponse(
-            success=not any_failed,
-            message="测试发送完成" if not any_failed else "测试发送完成，但存在失败消息，请查看日志",
-            log_id=last_log_id,
-        ).model_dump()
-    )
+                        if index < len(message_items) - 1:
+                            delay_min = item["delay_after_min"]
+                            delay_max = item["delay_after_max"]
+                            if delay_max > 0 or delay_min > 0:
+                                completed = await task_executor._interruptible_sleep(
+                                    random.uniform(delay_min, delay_max), lock_lost_event
+                                )
+                                if not completed:
+                                    return error_response("测试发送间隔等待期间账号发送锁丢失，已中止后续发送")
+
+            return success_response(
+                TaskExecuteResponse(
+                    success=not any_failed,
+                    message="测试发送完成" if not any_failed else "测试发送完成，但存在失败消息，请查看日志",
+                    log_id=last_log_id,
+                ).model_dump()
+            )
+    except MaintenanceBlockedError as exc:
+        return error_response(str(exc))
 
 
 @router.get("/{task_id}")
@@ -340,7 +450,12 @@ async def get_task(
     task = await TaskService.get_owned_by_id(db, task_id, current_user.id)
     if not task:
         return error_response("Task not found")
-    return success_response(TaskService.build_task_out(task).model_dump())
+    set_names, item_names = await TaskService.load_managed_name_maps(db, [task])
+    return success_response(
+        TaskService.build_task_out(
+            task, task_set_names=set_names, task_set_item_names=item_names
+        ).model_dump()
+    )
 
 
 @router.put("/{task_id}")
@@ -375,21 +490,35 @@ async def update_task(
         if dup and dup.id != task_id:
             return error_response(f"任务代码 '{str(updates['code']).strip()}' 已被其他任务占用")
 
-    try:
-        task = await TaskService.update(
-            db, task_id, current_user.id, sync_scheduler=False, **updates
-        )
-        if not task:
+    async with three_level_serial_guard(task_ids=[task_id]):
+        try:
+            await lock_db_rows_in_order(db, task_ids=[task_id])
+            task = await TaskService.update(
+                db, task_id, current_user.id, sync_scheduler=False, **updates
+            )
+            if not task:
+                await db.rollback()
+                return error_response("Task not found")
+            await db.commit()
+        except ValueError as exc:
             await db.rollback()
-            return error_response("Task not found")
-        await db.commit()
-    except ValueError as exc:
-        await db.rollback()
-        return error_response(str(exc))
+            return error_response(str(exc))
 
-    await TaskService.sync_scheduler_job(task)
+    reconcile_res = await reconcile_task_jobs([task.id], db_factory=make_session_factory(db))
     fresh_task = await TaskService.get_by_id(db, task.id)
-    return success_response(TaskService.build_task_out(fresh_task or task).model_dump())
+    task_out = TaskService.build_task_out(fresh_task or task).model_dump()
+    if not reconcile_res.ok:
+        return error_response(
+            "任务已更新，但调度器对账失败，请稍后重试恢复或重启调度器",
+            data={
+                "task": task_out,
+                "scheduler_sync_failed": True,
+                "failed_task_ids": reconcile_res.failed_task_ids,
+                "errors": reconcile_res.errors,
+                "recovery_hint": "请再次保存/恢复该任务或重启调度器以同步定时触发器",
+            },
+        )
+    return success_response(task_out)
 
 
 @router.delete("/{task_id}")
@@ -398,9 +527,32 @@ async def delete_task(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    deleted = await TaskService.delete(db, task_id, current_user.id)
-    if not deleted:
-        return error_response("Task not found")
+    async with three_level_serial_guard(task_ids=[task_id]):
+        try:
+            await lock_db_rows_in_order(db, task_ids=[task_id])
+            deleted = await TaskService.delete(
+                db, task_id, current_user.id, sync_scheduler=False
+            )
+            if not deleted:
+                await db.rollback()
+                return error_response("Task not found")
+            await db.commit()
+        except ValueError as exc:
+            await db.rollback()
+            return error_response(str(exc))
+
+    reconcile_res = await reconcile_task_jobs([task_id], db_factory=make_session_factory(db))
+    if not reconcile_res.ok:
+        return error_response(
+            "任务已删除，但调度移除失败，请核查失败任务 ID 或重启调度器",
+            data={
+                "deleted": True,
+                "scheduler_sync_failed": True,
+                "failed_task_ids": reconcile_res.failed_task_ids,
+                "errors": reconcile_res.errors,
+                "recovery_hint": "请检查失败任务 ID 并在必要时重启调度器清理残留 Job",
+            },
+        )
     return success_response(message="Task deleted")
 
 
@@ -410,11 +562,35 @@ async def pause_task(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    task = await TaskService.pause(db, task_id, current_user.id)
-    if not task:
-        return error_response("Task not found")
+    async with three_level_serial_guard(task_ids=[task_id]):
+        try:
+            await lock_db_rows_in_order(db, task_ids=[task_id])
+            task = await TaskService.pause(
+                db, task_id, current_user.id, sync_scheduler=False
+            )
+            if not task:
+                await db.rollback()
+                return error_response("Task not found")
+            await db.commit()
+        except ValueError as exc:
+            await db.rollback()
+            return error_response(str(exc))
+
+    reconcile_res = await reconcile_task_jobs([task_id], db_factory=make_session_factory(db))
     fresh_task = await TaskService.get_by_id(db, task.id)
-    return success_response(TaskService.build_task_out(fresh_task or task).model_dump())
+    task_out = TaskService.build_task_out(fresh_task or task).model_dump()
+    if not reconcile_res.ok:
+        return error_response(
+            "任务已暂停，但调度器移除失败，请重试暂停或重启调度器",
+            data={
+                "task": task_out,
+                "scheduler_sync_failed": True,
+                "failed_task_ids": reconcile_res.failed_task_ids,
+                "errors": reconcile_res.errors,
+                "recovery_hint": "请重试暂停该任务或重启调度器清理残留 Job",
+            },
+        )
+    return success_response(task_out)
 
 
 @router.post("/{task_id}/resume")
@@ -423,11 +599,35 @@ async def resume_task(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    task = await TaskService.resume(db, task_id, current_user.id)
-    if not task:
-        return error_response("Task not found")
+    async with three_level_serial_guard(task_ids=[task_id]):
+        try:
+            await lock_db_rows_in_order(db, task_ids=[task_id])
+            task = await TaskService.resume(
+                db, task_id, current_user.id, sync_scheduler=False
+            )
+            if not task:
+                await db.rollback()
+                return error_response("Task not found")
+            await db.commit()
+        except ValueError as exc:
+            await db.rollback()
+            return error_response(str(exc))
+
+    reconcile_res = await reconcile_task_jobs([task_id], db_factory=make_session_factory(db))
     fresh_task = await TaskService.get_by_id(db, task.id)
-    return success_response(TaskService.build_task_out(fresh_task or task).model_dump())
+    task_out = TaskService.build_task_out(fresh_task or task).model_dump()
+    if not reconcile_res.ok:
+        return error_response(
+            "任务已恢复，但调度器注册失败，请重试恢复或重启调度器",
+            data={
+                "task": task_out,
+                "scheduler_sync_failed": True,
+                "failed_task_ids": reconcile_res.failed_task_ids,
+                "errors": reconcile_res.errors,
+                "recovery_hint": "请重试恢复该任务或重启调度器触发启动全量重载",
+            },
+        )
+    return success_response(task_out)
 
 
 @router.post("/{task_id}/run-now")
@@ -436,13 +636,22 @@ async def run_task_now(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
+    if maintenance_gate.is_blocking():
+        return error_response("系统正在维护排空或更新中，暂不允许立即执行任务")
+
     task = await TaskService.get_owned_by_id(db, task_id, current_user.id)
     if not task:
         return error_response("Task not found")
 
     enq = await task_executor.enqueue_for_task(
-        task.id, db_factory=async_session_factory, respect_daily_window=False
+        task.id,
+        db_factory=make_session_factory(db),
+        respect_daily_window=False,
+        require_active=(task.task_set_id is not None),
+        allow_due_date_trigger=False,
     )
+    if enq.get("expired_date_completed"):
+        await reconcile_task_jobs([task.id], db_factory=make_session_factory(db))
     items = enq.get("items") or []
     enqueued_count = int(enq.get("enqueued_count", 0))
     skipped_count = int(enq.get("skipped_count", 0))

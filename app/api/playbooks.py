@@ -3,9 +3,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_current_admin_user
-from app.db.session import async_session_factory, get_db
+from app.db.session import async_session_factory, get_db, make_session_factory
 from app.models.account import Account
 from app.models.admin_user import AdminUser
+from app.services.maintenance_state import MaintenanceBlockedError
 from app.schemas.playbook import (
     PlaybookCreate,
     PlaybookListResponse,
@@ -261,13 +262,16 @@ async def run_playbook_now(
     if not pb:
         return error_response("Playbook not found")
 
-    run = await playbook_executor.trigger_run(
-        playbook_id=pb.id,
-        owner_user_id=current_user.id,
-        db_factory=async_session_factory,
-        override_vars=body.vars if body else None,
-        wait_completion=False,
-    )
+    try:
+        run = await playbook_executor.trigger_run(
+            playbook_id=pb.id,
+            owner_user_id=current_user.id,
+            db_factory=make_session_factory(db),
+            override_vars=body.vars if body else None,
+            wait_completion=False,
+        )
+    except MaintenanceBlockedError as exc:
+        return error_response(str(exc))
     if not run:
         return error_response("触发剧本运行失败")
     return success_response(

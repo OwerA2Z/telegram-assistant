@@ -1,9 +1,11 @@
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_current_admin_user
 from app.db.session import get_db
 from app.models.admin_user import AdminUser
+from app.models.task_set import TaskSet
 from app.schemas.log import (
     MessageLogBatchDeleteRequest,
     MessageLogListResponse,
@@ -45,6 +47,19 @@ async def list_logs(
         playbook_run_id=playbook_run_id,
         status=status,
     )
+    set_ids = {
+        log.task.task_set_id
+        for log in items
+        if getattr(log, "task", None) is not None
+        and getattr(log.task, "task_set_id", None) is not None
+    }
+    set_name_map: dict[int, str] = {}
+    if set_ids:
+        rows = (
+            await db.execute(select(TaskSet.id, TaskSet.name).where(TaskSet.id.in_(set_ids)))
+        ).all()
+        set_name_map = {rid: rname for rid, rname in rows}
+
     return success_response(
         MessageLogListResponse(
             items=[
@@ -52,6 +67,17 @@ async def list_logs(
                     id=log.id,
                     task_id=log.task_id,
                     task_name=log.task.name if log.task else None,
+                    task_set_id=(
+                        log.task.task_set_id
+                        if getattr(log, "task", None) is not None
+                        else None
+                    ),
+                    task_set_name=(
+                        set_name_map.get(log.task.task_set_id)
+                        if getattr(log, "task", None) is not None
+                        and getattr(log.task, "task_set_id", None) is not None
+                        else None
+                    ),
                     account_id=log.account_id,
                     account_name=log.account.name if log.account else None,
                     group_id=log.group_id,

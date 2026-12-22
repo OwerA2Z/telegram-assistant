@@ -4,32 +4,33 @@ import {
   TeamOutlined,
   ClockCircleOutlined,
   CheckCircleOutlined,
+  AppstoreOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
 import { fetchAccounts } from "../api/accounts";
 import { fetchGroups } from "../api/groups";
-import { fetchTasks } from "../api/tasks";
+import { fetchTaskStats } from "../api/tasks";
 import { fetchLogs } from "../api/logs";
 
 export function Dashboard() {
   const { data: accountsData, isLoading: loadingAccts } = useQuery({
     queryKey: ["accounts"],
-    queryFn: () => fetchAccounts(0, 100),
+    queryFn: () => fetchAccounts(0, 200),
   });
   const { data: groupsData, isLoading: loadingGrps } = useQuery({
     queryKey: ["groups"],
-    queryFn: () => fetchGroups(0, 100),
+    queryFn: () => fetchGroups(0, 200),
   });
-  const { data: tasksData, isLoading: loadingTasks } = useQuery({
-    queryKey: ["tasks", "all"],
-    queryFn: () => fetchTasks(0, 100),
+  const { data: taskStats, isLoading: loadingStats } = useQuery({
+    queryKey: ["tasks", "stats"],
+    queryFn: fetchTaskStats,
   });
   const { data: logsData, isLoading: loadingLogs } = useQuery({
     queryKey: ["logs", "success"],
-    queryFn: () => fetchLogs(0, 100, undefined, "success"),
+    queryFn: () => fetchLogs(0, 1, undefined, "success"),
   });
 
-  const loading = loadingAccts || loadingGrps || loadingTasks || loadingLogs;
+  const loading = loadingAccts || loadingGrps || loadingStats || loadingLogs;
   const userAccounts = (accountsData?.items ?? []).filter(
     (account: { account_type: string }) => account.account_type === "user"
   );
@@ -43,19 +44,19 @@ export function Dashboard() {
 
   return (
     <div>
-      <h2>一期运营看板</h2>
+      <h2>运营总览</h2>
       <Alert
         type="info"
         showIcon
         style={{ marginBottom: 16 }}
-        message="当前看板展示：Telegram 用户账号定时发送的执行概况。"
+        message="统计数据由服务端实时聚合，准确区分普通手动任务与任务集合受管派生任务，不受分页上限影响。"
       />
       <Row gutter={[16, 16]}>
         <Col xs={24} sm={12} lg={6}>
           <Card>
             <Statistic
               title="发送账号数"
-              value={userAccounts.length}
+              value={accountsData?.total ?? userAccounts.length}
               prefix={<UserOutlined />}
             />
           </Card>
@@ -74,7 +75,7 @@ export function Dashboard() {
           <Card>
             <Statistic
               title="发送目标群组"
-              value={groupsData?.items?.length ?? 0}
+              value={groupsData?.total ?? groupsData?.items?.length ?? 0}
               prefix={<TeamOutlined />}
             />
           </Card>
@@ -82,12 +83,37 @@ export function Dashboard() {
         <Col xs={24} sm={12} lg={6}>
           <Card>
             <Statistic
-              title="运行中任务"
-              value={
-                tasksData?.items?.filter((t: { status: string }) => t.status === "active")
-                  .length ?? 0
-              }
+              title="任务集合（启用/总数）"
+              value={`${taskStats?.task_sets_active ?? 0} / ${taskStats?.task_sets_total ?? 0}`}
+              prefix={<AppstoreOutlined />}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} lg={6}>
+          <Card>
+            <Statistic
+              title="运行中任务（总计）"
+              value={taskStats?.active_total ?? 0}
+              suffix={`/ ${taskStats?.total ?? 0}`}
               prefix={<ClockCircleOutlined />}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} lg={6}>
+          <Card>
+            <Statistic
+              title="手动任务（活跃/总数）"
+              value={`${taskStats?.manual_active ?? 0} / ${taskStats?.manual_total ?? 0}`}
+              prefix={<ClockCircleOutlined />}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} lg={6}>
+          <Card>
+            <Statistic
+              title="集合派生任务（活跃/总数）"
+              value={`${taskStats?.managed_active ?? 0} / ${taskStats?.managed_total ?? 0}`}
+              prefix={<AppstoreOutlined />}
             />
           </Card>
         </Col>

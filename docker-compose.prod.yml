@@ -1,22 +1,13 @@
+# 生产环境显式覆盖配置：
+# 使用 `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build` 启动时
+# 不会加载 docker-compose.override.yml，确保容器内零源码目录挂载，且 DB / Redis 不暴露宿主机端口。
 services:
   app:
+    restart: unless-stopped
     ports:
       - "13000:8000"
-    # 生产环境使用镜像内代码，避免宿主机源码挂载带来的热更新和权限问题。
-    volumes:
-      - sessions_data:/app/sessions
 
   web:
+    restart: unless-stopped
     ports:
       - "18080:3000"
-
-  postgres:
-    # 生产默认不直接暴露数据库端口到公网；需要临时维护时再手动映射。
-    ports: []
-
-  redis:
-    # 生产默认不直接暴露 Redis 端口到公网；需要临时维护时再手动映射。
-    ports: []
-
-volumes:
-  sessions_data:

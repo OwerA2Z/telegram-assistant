@@ -29,6 +29,11 @@ class TaskQueueItem(Base, TimestampMixin):
     task_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    # 审计/来源列（有意不建外键）：即使受管任务或集合被删，仍能识别该队列快照为受管来源并禁止重试。
+    managed_task_set_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, index=True
+    )
+    managed_version: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     owner_user_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True, index=True
     )

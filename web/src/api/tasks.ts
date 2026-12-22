@@ -22,6 +22,11 @@ export interface TaskMessageItem {
 export interface Task {
   id: number;
   code?: string | null;
+  task_set_id?: number | null;
+  task_set_name?: string | null;
+  task_set_item_id?: number | null;
+  task_set_item_name?: string | null;
+  is_managed?: boolean;
   name: string;
   trigger_type: string;
   trigger_config: string;
@@ -68,9 +73,33 @@ export interface TaskExecuteResult {
   skipped_count?: number;
 }
 
-export async function fetchTasks(skip = 0, limit = 20, status?: string) {
-  const res = await api.get("/api/tasks", { params: { skip, limit, status } });
-  return res.data.data;
+export interface TaskStats {
+  total: number;
+  active_total: number;
+  manual_total: number;
+  manual_active: number;
+  managed_total: number;
+  managed_active: number;
+  task_sets_total: number;
+  task_sets_active: number;
+}
+
+export async function fetchTasks(
+  skip = 0,
+  limit = 20,
+  status?: string,
+  source: "manual" | "task_set" | "all" = "all",
+  taskSetId?: number
+) {
+  const res = await api.get("/api/tasks", {
+    params: { skip, limit, status, source, task_set_id: taskSetId },
+  });
+  return res.data.data as { items: Task[]; total: number };
+}
+
+export async function fetchTaskStats() {
+  const res = await api.get("/api/tasks/stats");
+  return res.data.data as TaskStats;
 }
 
 export async function createTask(data: Record<string, unknown>) {

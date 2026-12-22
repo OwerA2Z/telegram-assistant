@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import inspect
 import random
 import re
 import secrets
@@ -17,9 +18,12 @@ from app.models.account import Account
 from app.models.group import Group
 from app.models.message_log import LogStatus
 from app.models.task import Task, TaskStatus
-from app.models.task_queue_item import TaskQueueItem
+from app.models.task_queue_item import TaskQueueItem, TaskQueueStatus
+from app.models.task_set_account import TaskSetAccount
+from app.services.account_lock_service import lock_db_rows_in_order, three_level_serial_guard
 from app.services.account_service import AccountService
-from app.services.message_engine import message_engine
+from app.services.maintenance_state import AdmissionHandle, maintenance_gate
+from app.services.message_engine import InteractiveResult, SendResult, message_engine
 from app.services.message_log_service import MessageLogService
 from app.services.task_queue_service import TaskQueueService
 from app.services.template_renderer import TemplateRenderError, render_template
@@ -57,6 +61,7 @@ return 0
 class ExecutionOutcome:
     success: bool
     error_message: str | None = None
+    cancelled: bool = False
     deferred: bool = False
     defer_delay: float = 0.0
     defer_message_content: str | None = None
@@ -64,6 +69,43 @@ class ExecutionOutcome:
     owner_user_id: int | None = None
     account_id: int | None = None
     group_id: int | None = None
+
+
+async def _invoke_engine_send(
+    fn,
+    *args,
+    stop_event,
+    before_send_check,
+    is_interactive: bool = False,
+    **kwargs,
+):
+    """兼容真实 MessageEngine（完整透传 stop_event + before_send_check）与窄签名旧测试桩。"""
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    call_kwargs = dict(kwargs)
+    if has_var_kw or "stop_event" in params:
+        call_kwargs["stop_event"] = stop_event
+    if has_var_kw or "before_send_check" in params:
+        call_kwargs["before_send_check"] = before_send_check
+    elif before_send_check is not None:
+        abort_err = await before_send_check()
+        if abort_err:
+            if is_interactive:
+                return InteractiveResult(
+                    success=False,
+                    status="aborted",
+                    sent_message_id=None,
+                    error=abort_err,
+                    execution_time_ms=0.0,
+                )
+            return SendResult(
+                success=False,
+                aborted=True,
+                error=abort_err,
+                execution_time_ms=0.0,
+            )
+    return await fn(*args, **call_kwargs)
 
 
 def _parse_pause_keywords(raw: str | None) -> list[str]:
@@ -140,11 +182,18 @@ class TaskExecutor:
     async def _dispatch_available_items(self) -> None:
         from app.db.session import async_session_factory
 
+        if maintenance_gate.is_blocking():
+            return
+
         async with async_session_factory() as db:
             candidates = await TaskQueueService.find_candidates(db, limit=100)
 
         for candidate in candidates:
             if len(self._running_tasks) >= MAX_CONCURRENCY:
+                break
+            # CR-11：原子准入登记必须早于 acquire_account_lock 与 claim；任何提前返回均释放计数句柄
+            admit_handle = await maintenance_gate.try_admit("queue")
+            if admit_handle is None:
                 break
             account_lock_token = None
             started = False
@@ -166,18 +215,17 @@ class TaskExecutor:
                         account_lock_token=account_lock_token,
                         account_id_hint=candidate.account_id,
                         execution_token=item.execution_token,
+                        admission_handle=admit_handle,
                     )
                 )
                 self._running_tasks.add(task)
                 task.add_done_callback(self._running_tasks.discard)
                 started = True
             finally:
-                if (
-                    not started
-                    and candidate.account_id is not None
-                    and account_lock_token
-                ):
-                    await self.release_account_lock(candidate.account_id, account_lock_token)
+                if not started:
+                    if candidate.account_id is not None and account_lock_token:
+                        await self.release_account_lock(candidate.account_id, account_lock_token)
+                    await admit_handle.release()
 
     async def enqueue(self, task_id: int, db_factory) -> TaskQueueItem | None:
         """向后兼容单条入队；优先通过统一多账号/单账号入口入队并返回首条记录。"""
@@ -191,14 +239,39 @@ class TaskExecutor:
         db_factory,
         *,
         respect_daily_window: bool = False,
+        require_active: bool = False,
+        expected_managed_version: int | None = None,
+        allow_due_date_trigger: bool = False,
     ) -> dict[str, Any]:
-        """统一入队入口，支持单账号/多账号错峰、互斥与并发去重。"""
-        async with db_factory() as db:
-            result = await TaskQueueService.enqueue_for_task(
-                db, task_id, respect_daily_window=respect_daily_window
-            )
-            await db.commit()
-            return result
+        """CR-04 统一入队入口：按三层锁序持锁直至 db.commit()/db.rollback() 完成。"""
+        async with db_factory() as peek_db:
+            peek = (
+                await peek_db.execute(
+                    select(Task.account_id, Task.task_set_id).where(Task.id == task_id)
+                )
+            ).first()
+        acc_ids = [peek[0]] if (peek and peek[0] is not None) else []
+        set_ids = [peek[1]] if (peek and peek[1] is not None) else []
+
+        async with three_level_serial_guard(
+            account_ids=acc_ids, task_set_ids=set_ids, task_ids=[task_id]
+        ):
+            async with db_factory() as db:
+                try:
+                    result = await TaskQueueService.enqueue_for_task(
+                        db,
+                        task_id,
+                        respect_daily_window=respect_daily_window,
+                        require_active=require_active,
+                        expected_managed_version=expected_managed_version,
+                        allow_due_date_trigger=allow_due_date_trigger,
+                        _locks_already_held=True,
+                    )
+                    await db.commit()
+                    return result
+                except Exception:
+                    await db.rollback()
+                    raise
 
     async def acquire_account_lock(self, account_id: int) -> str | None:
         key = f"lock:telegram-account:{account_id}"
@@ -361,6 +434,7 @@ class TaskExecutor:
         account_lock_token: str | None = None,
         account_id_hint: int | None = None,
         execution_token: str | None = None,
+        admission_handle: AdmissionHandle | None = None,
     ) -> None:
         account_id: int | None = account_id_hint
         heartbeat_stop = asyncio.Event()
@@ -400,10 +474,10 @@ class TaskExecutor:
                 execution_state=execution_state,
             )
 
-            # D05：首条消息发送前触发群/全局限流顺延，不记失败日志、不计 max_retries
+            # D05 / CR-02：首条消息发送前触发群/全局限流顺延，三态分流（deferred | cancelled | limit_reached）
             if outcome.deferred and not lock_lost_event.is_set():
                 async with db_factory() as db:
-                    deferred_ok, deferrals = await TaskQueueService.defer_for_rate_limit(
+                    defer_status, deferrals = await TaskQueueService.defer_for_rate_limit(
                         db,
                         item_id,
                         execution_token,
@@ -411,11 +485,14 @@ class TaskExecutor:
                         max_deferrals=RATE_LIMIT_MAX_DEFERRALS,
                         reason=outcome.error_message or "触发群/全局限流",
                     )
-                if deferred_ok:
+                if defer_status == "deferred":
                     logger.info(
                         f"Queue item {item_id} deferred ({deferrals}/{RATE_LIMIT_MAX_DEFERRALS}) "
                         f"for {outcome.defer_delay:.1f}s due to rate limit"
                     )
+                    return
+                if defer_status == "cancelled":
+                    logger.info(f"Queue item {item_id} cancelled during rate-limit defer check")
                     return
 
                 # 达到限流顺延上限，转记失败日志并走失败收敛
@@ -444,6 +521,17 @@ class TaskExecutor:
                 await self._finalize_task_status(db_factory, outcome.task_id, any_failed=True)
                 async with db_factory() as db:
                     await TaskQueueService.fail(db, item_id, limit_err, execution_token)
+                return
+
+            # CR-01：受管任务停用/版本变更/末端校验取消，先于成功/失败分流收口为 CANCELLED，不计失败熔断
+            if outcome.cancelled and not lock_lost_event.is_set():
+                async with db_factory() as db:
+                    await TaskQueueService.cancel_running(
+                        db,
+                        item_id,
+                        outcome.error_message or "受管任务已停用或配置变更，发送已中止",
+                        execution_token,
+                    )
                 return
 
             async with db_factory() as db:
@@ -486,6 +574,8 @@ class TaskExecutor:
                 await asyncio.gather(heartbeat_task, return_exceptions=True)
             if account_id is not None and account_lock_token:
                 await self.release_account_lock(account_id, account_lock_token)
+            if admission_handle is not None:
+                await admission_handle.release()
 
     @staticmethod
     async def _load_queue_item(db, item_id: int) -> TaskQueueItem | None:
@@ -499,29 +589,64 @@ class TaskExecutor:
         db_factory,
         task_id: int | None,
         any_failed: bool,
+        *,
+        human_verify_triggered: bool = False,
     ) -> None:
         """
-        D04：旧单账号任务（account_selector_json IS NULL）100% 保持原连续失败熔断；
-        多账号任务单号失败仅记队列失败，不累加 task.retry_count 连坐停用整条任务。
+        D04 / CR-03 / CR-04 / RISK-14：
+        - 命中风控暂停词（human_verify_triggered=True）仅记录 last_run_at，绝不累加 retry_count 或把 PAUSED 覆写为 FAILED；
+        - 单账号任务失败达 max_retries 时按三层锁序持锁至 commit()，受管任务递增 managed_version 并置 is_active=False；
+        - 释放锁后统一经 reconcile_task_jobs 对账，杜绝迟到移除误删重置后新 Job。
         """
         if not task_id:
             return
-        should_remove_job = False
-        async with db_factory() as db:
-            task = await db.get(Task, task_id)
-            if task:
-                task.last_run_at = datetime.now(timezone.utc)
-                if not task.account_selector_json:
-                    task.retry_count = task.retry_count + 1 if any_failed else 0
-                    if any_failed and task.retry_count >= task.max_retries:
-                        task.status = TaskStatus.FAILED
-                        await TaskQueueService.cancel_pending_for_task(db, task.id)
-                        should_remove_job = True
-            await db.commit()
-        if should_remove_job:
-            from app.workers.scheduler import remove_task_job
+        async with db_factory() as peek_db:
+            peek = (
+                await peek_db.execute(
+                    select(Task.account_id, Task.task_set_id).where(Task.id == task_id)
+                )
+            ).first()
+        if peek is None:
+            return
+        acc_ids = [peek[0]] if peek[0] is not None else []
+        set_ids = [peek[1]] if peek[1] is not None else []
 
-            await remove_task_job(task_id)
+        should_reconcile = False
+        async with three_level_serial_guard(
+            account_ids=acc_ids, task_set_ids=set_ids, task_ids=[task_id]
+        ):
+            async with db_factory() as db:
+                await lock_db_rows_in_order(
+                    db, account_ids=acc_ids, task_set_ids=set_ids, task_ids=[task_id]
+                )
+                task = await db.get(Task, task_id)
+                if task:
+                    task.last_run_at = datetime.now(timezone.utc)
+                    if not human_verify_triggered and not task.account_selector_json:
+                        task.retry_count = task.retry_count + 1 if any_failed else 0
+                        if any_failed and task.retry_count >= task.max_retries:
+                            task.status = TaskStatus.FAILED
+                            if task.task_set_id is not None:
+                                task.is_active = False
+                                task.managed_version = int(task.managed_version or 0) + 1
+                            await TaskQueueService.cancel_pending_for_task(
+                                db, task.id, reason="任务连续失败触发熔断"
+                            )
+                            should_reconcile = True
+                    # CR-C03：一次性 date 任务执行结束后若已过期且未熔断，收口为 COMPLETED（不覆写 FAILED）
+                    if task.status != TaskStatus.FAILED:
+                        from app.services.task_set_schedule import is_date_task_expired
+
+                        if is_date_task_expired(task):
+                            task.status = TaskStatus.COMPLETED
+                            task.is_active = False
+                            should_reconcile = True
+                await db.commit()
+
+        if should_reconcile:
+            from app.workers.scheduler import reconcile_task_jobs
+
+            await reconcile_task_jobs([task_id], db_factory=db_factory)
 
     async def _run(
         self,
@@ -584,6 +709,14 @@ class TaskExecutor:
                 logger.warning(f"Queue item {item_id}: execution lease is no longer active")
                 return ExecutionOutcome(False, "队列执行租约已失效")
 
+            managed_task_set_id = queue_item.managed_task_set_id
+            if managed_task_set_id is not None:
+                ok_live, live_reason = await TaskQueueService.validate_managed_queue_item_live(
+                    db, queue_item
+                )
+                if not ok_live:
+                    return ExecutionOutcome(False, live_reason, cancelled=True)
+
             task_id = queue_item.task_id
             owner_user_id = queue_item.owner_user_id
             execution_token = queue_item.execution_token
@@ -595,6 +728,32 @@ class TaskExecutor:
             bot_identifier = queue_item.bot_identifier
             pause_keywords = queue_item.pause_keywords
             normalize_dot_prefix = bool(queue_item.normalize_dot_prefix)
+
+        # CR-01 末端发信前检查闭包：覆盖连接、实体/主题解析之后及每次 FloodWait/异常重试等待之后
+        async def _before_send_check() -> str | None:
+            if lock_lost_event and lock_lost_event.is_set():
+                return "发送前账号锁已丢失"
+            async with db_factory() as check_db:
+                qi = await self._load_queue_item(check_db, item_id)
+                if (
+                    not qi
+                    or qi.status != TaskQueueStatus.RUNNING
+                    or qi.execution_token != execution_token
+                ):
+                    return "发送前队列执行租约已失效"
+                latest_acc_row = await check_db.get(Account, account.id)
+                if not latest_acc_row or not latest_acc_row.is_active:
+                    return "发送前账号已被停用，已拦截发送"
+                if managed_task_set_id is not None:
+                    ok_live, live_reason = await TaskQueueService.validate_managed_queue_item_live(
+                        check_db, qi
+                    )
+                    if not ok_live:
+                        return live_reason
+                elif task_id is not None:
+                    if await check_db.get(Task, task_id) is None:
+                        return "关联任务已被删除，已中止发送"
+            return None
 
         # 无 DB 连接占用：执行任务级随机延迟，且能即时响应锁丢失或服务关停信号。
         delay = random.uniform(random_delay_min, max(random_delay_max, random_delay_min))
@@ -610,11 +769,13 @@ class TaskExecutor:
 
         any_failed = False
         failure_reason: str | None = None
+        human_verify_triggered = False
 
         async with message_engine.batch_session(account) as send_session:
             for index, message in enumerate(message_batch):
                 while True:
-                    # 每条消息发送前用独立短事务确认数据库令牌与最新账号启用状态（CR-01）
+                    # 每条消息发送前用独立短事务确认数据库令牌、最新账号启用态与受管任务存活态（CR-01 / CR-02）
+                    managed_abort_reason: str | None = None
                     async with db_factory() as db:
                         lease_active = await TaskQueueService.is_execution_active(
                             db, item_id, execution_token
@@ -623,14 +784,33 @@ class TaskExecutor:
                         account_active = bool(latest_acc and latest_acc.is_active)
                         if latest_acc:
                             account = latest_acc
+                        if managed_task_set_id is not None and lease_active:
+                            qi_row = await self._load_queue_item(db, item_id)
+                            if qi_row is None:
+                                managed_abort_reason = "队列记录不存在"
+                            else:
+                                ok_live, live_reason = await TaskQueueService.validate_managed_queue_item_live(
+                                    db, qi_row
+                                )
+                                if not ok_live:
+                                    managed_abort_reason = live_reason
 
                     if not lease_active:
                         logger.warning(f"Queue item {item_id}: execution lease lost before sending")
                         any_failed = True
                         failure_reason = "发送前队列执行租约已失效"
                         break
+                    if managed_abort_reason is not None:
+                        logger.info(
+                            f"Queue item {item_id}: managed pre-send cancelled: {managed_abort_reason}"
+                        )
+                        return ExecutionOutcome(False, managed_abort_reason, cancelled=True)
                     if not account_active:
                         logger.warning(f"Queue item {item_id}: account {account.id} became inactive")
+                        if managed_task_set_id is not None:
+                            return ExecutionOutcome(
+                                False, "发送前账号已被停用，已拦截发送", cancelled=True
+                            )
                         any_failed = True
                         failure_reason = "发送前账号已被停用，已拦截发送"
                         break
@@ -695,15 +875,19 @@ class TaskExecutor:
                                     group_id=group.id,
                                 )
 
-                            # D05：第 2+ 条批内中途遇限流 -> 批内可中断短等原地重试，确保第 1 条零重发
+                            # D05 / CR-02：第 2+ 条批内中途遇限流 -> 三态处理（deferred | cancelled | limit_reached）
                             async with db_factory() as db:
-                                can_defer, deferrals = await TaskQueueService.increment_rate_limit_deferrals(
+                                defer_status, deferrals = await TaskQueueService.increment_rate_limit_deferrals(
                                     db,
                                     item_id,
                                     execution_token,
                                     max_deferrals=RATE_LIMIT_MAX_DEFERRALS,
                                 )
-                            if can_defer:
+                            if defer_status == "cancelled":
+                                return ExecutionOutcome(
+                                    False, "受管任务已停用或变更，限流等待已取消", cancelled=True
+                                )
+                            if defer_status == "deferred":
                                 logger.info(
                                     f"Queue item {item_id} msg#{index}: in-batch rate limit defer "
                                     f"({deferrals}/{RATE_LIMIT_MAX_DEFERRALS}), sleep {defer_delay:.1f}s"
@@ -766,7 +950,8 @@ class TaskExecutor:
 
                     if capture_reply:
                         hv_keywords = _parse_pause_keywords(pause_keywords)
-                        inter_res = await message_engine.send_and_wait_reply(
+                        inter_res = await _invoke_engine_send(
+                            message_engine.send_and_wait_reply,
                             account,
                             group,
                             rendered_content,
@@ -777,56 +962,123 @@ class TaskExecutor:
                             max_retries=max_retries,
                             session=send_session,
                             stop_event=lock_lost_event or self._stop_event,
+                            before_send_check=_before_send_check,
+                            is_interactive=True,
                         )
+                        is_aborted = inter_res.status == "aborted"
                         is_human_verify = inter_res.status == "human_verify"
-                        send_ok = inter_res.status != "send_failed" and not is_human_verify
+                        send_ok = (
+                            inter_res.status not in ("send_failed", "aborted")
+                            and not is_human_verify
+                        )
 
                         paused_task_ids: list[int] = []
-                        async with db_factory() as db:
-                            await MessageLogService.update_result(
-                                db,
-                                log_id,
-                                LogStatus.SUCCESS if send_ok else LogStatus.FAILED,
-                                error_message=inter_res.error if not send_ok else None,
-                                execution_time_ms=inter_res.execution_time_ms,
-                                telegram_message_id=inter_res.sent_message_id,
-                                bot_reply_text=inter_res.bot_reply_text,
-                                bot_reply_msg_id=inter_res.bot_reply_msg_id,
-                                extracted_vars=inter_res.extracted_vars or None,
-                            )
-                            if send_ok:
-                                await db.execute(
-                                    update(Group)
-                                    .where(Group.id == group.id)
-                                    .values(last_sent_at=datetime.now(timezone.utc))
+                        if is_human_verify:
+                            # CR-03 / CR-04：三层锁序持锁至 commit() 写入跨绑定风控态
+                            async with db_factory() as peek_db:
+                                set_ids = list(
+                                    (
+                                        await peek_db.execute(
+                                            select(TaskSetAccount.task_set_id).where(
+                                                TaskSetAccount.account_id == account.id
+                                            )
+                                        )
+                                    ).scalars().all()
                                 )
-                            if is_human_verify:
-                                # CR-01 / D03：持 Redis 锁期间立即提交 Account.is_active=False
-                                paused_task_ids = await AccountService.deactivate_for_human_verify(
+                                single_ids = list(
+                                    (
+                                        await peek_db.execute(
+                                            select(Task.id).where(
+                                                Task.account_id == account.id,
+                                                Task.account_selector_json.is_(None),
+                                            )
+                                        )
+                                    ).scalars().all()
+                                )
+                            async with three_level_serial_guard(
+                                account_ids=[account.id],
+                                task_set_ids=set_ids,
+                                task_ids=single_ids,
+                            ):
+                                async with db_factory() as db:
+                                    await MessageLogService.update_result(
+                                        db,
+                                        log_id,
+                                        LogStatus.FAILED,
+                                        error_message=inter_res.error,
+                                        execution_time_ms=inter_res.execution_time_ms,
+                                        telegram_message_id=inter_res.sent_message_id,
+                                        bot_reply_text=inter_res.bot_reply_text,
+                                        bot_reply_msg_id=inter_res.bot_reply_msg_id,
+                                        extracted_vars=inter_res.extracted_vars or None,
+                                    )
+                                    paused_task_ids = await AccountService.deactivate_for_human_verify(
+                                        db,
+                                        account.id,
+                                        reason=inter_res.error or "日常任务回复命中反挂机验证关键词",
+                                        _locks_already_held=True,
+                                    )
+                                    await db.commit()
+                        else:
+                            async with db_factory() as db:
+                                await MessageLogService.update_result(
                                     db,
-                                    account.id,
-                                    reason=inter_res.error or "日常任务回复命中反挂机验证关键词",
+                                    log_id,
+                                    LogStatus.SUCCESS if send_ok else LogStatus.FAILED,
+                                    error_message=inter_res.error if not send_ok else None,
+                                    execution_time_ms=inter_res.execution_time_ms,
+                                    telegram_message_id=inter_res.sent_message_id,
+                                    bot_reply_text=inter_res.bot_reply_text,
+                                    bot_reply_msg_id=inter_res.bot_reply_msg_id,
+                                    extracted_vars=inter_res.extracted_vars or None,
                                 )
-                            await db.commit()
+                                if send_ok:
+                                    await db.execute(
+                                        update(Group)
+                                        .where(Group.id == group.id)
+                                        .values(last_sent_at=datetime.now(timezone.utc))
+                                    )
+                                await db.commit()
 
                         if paused_task_ids:
-                            from app.workers.scheduler import remove_task_job
+                            from app.workers.scheduler import reconcile_task_jobs
 
-                            for ptid in paused_task_ids:
-                                await remove_task_job(ptid)
+                            await reconcile_task_jobs(paused_task_ids, db_factory=db_factory)
+
+                        if is_aborted:
+                            if not (lock_lost_event and lock_lost_event.is_set()):
+                                return ExecutionOutcome(
+                                    False,
+                                    inter_res.error or "发送前校验未通过，已中止发送",
+                                    cancelled=True,
+                                )
+                            any_failed = True
+                            failure_reason = inter_res.error or "发送前账号锁丢失"
+                            break
+
+                        if is_human_verify:
+                            human_verify_triggered = True
+                            any_failed = True
+                            failure_reason = inter_res.error or "回复命中反挂机验证关键词"
+                            break
 
                         if not send_ok:
                             any_failed = True
                             failure_reason = inter_res.error or "消息发送或回复检测失败"
                             break
                     else:
-                        result = await message_engine.send(
+                        result = await _invoke_engine_send(
+                            message_engine.send,
                             account,
                             group,
                             rendered_content,
                             max_retries=max_retries,
                             session=send_session,
+                            stop_event=lock_lost_event or self._stop_event,
+                            before_send_check=_before_send_check,
+                            is_interactive=False,
                         )
+                        is_aborted = bool(getattr(result, "aborted", False))
 
                         async with db_factory() as db:
                             await MessageLogService.update_result(
@@ -844,6 +1096,17 @@ class TaskExecutor:
                                     .values(last_sent_at=datetime.now(timezone.utc))
                                 )
                             await db.commit()
+
+                        if is_aborted:
+                            if not (lock_lost_event and lock_lost_event.is_set()):
+                                return ExecutionOutcome(
+                                    False,
+                                    result.error or "发送前校验未通过，已中止发送",
+                                    cancelled=True,
+                                )
+                            any_failed = True
+                            failure_reason = result.error or "发送前账号锁丢失"
+                            break
 
                         if not result.success:
                             any_failed = True
@@ -880,7 +1143,12 @@ class TaskExecutor:
                                 break
                             raise asyncio.CancelledError("Worker stopping during message delay")
 
-        await self._finalize_task_status(db_factory, task_id, any_failed)
+        await self._finalize_task_status(
+            db_factory,
+            task_id,
+            any_failed,
+            human_verify_triggered=human_verify_triggered,
+        )
         return ExecutionOutcome(not any_failed, failure_reason)
 
 

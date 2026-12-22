@@ -1,11 +1,14 @@
 services:
   app:
+    image: telegram-assistant-app:latest
     build:
       context: .
       dockerfile: Dockerfile
       args:
         HTTP_PROXY: ${HTTP_PROXY:-}
         HTTPS_PROXY: ${HTTPS_PROXY:-}
+        APP_GIT_SHA: ${APP_GIT_SHA:-unknown}
+        APP_BUILD_TIME: ${APP_BUILD_TIME:-unknown}
     container_name: telegram_app
     restart: unless-stopped
     env_file:
@@ -17,18 +20,26 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    # CR-09：基础配置仅挂载持久化会话与受限更新器 Socket，开发热更新挂载统一移至 docker-compose.override.yml
     volumes:
-      - ./app:/app/app
-      - ./alembic:/app/alembic
       - sessions_data:/app/sessions
+      - ./.updater:/var/run/telegram-updater
+    # CR-13：严格校验 JSON data.status == "healthy"，杜绝 200/degraded 误判通过
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import json, sys, urllib.request; r = urllib.request.urlopen('http://localhost:8000/health', timeout=4); d = json.loads(r.read().decode()); sys.exit(0 if r.status == 200 and d.get('data', {}).get('status') == 'healthy' else 1)",
+        ]
       interval: 10s
       timeout: 5s
       retries: 10
       start_period: 15s
 
   web:
+    image: telegram-assistant-web:latest
     build:
       context: ./web
       dockerfile: Dockerfile
@@ -42,6 +53,16 @@ services:
     depends_on:
       app:
         condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -qO- http://127.0.0.1:3000/ | grep -qi '<html' && wget -qO- http://127.0.0.1:3000/health | grep -q '\"healthy\"'",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
 
   postgres:
     image: postgres:16-alpine
@@ -51,8 +72,6 @@ services:
       POSTGRES_USER: telegram
       POSTGRES_PASSWORD: telegram_secret
       POSTGRES_DB: telegram_auto
-    ports:
-      - "15432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -65,8 +84,6 @@ services:
     image: redis:7-alpine
     container_name: telegram_redis
     restart: unless-stopped
-    ports:
-      - "16379:6379"
     volumes:
       - redis_data:/data
     healthcheck:

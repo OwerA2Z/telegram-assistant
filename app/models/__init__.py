@@ -10,6 +10,10 @@ from app.models.system_setting import SystemSetting
 from app.models.task import ConflictPolicy, SendStrategy, Task, TaskStatus, TriggerType
 from app.models.task_message import TaskMessage
 from app.models.task_queue_item import TaskQueueItem, TaskQueueStatus
+from app.models.task_set import TaskSet
+from app.models.task_set_account import TaskSetAccount
+from app.models.task_set_account_override import TaskSetAccountOverride
+from app.models.task_set_item import TaskSetItem
 
 __all__ = [
     "Account",
@@ -22,6 +26,10 @@ __all__ = [
     "TaskMessage",
     "TaskQueueItem",
     "TaskQueueStatus",
+    "TaskSet",
+    "TaskSetItem",
+    "TaskSetAccount",
+    "TaskSetAccountOverride",
     "SystemSetting",
     "TaskStatus",
     "TriggerType",

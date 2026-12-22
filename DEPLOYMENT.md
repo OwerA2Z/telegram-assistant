@@ -182,6 +182,8 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f web
 
 ## 11. 升级步骤
 
+### 方式一：命令行手动升级
+
 拉取或替换新代码后执行：
 
 ```bash
@@ -194,6 +196,38 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
 curl http://127.0.0.1:13000/health
 ```
+
+### 方式二：启用网站在线一键更新（一次性引导）
+
+完成以下一次性配置后，后续推送新版本到部署分支即可直接在管理后台「系统设置」页一键更新，无需登录服务器：
+
+1. **启前白名单身份核验（必做）**：
+   - 登录管理后台确认 `ADMIN_USERNAME`（或 `SYSTEM_UPDATE_ALLOWED_USERS` 白名单账号）归属本人且已修改默认初始密码；
+   - 普通非白名单管理员无法创建、改密或停启白名单受保护账号。
+2. **在 `.env` 中配置并生成 ≥24 位随机共享密钥**：
+   ```env
+   SYSTEM_UPDATE_ENABLED=true
+   SYSTEM_UPDATE_ALLOWED_USERS=admin
+   SYSTEM_UPDATE_SOCKET_PATH=/var/run/telegram-updater/updater.sock
+   SYSTEM_UPDATE_TOKEN=<至少 24 位随机字符串>
+   SYSTEM_UPDATE_BRANCH=main
+   SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS=60
+   ```
+3. **安装宿主机受限更新器并解除旧容器源码挂载**：
+   ```bash
+   chmod +x scripts/install-updater.sh
+   sudo bash scripts/install-updater.sh main
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+   ```
+   > 说明：`docker-compose.yml` 基础配置已移除源码目录挂载（开发热更新位于 `docker-compose.override.yml`，仅裸跑 `docker compose up -d` 时生效）。若旧容器仍残留 `/app/app` 或 `/app/alembic` 宿主机挂载，更新器将拒绝执行更新，须先按上述生产命令重建容器。
+4. **维护排空与失败诊断**：
+   - 触发更新时系统会进入维护排空，停止接纳新发信/任务/剧本，等待在途操作自然完成后再于隔离临时工作树构建新镜像；维护期跳过的定时任务不批量补发（一次性过期 `date` 任务可人工重排）；
+   - 若构建阶段失败，宿主机活目录、旧容器与 `:latest` 镜像零变动并自动恢复正常调度；
+   - 若切换或整站健康验收阶段异常，严禁自动 `alembic downgrade`，请在宿主机执行：
+     ```bash
+     cat .updater/state.json
+     docker compose -f docker-compose.yml -f docker-compose.prod.yml logs --tail=100 app web
+     ```
 
 ## 12. 常见问题
 

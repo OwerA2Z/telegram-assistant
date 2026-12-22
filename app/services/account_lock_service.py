@@ -1,5 +1,6 @@
 import asyncio
 import secrets
+import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Optional
@@ -12,17 +13,46 @@ from app.models.account import Account
 from app.models.account_exclusive_lock import AccountExclusiveLock
 from app.models.task_queue_item import TaskQueueItem, TaskQueueStatus
 
-# 进程内按 account_id 分片的互斥锁：在 SQLite（无真实行级 FOR UPDATE）测试环境下
-# 提供与 PostgreSQL 行级锁一致的串行保护，PG 环境下则叠加 DB 行锁双重保障。
-_ACCOUNT_ROW_LOCKS: dict[int, asyncio.Lock] = {}
+# 进程内按运行事件循环 + account_id / task_set_id / task_id 分片的互斥锁：
+# 使用 WeakKeyDictionary(loop -> dict[id, Lock]) 避免多事件循环测试下 asyncio.Lock 跨 loop 报错，
+# 单循环生产进程内零额外开销且与 PostgreSQL 行级锁形成双重三层升序保护。
+_ACCOUNT_ROW_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+_TASK_SET_ROW_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+_TASK_ROW_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_loop_lock(
+    store: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]]",
+    key: int,
+) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    bucket = store.get(loop)
+    if bucket is None:
+        bucket = {}
+        store[loop] = bucket
+    lock = bucket.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        bucket[key] = lock
+    return lock
 
 
 def _get_account_local_lock(account_id: int) -> asyncio.Lock:
-    lock = _ACCOUNT_ROW_LOCKS.get(account_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _ACCOUNT_ROW_LOCKS[account_id] = lock
-    return lock
+    return _get_loop_lock(_ACCOUNT_ROW_LOCKS, account_id)
+
+
+def _get_task_set_local_lock(task_set_id: int) -> asyncio.Lock:
+    return _get_loop_lock(_TASK_SET_ROW_LOCKS, task_set_id)
+
+
+def _get_task_local_lock(task_id: int) -> asyncio.Lock:
+    return _get_loop_lock(_TASK_ROW_LOCKS, task_id)
 
 
 @asynccontextmanager
@@ -39,6 +69,74 @@ async def account_row_serial_guard(account_ids: Iterable[int]):
     finally:
         for lock in reversed(acquired):
             lock.release()
+
+
+@asynccontextmanager
+async def three_level_serial_guard(
+    *,
+    account_ids: Iterable[int] = (),
+    task_set_ids: Iterable[int] = (),
+    task_ids: Iterable[int] = (),
+):
+    """
+    CR-04 全局无死锁三层锁序（须持锁至 db.commit()/db.rollback() 完成）：
+    Level 1: Account IDs ASC -> Level 2: TaskSet IDs ASC -> Level 3: Task IDs ASC。
+    """
+    sorted_accounts = sorted({int(aid) for aid in account_ids if aid is not None})
+    sorted_sets = sorted({int(sid) for sid in task_set_ids if sid is not None})
+    sorted_tasks = sorted({int(tid) for tid in task_ids if tid is not None})
+    locks: list[asyncio.Lock] = [
+        *(_get_account_local_lock(aid) for aid in sorted_accounts),
+        *(_get_task_set_local_lock(sid) for sid in sorted_sets),
+        *(_get_task_local_lock(tid) for tid in sorted_tasks),
+    ]
+    acquired: list[asyncio.Lock] = []
+    try:
+        for lock in locks:
+            await lock.acquire()
+            acquired.append(lock)
+        yield
+    finally:
+        for lock in reversed(acquired):
+            lock.release()
+
+
+async def lock_db_rows_in_order(
+    db: AsyncSession,
+    *,
+    account_ids: Iterable[int] = (),
+    task_set_ids: Iterable[int] = (),
+    task_ids: Iterable[int] = (),
+) -> None:
+    """在当前事务内按统一三层升序执行 DB FOR UPDATE 行锁（PG 强行锁，SQLite 安全兼容）。"""
+    from app.models.task import Task
+    from app.models.task_set import TaskSet
+
+    sorted_accounts = sorted({int(aid) for aid in account_ids if aid is not None})
+    sorted_sets = sorted({int(sid) for sid in task_set_ids if sid is not None})
+    sorted_tasks = sorted({int(tid) for tid in task_ids if tid is not None})
+
+    if sorted_accounts:
+        await db.execute(
+            select(Account.id)
+            .where(Account.id.in_(sorted_accounts))
+            .order_by(Account.id.asc())
+            .with_for_update()
+        )
+    if sorted_sets:
+        await db.execute(
+            select(TaskSet.id)
+            .where(TaskSet.id.in_(sorted_sets))
+            .order_by(TaskSet.id.asc())
+            .with_for_update()
+        )
+    if sorted_tasks:
+        await db.execute(
+            select(Task.id)
+            .where(Task.id.in_(sorted_tasks))
+            .order_by(Task.id.asc())
+            .with_for_update()
+        )
 
 
 class AccountLockService:

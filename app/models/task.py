@@ -44,11 +44,28 @@ class Task(Base, TimestampMixin):
             postgresql_where=text("code IS NOT NULL"),
             sqlite_where=text("code IS NOT NULL"),
         ),
+        Index(
+            "uq_tasks_managed_item_account",
+            "task_set_item_id",
+            "account_id",
+            unique=True,
+            postgresql_where=text("task_set_item_id IS NOT NULL AND account_id IS NOT NULL"),
+            sqlite_where=text("task_set_item_id IS NOT NULL AND account_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     owner_user_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    task_set_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("task_sets.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    task_set_item_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("task_set_items.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    managed_version: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
     )
     code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(200))

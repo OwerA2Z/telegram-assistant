@@ -65,3 +65,37 @@ async def get_current_admin_user(
             detail="User not found or inactive",
         )
     return user
+
+
+def get_update_allowed_usernames(settings_override=None) -> set[str]:
+    """返回有权执行系统在线更新且受身份保护的管理员白名单（留空时严格默认仅 ADMIN_USERNAME）。"""
+    cfg = settings_override or get_settings()
+    raw = (getattr(cfg, "SYSTEM_UPDATE_ALLOWED_USERS", "") or "").strip()
+    if raw:
+        allowed = {item.strip() for item in raw.split(",") if item.strip()}
+        if allowed:
+            return allowed
+    default_admin = (getattr(cfg, "ADMIN_USERNAME", "") or "").strip()
+    return {default_admin} if default_admin else set()
+
+
+def is_system_update_allowed_user(
+    user: Optional[AdminUser], settings_override=None
+) -> bool:
+    if user is None or not user.is_active:
+        return False
+    username = (user.username or "").strip()
+    if not username:
+        return False
+    return username in get_update_allowed_usernames(settings_override)
+
+
+async def require_system_update_admin(
+    current_user: AdminUser = Depends(get_current_admin_user),
+) -> AdminUser:
+    if not is_system_update_allowed_user(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="当前管理员不在系统在线更新白名单中，无权执行该操作",
+        )
+    return current_user

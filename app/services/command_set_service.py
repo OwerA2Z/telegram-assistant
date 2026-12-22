@@ -25,6 +25,16 @@ class CommandSetValidationError(ValueError):
     """命令集 JSON 校验或资源解析失败。"""
 
 
+class CommandSetSchedulerSyncError(RuntimeError):
+    """命令集配置已提交，但部分任务调度对账失败。"""
+
+    def __init__(self, message: str, *, result, failed_task_ids: list[int], errors: dict[int, str]):
+        super().__init__(message)
+        self.result = result
+        self.failed_task_ids = failed_task_ids
+        self.errors = errors
+
+
 class CommandSetService:
     """
     命令集 JSON 导入/导出服务（CR-05 / CR-C06）：
@@ -225,6 +235,10 @@ class CommandSetService:
                 if candidate is None:
                     raise CommandSetValidationError(
                         f"{label}: 指定的历史任务 legacy_task_id={t_item.legacy_task_id} 不存在，拒绝跨环境模糊导入"
+                    )
+                if candidate.task_set_id is not None:
+                    raise CommandSetValidationError(
+                        f"{label}: 目标任务 id={candidate.id} 属于任务集合受管派生任务，禁止通过命令集回绑覆盖"
                     )
                 if candidate.code is not None:
                     raise CommandSetValidationError(
@@ -449,8 +463,23 @@ class CommandSetService:
             await db.rollback()
             raise
 
-        for task in affected_tasks:
-            await TaskService.sync_scheduler_job(task)
+        if affected_tasks:
+            from app.db.session import make_session_factory
+            from app.workers.scheduler import reconcile_task_jobs
+
+            reconcile_res = await reconcile_task_jobs(
+                [t.id for t in affected_tasks],
+                db_factory=make_session_factory(db),
+            )
+            if not reconcile_res.ok:
+                for pb in affected_playbooks:
+                    await PlaybookService.sync_scheduler_job(pb)
+                raise CommandSetSchedulerSyncError(
+                    "命令集已保存，但部分任务调度对账失败，请重试恢复或重启调度器",
+                    result=result,
+                    failed_task_ids=reconcile_res.failed_task_ids,
+                    errors=reconcile_res.errors,
+                )
         for pb in affected_playbooks:
             await PlaybookService.sync_scheduler_job(pb)
 
@@ -490,11 +519,14 @@ class CommandSetService:
         *,
         pack_name: str = "exported-command-set",
     ) -> dict[str, Any]:
-        # CR-C06：全量查询（无 1000 条截断）
+        # D07 / CR-C06：全量查询普通手动任务（排除任务集合受管派生任务，无 1000 条截断）
         tasks_res = await db.execute(
             select(Task)
             .options(selectinload(Task.messages))
-            .where(Task.owner_user_id == owner_user_id)
+            .where(
+                Task.owner_user_id == owner_user_id,
+                Task.task_set_id.is_(None),
+            )
             .order_by(Task.id.asc())
         )
         tasks = list(tasks_res.scalars().all())

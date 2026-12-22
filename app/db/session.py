@@ -4,13 +4,15 @@ from app.core.config import get_settings
 
 settings = get_settings()
 
-engine = create_async_engine(
-    settings.DATABASE_URL,
-    echo=settings.DEBUG,
-    pool_size=20,
-    max_overflow=10,
-    pool_pre_ping=True,
-)
+_engine_kwargs: dict = {
+    "echo": settings.DEBUG,
+    "pool_pre_ping": True,
+}
+if not settings.DATABASE_URL.startswith("sqlite"):
+    _engine_kwargs["pool_size"] = 20
+    _engine_kwargs["max_overflow"] = 10
+
+engine = create_async_engine(settings.DATABASE_URL, **_engine_kwargs)
 
 async_session_factory = async_sessionmaker(
     engine,
@@ -29,3 +31,15 @@ async def get_db() -> AsyncSession:
             raise
         finally:
             await session.close()
+
+
+def make_session_factory(db: AsyncSession) -> async_sessionmaker[AsyncSession]:
+    """基于当前请求 session 所绑定的引擎创建独立会话工厂（兼顾生产 PG 与测试隔离 SQLite）。"""
+    bind = getattr(db, "bind", None)
+    if bind is None:
+        return async_session_factory
+    return async_sessionmaker(
+        bind=bind,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )

@@ -56,14 +56,18 @@ def _ensure_queue_columns(sync_conn) -> None:
         system_setting_columns = {
             "value": "TEXT NOT NULL DEFAULT ''",
             "description": "TEXT NOT NULL DEFAULT ''",
-            "created_at": f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
-            "updated_at": f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "created_at": ts_type if is_sqlite else f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "updated_at": ts_type if is_sqlite else f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
         }
         for name, definition in system_setting_columns.items():
             if name not in table_columns["system_settings"]:
                 sync_conn.execute(
                     text(f"ALTER TABLE system_settings ADD COLUMN {name} {definition}")
                 )
+                if is_sqlite and name in {"created_at", "updated_at"}:
+                    sync_conn.execute(
+                        text(f"UPDATE system_settings SET {name} = CURRENT_TIMESTAMP WHERE {name} IS NULL")
+                    )
 
     if "task_queue_items" in table_columns:
         queue_columns = {
@@ -78,7 +82,7 @@ def _ensure_queue_columns(sync_conn) -> None:
             "max_retries": "INTEGER NOT NULL DEFAULT 0",
             "end_time": ts_type,
             "status": "VARCHAR(20) NOT NULL DEFAULT 'pending'",
-            "available_at": f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "available_at": ts_type if is_sqlite else f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
             "attempts": "INTEGER NOT NULL DEFAULT 0",
             "max_attempts": "INTEGER NOT NULL DEFAULT 1",
             "execution_token": "VARCHAR(100)",
@@ -86,14 +90,18 @@ def _ensure_queue_columns(sync_conn) -> None:
             "started_at": ts_type,
             "heartbeat_at": ts_type,
             "completed_at": ts_type,
-            "created_at": f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
-            "updated_at": f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "created_at": ts_type if is_sqlite else f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "updated_at": ts_type if is_sqlite else f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
         }
         for name, definition in queue_columns.items():
             if name not in table_columns["task_queue_items"]:
                 sync_conn.execute(
                     text(f"ALTER TABLE task_queue_items ADD COLUMN {name} {definition}")
                 )
+                if is_sqlite and name in {"available_at", "created_at", "updated_at"}:
+                    sync_conn.execute(
+                        text(f"UPDATE task_queue_items SET {name} = CURRENT_TIMESTAMP WHERE {name} IS NULL")
+                    )
 
         if not is_sqlite:
             # 老版本若先手工创建表，create_all 不会补外键和索引；先检查约束名称再新增。
@@ -286,6 +294,129 @@ def _ensure_playbook_engine_columns(sync_conn) -> None:
                 )
 
 
+def _ensure_task_set_schema(sync_conn) -> None:
+    """幂等补齐任务集合领域扩展列、索引与外键（兼容 SQLite 与 PostgreSQL）。"""
+    inspector = inspect(sync_conn)
+    is_sqlite = sync_conn.dialect.name == "sqlite"
+    ts_type = "TIMESTAMP" if is_sqlite else "TIMESTAMPTZ"
+    table_columns = {
+        table_name: {column["name"] for column in inspector.get_columns(table_name)}
+        for table_name in inspector.get_table_names()
+    }
+
+    def add_missing(table_name: str, definitions: dict[str, str]) -> None:
+        if table_name not in table_columns:
+            return
+        existing = table_columns[table_name]
+        for col_name, col_def in definitions.items():
+            if col_name not in existing:
+                sync_conn.execute(
+                    text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+                )
+                existing.add(col_name)
+
+    add_missing(
+        "accounts",
+        {
+            "risk_paused": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "risk_paused_reason": "TEXT",
+            "risk_paused_at": ts_type,
+        },
+    )
+
+    add_missing(
+        "tasks",
+        {
+            "task_set_id": "INTEGER",
+            "task_set_item_id": "INTEGER",
+            "managed_version": "INTEGER NOT NULL DEFAULT 0",
+        },
+    )
+    if "tasks" in table_columns:
+        sync_conn.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_tasks_task_set_id ON tasks (task_set_id)")
+        )
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_tasks_task_set_item_id "
+                "ON tasks (task_set_item_id)"
+            )
+        )
+        sync_conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_managed_item_account "
+                "ON tasks (task_set_item_id, account_id) "
+                "WHERE task_set_item_id IS NOT NULL AND account_id IS NOT NULL"
+            )
+        )
+        if not is_sqlite:
+            fks = {
+                fk["name"]
+                for fk in inspector.get_foreign_keys("tasks")
+                if fk.get("name")
+            }
+            if "task_sets" in table_columns and "tasks_task_set_id_fkey" not in fks:
+                sync_conn.execute(
+                    text(
+                        "DELETE FROM tasks "
+                        "WHERE task_set_id IS NOT NULL "
+                        "AND NOT EXISTS (SELECT 1 FROM task_sets WHERE task_sets.id = tasks.task_set_id)"
+                    )
+                )
+                sync_conn.execute(
+                    text(
+                        "ALTER TABLE tasks ADD CONSTRAINT tasks_task_set_id_fkey "
+                        "FOREIGN KEY (task_set_id) REFERENCES task_sets(id) ON DELETE CASCADE"
+                    )
+                )
+            if "task_set_items" in table_columns and "tasks_task_set_item_id_fkey" not in fks:
+                sync_conn.execute(
+                    text(
+                        "DELETE FROM tasks "
+                        "WHERE task_set_item_id IS NOT NULL "
+                        "AND NOT EXISTS (SELECT 1 FROM task_set_items WHERE task_set_items.id = tasks.task_set_item_id)"
+                    )
+                )
+                sync_conn.execute(
+                    text(
+                        "ALTER TABLE tasks ADD CONSTRAINT tasks_task_set_item_id_fkey "
+                        "FOREIGN KEY (task_set_item_id) REFERENCES task_set_items(id) ON DELETE CASCADE"
+                    )
+                )
+
+    add_missing(
+        "task_queue_items",
+        {
+            "managed_task_set_id": "INTEGER",
+            "managed_version": "INTEGER",
+        },
+    )
+    if "task_queue_items" in table_columns:
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_task_queue_items_managed_task_set_id "
+                "ON task_queue_items (managed_task_set_id)"
+            )
+        )
+
+    if "task_sets" in table_columns:
+        sync_conn.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_task_sets_owner_user_id ON task_sets (owner_user_id)")
+        )
+        sync_conn.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_task_sets_code ON task_sets (code)")
+        )
+        sync_conn.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_task_sets_group_id ON task_sets (group_id)")
+        )
+        sync_conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_task_sets_owner_code "
+                "ON task_sets (owner_user_id, code) WHERE code IS NOT NULL"
+            )
+        )
+
+
 async def prepare_database() -> None:
     # 每次启动都做一次轻量自检，确保新增表和关键列能自动补齐。
     register_models()
@@ -294,6 +425,7 @@ async def prepare_database() -> None:
         await conn.run_sync(_ensure_columns)
         await conn.run_sync(_ensure_queue_columns)
         await conn.run_sync(_ensure_playbook_engine_columns)
+        await conn.run_sync(_ensure_task_set_schema)
 
     async with async_session_factory() as db:
         bootstrap_user = await AdminUserService.ensure_bootstrap_admin(

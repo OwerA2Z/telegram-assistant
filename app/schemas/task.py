@@ -109,6 +109,11 @@ class TaskUpdate(BaseModel):
 class TaskOut(BaseModel):
     id: int
     code: Optional[str] = None
+    task_set_id: Optional[int] = None
+    task_set_name: Optional[str] = None
+    task_set_item_id: Optional[int] = None
+    task_set_item_name: Optional[str] = None
+    is_managed: bool = False
     name: str
     trigger_type: str
     trigger_config: str
@@ -152,6 +157,17 @@ class TaskListResponse(BaseModel):
     total: int
 
 
+class TaskStatsOut(BaseModel):
+    total: int = 0
+    active_total: int = 0
+    manual_total: int = 0
+    manual_active: int = 0
+    managed_total: int = 0
+    managed_active: int = 0
+    task_sets_total: int = 0
+    task_sets_active: int = 0
+
+
 class TaskBatchDeleteRequest(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=200)
 
@@ -180,6 +196,9 @@ class TaskQueueItemOut(BaseModel):
     id: int
     task_id: Optional[int] = None
     task_name: str
+    managed_task_set_id: Optional[int] = None
+    task_set_name: Optional[str] = None
+    is_managed: bool = False
     account_id: Optional[int] = None
     account_name: Optional[str] = None
     group_id: Optional[int] = None

@@ -19,6 +19,9 @@ export interface Account {
   phone?: string;
   status: string;
   is_active: boolean;
+  risk_paused?: boolean;
+  risk_paused_reason?: string | null;
+  risk_paused_at?: string | null;
   tags: string[];
   custom_vars: Record<string, string>;
   active_lock?: AccountLock | null;
@@ -74,4 +77,9 @@ export async function checkStatus(id: number) {
 export async function logoutAccount(id: number) {
   const res = await api.post(`/api/accounts/${id}/logout`);
   return res.data.data;
+}
+
+export async function clearAccountRisk(id: number) {
+  const res = await api.post(`/api/accounts/${id}/clear-risk`);
+  return res.data;
 }

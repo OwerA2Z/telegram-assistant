@@ -8,6 +8,8 @@ class MessageLogOut(BaseModel):
     id: int
     task_id: Optional[int] = None
     task_name: Optional[str] = None
+    task_set_id: Optional[int] = None
+    task_set_name: Optional[str] = None
     account_id: Optional[int] = None
     account_name: Optional[str] = None
     group_id: Optional[int] = None

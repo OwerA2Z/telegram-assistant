@@ -7,8 +7,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.models.account import Account
 from app.models.task import ConflictPolicy, Task, TaskStatus
 from app.models.task_message import TaskMessage
+from app.models.task_set import TaskSet
+from app.models.task_set_item import TaskSetItem
 from app.services.account_selector_service import AccountSelectorService
 from app.services.task_queue_service import TaskQueueService
 from app.workers.scheduler import (
@@ -94,7 +97,12 @@ class TaskService:
         return []
 
     @staticmethod
-    def build_task_out(task: Task):
+    def build_task_out(
+        task: Task,
+        *,
+        task_set_names: Optional[dict[int, str]] = None,
+        task_set_item_names: Optional[dict[int, str]] = None,
+    ):
         from app.schemas.task import TaskMessageOut, TaskOut
 
         base_time, window_start, window_end = get_task_next_send_window(task)
@@ -129,9 +137,17 @@ class TaskService:
             except (TypeError, ValueError):
                 account_selector = None
 
+        ts_id = getattr(task, "task_set_id", None)
+        tsi_id = getattr(task, "task_set_item_id", None)
+
         return TaskOut(
             id=task.id,
             code=task.code,
+            task_set_id=ts_id,
+            task_set_name=task_set_names.get(ts_id) if (ts_id and task_set_names) else None,
+            task_set_item_id=tsi_id,
+            task_set_item_name=task_set_item_names.get(tsi_id) if (tsi_id and task_set_item_names) else None,
+            is_managed=ts_id is not None,
             name=task.name,
             trigger_type=task.trigger_type,
             trigger_config=task.trigger_config,
@@ -268,18 +284,151 @@ class TaskService:
         return result.scalar_one_or_none()
 
     @staticmethod
+    async def load_managed_name_maps(
+        db: AsyncSession, tasks: list[Task]
+    ) -> tuple[dict[int, str], dict[int, str]]:
+        set_ids = {t.task_set_id for t in tasks if getattr(t, "task_set_id", None) is not None}
+        item_ids = {t.task_set_item_id for t in tasks if getattr(t, "task_set_item_id", None) is not None}
+        set_names: dict[int, str] = {}
+        item_names: dict[int, str] = {}
+        if set_ids:
+            rows = (
+                await db.execute(select(TaskSet.id, TaskSet.name).where(TaskSet.id.in_(set_ids)))
+            ).all()
+            set_names = {rid: rname for rid, rname in rows}
+        if item_ids:
+            rows = (
+                await db.execute(
+                    select(TaskSetItem.id, TaskSetItem.name).where(TaskSetItem.id.in_(item_ids))
+                )
+            ).all()
+            item_names = {rid: rname for rid, rname in rows}
+        return set_names, item_names
+
+    @staticmethod
+    async def get_stats(db: AsyncSession, owner_user_id: int) -> dict[str, int]:
+        total = int(
+            (
+                await db.execute(
+                    select(func.count(Task.id)).where(Task.owner_user_id == owner_user_id)
+                )
+            ).scalar()
+            or 0
+        )
+        active_total = int(
+            (
+                await db.execute(
+                    select(func.count(Task.id)).where(
+                        Task.owner_user_id == owner_user_id,
+                        Task.is_active.is_(True),
+                        Task.status == TaskStatus.ACTIVE,
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        manual_total = int(
+            (
+                await db.execute(
+                    select(func.count(Task.id)).where(
+                        Task.owner_user_id == owner_user_id,
+                        Task.task_set_id.is_(None),
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        manual_active = int(
+            (
+                await db.execute(
+                    select(func.count(Task.id)).where(
+                        Task.owner_user_id == owner_user_id,
+                        Task.task_set_id.is_(None),
+                        Task.is_active.is_(True),
+                        Task.status == TaskStatus.ACTIVE,
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        managed_total = int(
+            (
+                await db.execute(
+                    select(func.count(Task.id)).where(
+                        Task.owner_user_id == owner_user_id,
+                        Task.task_set_id.is_not(None),
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        managed_active = int(
+            (
+                await db.execute(
+                    select(func.count(Task.id)).where(
+                        Task.owner_user_id == owner_user_id,
+                        Task.task_set_id.is_not(None),
+                        Task.is_active.is_(True),
+                        Task.status == TaskStatus.ACTIVE,
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        task_sets_total = int(
+            (
+                await db.execute(
+                    select(func.count(TaskSet.id)).where(TaskSet.owner_user_id == owner_user_id)
+                )
+            ).scalar()
+            or 0
+        )
+        task_sets_active = int(
+            (
+                await db.execute(
+                    select(func.count(TaskSet.id)).where(
+                        TaskSet.owner_user_id == owner_user_id,
+                        TaskSet.is_active.is_(True),
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        return {
+            "total": total,
+            "active_total": active_total,
+            "manual_total": manual_total,
+            "manual_active": manual_active,
+            "managed_total": managed_total,
+            "managed_active": managed_active,
+            "task_sets_total": task_sets_total,
+            "task_sets_active": task_sets_active,
+        }
+
+    @staticmethod
     async def get_all(
         db: AsyncSession,
         owner_user_id: Optional[int] = None,
         skip: int = 0,
         limit: int = 100,
         status: Optional[str] = None,
+        source: str = "all",
+        task_set_id: Optional[int] = None,
+        is_active: Optional[bool] = None,
     ) -> list[Task]:
         stmt = select(Task).options(selectinload(Task.messages))
         if owner_user_id is not None:
             stmt = stmt.where(Task.owner_user_id == owner_user_id)
         if status:
             stmt = stmt.where(Task.status == status)
+        if source == "manual":
+            stmt = stmt.where(Task.task_set_id.is_(None))
+        elif source == "task_set":
+            stmt = stmt.where(Task.task_set_id.is_not(None))
+        if task_set_id is not None:
+            stmt = stmt.where(Task.task_set_id == task_set_id)
+        if is_active is not None:
+            stmt = stmt.where(Task.is_active.is_(is_active))
         stmt = stmt.offset(skip).limit(limit).order_by(Task.id.desc())
         result = await db.execute(stmt)
         return list(result.scalars().all())
@@ -289,12 +438,23 @@ class TaskService:
         db: AsyncSession,
         owner_user_id: Optional[int] = None,
         status: Optional[str] = None,
+        source: str = "all",
+        task_set_id: Optional[int] = None,
+        is_active: Optional[bool] = None,
     ) -> int:
         stmt = select(func.count(Task.id))
         if owner_user_id is not None:
             stmt = stmt.where(Task.owner_user_id == owner_user_id)
         if status:
             stmt = stmt.where(Task.status == status)
+        if source == "manual":
+            stmt = stmt.where(Task.task_set_id.is_(None))
+        elif source == "task_set":
+            stmt = stmt.where(Task.task_set_id.is_not(None))
+        if task_set_id is not None:
+            stmt = stmt.where(Task.task_set_id == task_set_id)
+        if is_active is not None:
+            stmt = stmt.where(Task.is_active.is_(is_active))
         result = await db.execute(stmt)
         return result.scalar() or 0
 
@@ -310,6 +470,8 @@ class TaskService:
         task = await TaskService.get_owned_by_id(db, task_id, owner_user_id)
         if not task:
             return None
+        if task.task_set_id is not None:
+            raise ValueError("该任务由任务集合受管派生，请前往「任务集合」页面统一编辑")
 
         old_active = task.is_active
         old_status = task.status
@@ -384,11 +546,20 @@ class TaskService:
             await remove_task_job(task.id)
 
     @staticmethod
-    async def delete(db: AsyncSession, task_id: int, owner_user_id: int) -> bool:
+    async def delete(
+        db: AsyncSession,
+        task_id: int,
+        owner_user_id: int,
+        *,
+        sync_scheduler: bool = True,
+    ) -> bool:
         task = await TaskService.get_owned_by_id(db, task_id, owner_user_id)
         if not task:
             return False
-        await remove_task_job(task.id)
+        if task.task_set_id is not None:
+            raise ValueError("该任务由任务集合受管派生，禁止直接删除，请前往「任务集合」页面管理")
+        if sync_scheduler:
+            await remove_task_job(task.id)
         await TaskQueueService.cancel_pending_for_task(db, task.id)
         await db.delete(task)
         await db.flush()
@@ -399,10 +570,12 @@ class TaskService:
         db: AsyncSession,
         task_ids: list[int],
         owner_user_id: int,
-    ) -> int:
+        *,
+        sync_scheduler: bool = True,
+    ) -> tuple[int, list[int]] | int:
         unique_ids = list(dict.fromkeys(task_ids))
         if not unique_ids:
-            return 0
+            return 0 if sync_scheduler else (0, [])
         result = await db.execute(
             select(Task)
             .options(selectinload(Task.messages))
@@ -412,24 +585,39 @@ class TaskService:
             )
         )
         tasks = list(result.scalars().all())
+        managed_ids = [t.id for t in tasks if t.task_set_id is not None]
+        if managed_ids:
+            raise ValueError(
+                f"批量删除包含受管派生任务（ID: {', '.join(str(i) for i in managed_ids)}），"
+                "已整批拒绝，请前往「任务集合」页面管理"
+            )
+        deleted_ids: list[int] = []
         for task in tasks:
-            await remove_task_job(task.id)
+            if sync_scheduler:
+                await remove_task_job(task.id)
             await TaskQueueService.cancel_pending_for_task(db, task.id)
+            deleted_ids.append(task.id)
             await db.delete(task)
         await db.flush()
-        return len(tasks)
+        return len(tasks) if sync_scheduler else (len(tasks), deleted_ids)
 
     @staticmethod
     async def pause(
         db: AsyncSession,
         task_id: int,
         owner_user_id: int,
+        *,
+        sync_scheduler: bool = True,
     ) -> Optional[Task]:
         task = await TaskService.get_owned_by_id(db, task_id, owner_user_id)
         if not task:
             return None
+        if task.task_set_id is not None:
+            raise ValueError("该任务由任务集合受管派生，禁止直接暂停，请前往「任务集合」页面操作")
         task.status = TaskStatus.PAUSED
-        await pause_task_job(task.id)
+        task.is_active = False
+        if sync_scheduler:
+            await pause_task_job(task.id)
         await TaskQueueService.cancel_pending_for_task(db, task.id)
         await db.flush()
         return task
@@ -439,14 +627,24 @@ class TaskService:
         db: AsyncSession,
         task_id: int,
         owner_user_id: int,
+        *,
+        sync_scheduler: bool = True,
     ) -> Optional[Task]:
         task = await TaskService.get_owned_by_id(db, task_id, owner_user_id)
         if not task:
             return None
+        if task.task_set_id is not None:
+            raise ValueError("该任务由任务集合受管派生，禁止直接恢复，请前往「任务集合」页面操作")
+        if task.account_id is not None and not task.account_selector_json:
+            account = await db.get(Account, task.account_id)
+            if not account or not account.is_active:
+                raise ValueError("关联账号不存在或已停用，请先启用账号后再恢复任务")
         task.status = TaskStatus.ACTIVE
         task.is_active = True
-        resumed = await resume_task_job(task.id)
-        if not resumed and task.is_active:
-            await add_task_job(task)
+        task.retry_count = 0
+        if sync_scheduler:
+            resumed = await resume_task_job(task.id)
+            if not resumed and task.is_active:
+                await add_task_job(task)
         await db.flush()
         return task

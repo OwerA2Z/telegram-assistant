@@ -1,7 +1,8 @@
+from datetime import datetime
 from enum import StrEnum
 from typing import Optional
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -35,6 +36,13 @@ class Account(Base, TimestampMixin):
     session_data: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default=AccountStatus.PENDING_CODE)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    risk_paused: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    risk_paused_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    risk_paused_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     tags_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]", nullable=False)
     custom_vars_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}", nullable=False)
 

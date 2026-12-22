@@ -13,7 +13,7 @@ from app.schemas.group import (
     GroupValidateResponse,
 )
 from app.services.account_service import AccountService
-from app.services.group_service import GroupService
+from app.services.group_service import GroupReferencedByTaskSetError, GroupService
 from app.services.message_engine import message_engine
 from app.utils.response import error_response, success_response
 
@@ -94,7 +94,17 @@ async def delete_group(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    deleted = await GroupService.delete(db, group_id, current_user.id)
+    try:
+        deleted = await GroupService.delete(db, group_id, current_user.id)
+    except GroupReferencedByTaskSetError as exc:
+        return error_response(
+            str(exc),
+            data={
+                "referencing_task_sets": [
+                    {"id": ts.id, "name": ts.name} for ts in exc.referencing_sets
+                ]
+            },
+        )
     if not deleted:
         return error_response("Group not found")
     return success_response(message="Group deleted")

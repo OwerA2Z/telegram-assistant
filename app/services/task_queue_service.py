@@ -11,27 +11,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 
 from app.db.redis import redis
-from app.models.account import Account
+from app.models.account import Account, AccountStatus
 from app.models.account_exclusive_lock import AccountExclusiveLock
-from app.models.task import ConflictPolicy, SendStrategy, Task
+from app.models.task import ConflictPolicy, SendStrategy, Task, TaskStatus, TriggerType
 from app.models.task_queue_item import TaskQueueItem, TaskQueueStatus
-from app.services.account_lock_service import AccountLockService, account_row_serial_guard
+from app.models.task_set import TaskSet
+from app.models.task_set_account import TaskSetAccount
+from app.models.task_set_account_override import TaskSetAccountOverride
+from app.models.task_set_item import TaskSetItem
+from app.services.account_lock_service import (
+    AccountLockService,
+    account_row_serial_guard,
+    lock_db_rows_in_order,
+    three_level_serial_guard,
+)
 from app.services.account_selector_service import AccountSelectorService
 from app.services.system_setting_service import SystemSettingService
+from app.services.task_set_schedule import is_date_task_expired
 from app.services.template_renderer import is_within_daily_window
 
-# CR-03：同进程按 task_id 串行化入队，兜底 SQLite 无行锁场景，PG 下叠加 Task FOR UPDATE。
-_TASK_ENQUEUE_LOCKS: dict[int, asyncio.Lock] = {}
 # round_robin 游标降级缓存（当 Redis 不可用时保证进程内准确递增）
 _LOCAL_RR_COUNTERS: dict[str, int] = {}
-
-
-def _get_task_enqueue_lock(task_id: int) -> asyncio.Lock:
-    lock = _TASK_ENQUEUE_LOCKS.get(task_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _TASK_ENQUEUE_LOCKS[task_id] = lock
-    return lock
 
 
 def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -104,6 +104,107 @@ class TaskQueueService:
         return list(all_messages)
 
     @staticmethod
+    async def validate_managed_task_live(
+        db: AsyncSession,
+        task: Task,
+        *,
+        expected_version: Optional[int] = None,
+        allow_completed_same_version: bool = False,
+    ) -> tuple[bool, str]:
+        """校验受管派生任务全链路状态与版本一致性（CR-01 / CR-02 / CR-03 / CR-C03）。"""
+        if task.task_set_id is None:
+            return True, ""
+
+        if (
+            expected_version is not None
+            and int(task.managed_version or 0) != int(expected_version)
+        ):
+            return False, "受管任务配置或状态已变更，旧触发或队列快照已失效"
+
+        if not task.is_active or task.status != TaskStatus.ACTIVE:
+            if (
+                allow_completed_same_version
+                and task.trigger_type == TriggerType.DATE
+                and task.status == TaskStatus.COMPLETED
+            ):
+                # CR-C03：一次性 date 任务合法触发后自身立即收口为 COMPLETED（不递增版本），
+                # 仍继续校验集合/命令项/账号/绑定/覆写，避免误杀已合法触发的在途实例。
+                pass
+            elif task.status == TaskStatus.FAILED:
+                return False, "受管任务已连续失败熔断，请先重置熔断后再执行"
+            elif task.status == TaskStatus.COMPLETED:
+                return False, "一次性受管任务已完成或过期"
+            else:
+                return False, "受管任务已暂停或停用"
+
+        task_set = await db.get(TaskSet, task.task_set_id)
+        if not task_set or not task_set.is_active:
+            return False, "所属任务集合不存在或已停用"
+
+        item = (
+            await db.get(TaskSetItem, task.task_set_item_id)
+            if task.task_set_item_id is not None
+            else None
+        )
+        if not item or not item.is_active:
+            return False, "所属命令项不存在或已停用"
+
+        if task.account_id is None:
+            return False, "受管任务缺少绑定账号"
+
+        account = await db.get(Account, task.account_id)
+        if not account or not account.is_active:
+            return False, "关联账号不存在或已停用"
+        if account.status != AccountStatus.ACTIVE or not account.session_data:
+            return False, "关联账号尚未登录，无法执行受管任务"
+
+        binding_res = await db.execute(
+            select(TaskSetAccount).where(
+                TaskSetAccount.task_set_id == task.task_set_id,
+                TaskSetAccount.account_id == task.account_id,
+            )
+        )
+        binding = binding_res.scalar_one_or_none()
+        if not binding or not binding.is_active:
+            return False, "账号在该集合中已解绑或停用"
+        if binding.risk_paused:
+            return False, "账号在该集合处于风控待恢复状态，需人工恢复后再执行"
+
+        override_res = await db.execute(
+            select(TaskSetAccountOverride).where(
+                TaskSetAccountOverride.task_set_item_id == task.task_set_item_id,
+                TaskSetAccountOverride.account_id == task.account_id,
+            )
+        )
+        override = override_res.scalar_one_or_none()
+        if override is not None and override.enabled is False:
+            return False, "该账号已单独关闭此命令项"
+
+        return True, ""
+
+    @staticmethod
+    async def validate_managed_queue_item_live(
+        db: AsyncSession,
+        item: TaskQueueItem,
+        *,
+        allow_completed_same_version: bool = True,
+    ) -> tuple[bool, str]:
+        """校验队列快照对应受管来源是否仍存活且版本一致（CR-02 / CR-C03）。"""
+        if item.managed_task_set_id is None:
+            return True, ""
+        if item.task_id is None:
+            return False, "受管任务已被删除，旧队列快照已失效"
+        task = await db.get(Task, item.task_id)
+        if not task or task.task_set_id != item.managed_task_set_id:
+            return False, "受管任务来源已删除或变更，旧队列快照已失效"
+        return await TaskQueueService.validate_managed_task_live(
+            db,
+            task,
+            expected_version=item.managed_version,
+            allow_completed_same_version=allow_completed_same_version,
+        )
+
+    @staticmethod
     async def enqueue(db: AsyncSession, task: Task) -> TaskQueueItem:
         """向后兼容的单账号直接入队接口，并完整写入新增执行快照列。"""
         now = datetime.now(timezone.utc)
@@ -124,6 +225,12 @@ class TaskQueueService:
         ]
         item = TaskQueueItem(
             task_id=snapshot.id,
+            managed_task_set_id=snapshot.task_set_id,
+            managed_version=(
+                int(snapshot.managed_version or 0)
+                if snapshot.task_set_id is not None
+                else None
+            ),
             owner_user_id=snapshot.owner_user_id,
             account_id=snapshot.account_id,
             group_id=snapshot.group_id,
@@ -155,176 +262,304 @@ class TaskQueueService:
         *,
         now: Optional[datetime] = None,
         respect_daily_window: bool = False,
+        require_active: bool = False,
+        expected_managed_version: Optional[int] = None,
+        allow_due_date_trigger: bool = False,
+        _locks_already_held: bool = False,
     ) -> dict[str, Any]:
         """
-        CR-03 统一入队入口（定时调度与 run-now 共用）：
-        1. 按 task_id 加进程内锁 + DB Task 行锁（FOR UPDATE）保证并发去重与游标安全；
-        2. 校验每日活跃窗口（可选）；
-        3. 解析单账号或 AccountSelector 多账号（强制 is_active==True，CR-01）；
+        统一入队入口（定时调度与 run-now 共用）：
+        1. 统一按三层锁序（Account -> TaskSet -> Task）串行化并叠加 DB FOR UPDATE；
+        2. 校验活跃态、时间窗、一次性 date 过期收口、受管版本与全链路存活态；
+        3. 解析单账号或 AccountSelector 多账号（强制 is_active==True）；
         4. 先过滤互斥锁与活跃去重，再仅为实际入队账号按 send_strategy 选消息与推进 round_robin 游标；
-        5. 按 stagger_min/max_seconds 错峰落库。
+        5. 按 stagger_min/max_seconds 错峰落库并固化 managed_task_set_id / managed_version。
         """
-        async with _get_task_enqueue_lock(task_id):
-            current_now = _as_utc(now) or datetime.now(timezone.utc)
-            result = await db.execute(
-                select(Task)
-                .options(selectinload(Task.messages))
-                .where(Task.id == task_id)
-                .with_for_update()
-            )
-            snapshot = result.scalar_one_or_none()
-            if not snapshot:
-                return {
-                    "items": [],
-                    "enqueued_count": 0,
-                    "skipped_count": 0,
-                    "skipped_reasons": ["任务不存在"],
-                }
-
-            if respect_daily_window and not is_within_daily_window(
-                snapshot.daily_window_start,
-                snapshot.daily_window_end,
-                now=current_now,
+        if not _locks_already_held:
+            peek = (
+                await db.execute(
+                    select(Task.account_id, Task.task_set_id).where(Task.id == task_id)
+                )
+            ).first()
+            acc_ids = [peek[0]] if (peek and peek[0] is not None) else []
+            set_ids = [peek[1]] if (peek and peek[1] is not None) else []
+            async with three_level_serial_guard(
+                account_ids=acc_ids, task_set_ids=set_ids, task_ids=[task_id]
             ):
+                return await TaskQueueService.enqueue_for_task(
+                    db,
+                    task_id,
+                    now=now,
+                    respect_daily_window=respect_daily_window,
+                    require_active=require_active,
+                    expected_managed_version=expected_managed_version,
+                    allow_due_date_trigger=allow_due_date_trigger,
+                    _locks_already_held=True,
+                )
+
+        current_now = _as_utc(now) or datetime.now(timezone.utc)
+        peek_meta = (
+            await db.execute(
+                select(Task.account_id, Task.task_set_id).where(Task.id == task_id)
+            )
+        ).first()
+        if peek_meta is None:
+            return {
+                "items": [],
+                "enqueued_count": 0,
+                "skipped_count": 0,
+                "skipped_reasons": ["任务不存在"],
+            }
+        await lock_db_rows_in_order(
+            db,
+            account_ids=[peek_meta[0]] if peek_meta[0] is not None else [],
+            task_set_ids=[peek_meta[1]] if peek_meta[1] is not None else [],
+            task_ids=[task_id],
+        )
+
+        result = await db.execute(
+            select(Task)
+            .options(selectinload(Task.messages))
+            .where(Task.id == task_id)
+            .with_for_update()
+        )
+        snapshot = result.scalar_one_or_none()
+        if not snapshot:
+            return {
+                "items": [],
+                "enqueued_count": 0,
+                "skipped_count": 0,
+                "skipped_reasons": ["任务不存在"],
+            }
+
+        if require_active:
+            if not snapshot.is_active or snapshot.status != TaskStatus.ACTIVE:
                 return {
                     "items": [],
                     "enqueued_count": 0,
                     "skipped_count": 1,
-                    "skipped_reasons": ["当前不在任务每日活跃时间窗口内"],
+                    "skipped_reasons": ["任务未处于启用/活跃状态"],
+                }
+            start_utc = _as_utc(snapshot.start_time)
+            end_utc = _as_utc(snapshot.end_time)
+            if start_utc and current_now < start_utc:
+                return {
+                    "items": [],
+                    "enqueued_count": 0,
+                    "skipped_count": 1,
+                    "skipped_reasons": ["尚未到达任务开始时间"],
+                }
+            if end_utc and current_now > end_utc:
+                return {
+                    "items": [],
+                    "enqueued_count": 0,
+                    "skipped_count": 1,
+                    "skipped_reasons": ["已超过任务结束时间"],
                 }
 
-            all_messages = TaskQueueService._extract_task_messages(snapshot)
-            if not all_messages:
+        if (
+            expected_managed_version is not None
+            and int(snapshot.managed_version or 0) != int(expected_managed_version)
+        ):
+            return {
+                "items": [],
+                "enqueued_count": 0,
+                "skipped_count": 1,
+                "skipped_reasons": ["受管任务版本已变更，旧调度回调已失效"],
+            }
+
+        if snapshot.task_set_id is not None:
+            ok_live, live_reason = await TaskQueueService.validate_managed_task_live(
+                db, snapshot, expected_version=expected_managed_version
+            )
+            if not ok_live:
+                return {
+                    "items": [],
+                    "enqueued_count": 0,
+                    "skipped_count": 1,
+                    "skipped_reasons": [live_reason],
+                }
+
+        # CR-C03：统一一次性 date 到期收口与新入队守卫
+        date_expired = is_date_task_expired(snapshot, now=current_now)
+        if date_expired and not allow_due_date_trigger:
+            if snapshot.status != TaskStatus.FAILED:
+                snapshot.status = TaskStatus.COMPLETED
+            snapshot.is_active = False
+            await db.flush()
+            return {
+                "items": [],
+                "enqueued_count": 0,
+                "skipped_count": 1,
+                "skipped_reasons": ["一次性定时任务已过期，请调整触发时间后再执行"],
+                "expired_date_completed": True,
+            }
+
+        if respect_daily_window and not is_within_daily_window(
+            snapshot.daily_window_start,
+            snapshot.daily_window_end,
+            now=current_now,
+        ):
+            if date_expired:
+                if snapshot.status != TaskStatus.FAILED:
+                    snapshot.status = TaskStatus.COMPLETED
+                snapshot.is_active = False
+                await db.flush()
+            return {
+                "items": [],
+                "enqueued_count": 0,
+                "skipped_count": 1,
+                "skipped_reasons": ["当前不在任务每日活跃时间窗口内"],
+                "expired_date_completed": date_expired,
+            }
+
+        all_messages = TaskQueueService._extract_task_messages(snapshot)
+        if not all_messages:
+            return {
+                "items": [],
+                "enqueued_count": 0,
+                "skipped_count": 0,
+                "skipped_reasons": ["任务未配置可发送消息"],
+            }
+
+        # 解析目标账号列表（单账号旧分支 vs 多账号 AccountSelector）
+        target_accounts: list[Account] = []
+        skipped_reasons: list[str] = []
+        skipped_count = 0
+
+        if snapshot.account_selector_json:
+            selector = AccountSelectorService.parse_selector(snapshot.account_selector_json)
+            if selector and snapshot.owner_user_id is not None:
+                target_accounts = await AccountSelectorService.resolve(
+                    db,
+                    snapshot.owner_user_id,
+                    selector,
+                    enforce_active=True,
+                    require_logged_in=True,
+                )
+            if not target_accounts:
                 return {
                     "items": [],
                     "enqueued_count": 0,
                     "skipped_count": 0,
-                    "skipped_reasons": ["任务未配置可发送消息"],
+                    "skipped_reasons": ["未匹配到可用的激活账号"],
+                }
+        else:
+            if snapshot.account_id is not None:
+                acc = await db.get(Account, snapshot.account_id)
+                if not acc or not acc.is_active:
+                    return {
+                        "items": [],
+                        "enqueued_count": 0,
+                        "skipped_count": 1,
+                        "skipped_reasons": ["绑定账号不存在或已停用"],
+                    }
+                target_accounts = [acc]
+            else:
+                return {
+                    "items": [],
+                    "enqueued_count": 0,
+                    "skipped_count": 0,
+                    "skipped_reasons": ["任务未绑定账号或账号选择器"],
                 }
 
-            # 解析目标账号列表（单账号旧分支 vs 多账号 AccountSelector）
-            target_accounts: list[Account] = []
-            skipped_reasons: list[str] = []
-            skipped_count = 0
+        conflict_policy = snapshot.conflict_policy or ConflictPolicy.BLOCK_WHEN_BUSY
+        skip_dup = bool(snapshot.skip_duplicate_enqueue)
+        stagger_min = max(float(snapshot.stagger_min_seconds or 0.0), 0.0)
+        stagger_max = max(float(snapshot.stagger_max_seconds or 0.0), stagger_min)
 
-            if snapshot.account_selector_json:
-                selector = AccountSelectorService.parse_selector(snapshot.account_selector_json)
-                if selector and snapshot.owner_user_id is not None:
-                    # CR-C05：按标签池/显式池入队前过滤已登录在线账号，避免已登出号挤占 limit
-                    target_accounts = await AccountSelectorService.resolve(
-                        db,
-                        snapshot.owner_user_id,
-                        selector,
-                        enforce_active=True,
-                        require_logged_in=True,
-                    )
-                if not target_accounts:
-                    return {
-                        "items": [],
-                        "enqueued_count": 0,
-                        "skipped_count": 0,
-                        "skipped_reasons": ["未匹配到可用的激活账号"],
-                    }
-            else:
-                if snapshot.account_id is not None:
-                    acc = await db.get(Account, snapshot.account_id)
-                    if not acc or not acc.is_active:
-                        return {
-                            "items": [],
-                            "enqueued_count": 0,
-                            "skipped_count": 1,
-                            "skipped_reasons": ["绑定账号不存在或已停用"],
-                        }
-                    target_accounts = [acc]
-                else:
-                    return {
-                        "items": [],
-                        "enqueued_count": 0,
-                        "skipped_count": 0,
-                        "skipped_reasons": ["任务未绑定账号或账号选择器"],
-                    }
+        eligible_accounts: list[Account] = []
+        for acc in target_accounts:
+            if not acc.is_active:
+                skipped_count += 1
+                skipped_reasons.append(f"账号 {acc.id} 已停用")
+                continue
 
-            conflict_policy = snapshot.conflict_policy or ConflictPolicy.BLOCK_WHEN_BUSY
-            skip_dup = bool(snapshot.skip_duplicate_enqueue)
-            stagger_min = max(float(snapshot.stagger_min_seconds or 0.0), 0.0)
-            stagger_max = max(float(snapshot.stagger_max_seconds or 0.0), stagger_min)
-
-            eligible_accounts: list[Account] = []
-            for acc in target_accounts:
-                if not acc.is_active:
+            if conflict_policy == ConflictPolicy.BLOCK_WHEN_BUSY:
+                if await AccountLockService.is_account_locked(db, acc.id, current_now):
                     skipped_count += 1
-                    skipped_reasons.append(f"账号 {acc.id} 已停用")
+                    skipped_reasons.append(f"账号 {acc.id} 正被互斥锁占用")
                     continue
 
-                if conflict_policy == ConflictPolicy.BLOCK_WHEN_BUSY:
-                    if await AccountLockService.is_account_locked(db, acc.id, current_now):
-                        skipped_count += 1
-                        skipped_reasons.append(f"账号 {acc.id} 正被互斥锁占用")
-                        continue
-
-                if skip_dup:
-                    dup_res = await db.execute(
-                        select(TaskQueueItem.id)
-                        .where(
-                            TaskQueueItem.task_id == snapshot.id,
-                            TaskQueueItem.account_id == acc.id,
-                            TaskQueueItem.status.in_(TaskQueueService.ACTIVE_STATUSES),
-                        )
-                        .limit(1)
+            if skip_dup:
+                dup_res = await db.execute(
+                    select(TaskQueueItem.id)
+                    .where(
+                        TaskQueueItem.task_id == snapshot.id,
+                        TaskQueueItem.account_id == acc.id,
+                        TaskQueueItem.status.in_(TaskQueueService.ACTIVE_STATUSES),
                     )
-                    if dup_res.scalar_one_or_none() is not None:
-                        skipped_count += 1
-                        skipped_reasons.append(f"账号 {acc.id} 已有活跃队列项，去重跳过")
-                        continue
-
-                eligible_accounts.append(acc)
-
-            created_items: list[TaskQueueItem] = []
-            cumulative_offset = 0.0
-            for idx, acc in enumerate(eligible_accounts):
-                if idx > 0 and stagger_max > 0:
-                    cumulative_offset += random.uniform(stagger_min, stagger_max)
-
-                selected_messages = await TaskQueueService._select_messages_for_account(
-                    snapshot, all_messages, acc.id
+                    .limit(1)
                 )
-                available_at = current_now + timedelta(seconds=cumulative_offset)
-                status = (
-                    TaskQueueStatus.DELAYED
-                    if cumulative_offset > 0
-                    else TaskQueueStatus.PENDING
-                )
-                item = TaskQueueItem(
-                    task_id=snapshot.id,
-                    owner_user_id=snapshot.owner_user_id,
-                    account_id=acc.id,
-                    group_id=snapshot.group_id,
-                    status=status,
-                    available_at=available_at,
-                    message_content=selected_messages[0]["content"] if selected_messages else snapshot.message_content,
-                    messages_json=json.dumps(selected_messages, ensure_ascii=False),
-                    random_delay_min=snapshot.random_delay_min,
-                    random_delay_max=snapshot.random_delay_max,
-                    max_retries=snapshot.max_retries,
-                    conflict_policy=conflict_policy,
-                    rate_limit_deferrals=0,
-                    capture_reply=bool(snapshot.capture_reply),
-                    bot_identifier=snapshot.bot_identifier,
-                    pause_keywords=snapshot.pause_keywords,
-                    normalize_dot_prefix=bool(snapshot.normalize_dot_prefix),
-                    end_time=snapshot.end_time,
-                    max_attempts=1,
-                )
-                db.add(item)
-                created_items.append(item)
+                if dup_res.scalar_one_or_none() is not None:
+                    skipped_count += 1
+                    skipped_reasons.append(f"账号 {acc.id} 已有活跃队列项，去重跳过")
+                    continue
 
-            await db.flush()
-            return {
-                "items": created_items,
-                "enqueued_count": len(created_items),
-                "skipped_count": skipped_count,
-                "skipped_reasons": skipped_reasons,
-            }
+            eligible_accounts.append(acc)
+
+        created_items: list[TaskQueueItem] = []
+        cumulative_offset = 0.0
+        for idx, acc in enumerate(eligible_accounts):
+            if idx > 0 and stagger_max > 0:
+                cumulative_offset += random.uniform(stagger_min, stagger_max)
+
+            selected_messages = await TaskQueueService._select_messages_for_account(
+                snapshot, all_messages, acc.id
+            )
+            available_at = current_now + timedelta(seconds=cumulative_offset)
+            status = (
+                TaskQueueStatus.DELAYED
+                if cumulative_offset > 0
+                else TaskQueueStatus.PENDING
+            )
+            item = TaskQueueItem(
+                task_id=snapshot.id,
+                managed_task_set_id=snapshot.task_set_id,
+                managed_version=(
+                    int(snapshot.managed_version or 0)
+                    if snapshot.task_set_id is not None
+                    else None
+                ),
+                owner_user_id=snapshot.owner_user_id,
+                account_id=acc.id,
+                group_id=snapshot.group_id,
+                status=status,
+                available_at=available_at,
+                message_content=selected_messages[0]["content"] if selected_messages else snapshot.message_content,
+                messages_json=json.dumps(selected_messages, ensure_ascii=False),
+                random_delay_min=snapshot.random_delay_min,
+                random_delay_max=snapshot.random_delay_max,
+                max_retries=snapshot.max_retries,
+                conflict_policy=conflict_policy,
+                rate_limit_deferrals=0,
+                capture_reply=bool(snapshot.capture_reply),
+                bot_identifier=snapshot.bot_identifier,
+                pause_keywords=snapshot.pause_keywords,
+                normalize_dot_prefix=bool(snapshot.normalize_dot_prefix),
+                end_time=snapshot.end_time,
+                max_attempts=1,
+            )
+            db.add(item)
+            created_items.append(item)
+
+        expired_date_completed = False
+        if date_expired and allow_due_date_trigger:
+            # 一次性 date 任务已合法到期触发：立即收口为 COMPLETED 且不递增 managed_version，
+            # 既防止滞留 ACTIVE 或重复 run-now，又不误杀本次刚入队的在途执行实例。
+            if snapshot.status != TaskStatus.FAILED:
+                snapshot.status = TaskStatus.COMPLETED
+            snapshot.is_active = False
+            expired_date_completed = True
+
+        await db.flush()
+        return {
+            "items": created_items,
+            "enqueued_count": len(created_items),
+            "skipped_count": skipped_count,
+            "skipped_reasons": skipped_reasons,
+            "expired_date_completed": expired_date_completed,
+        }
 
     @staticmethod
     def decode_messages(item: TaskQueueItem) -> list[dict]:
@@ -467,6 +702,19 @@ class TaskQueueService:
                     await db.rollback()
                     return None
 
+            # CR-02：受管队列项在认领前校验版本与来源存活，失效则直接标 CANCELLED 不进入 RUNNING
+            if item.managed_task_set_id is not None:
+                ok_live, live_reason = await TaskQueueService.validate_managed_queue_item_live(
+                    db, item
+                )
+                if not ok_live:
+                    item.status = TaskQueueStatus.CANCELLED
+                    item.completed_at = now
+                    item.last_error = live_reason[:4000]
+                    await TaskQueueService._schedule_next(db, item.account_id)
+                    await db.commit()
+                    return None
+
             item.status = TaskQueueStatus.RUNNING
             item.attempts += 1
             item.started_at = now
@@ -524,38 +772,105 @@ class TaskQueueService:
         delay_seconds: float,
         max_deferrals: int,
         reason: str,
-    ) -> tuple[bool, int]:
-        """D05：首条消息发送前遇群/全局限流时延后重排为 DELAYED，不计失败、不消耗 max_retries。"""
+        _locks_already_held: bool = False,
+    ) -> tuple[str, int]:
+        """
+        D05 / CR-02 / CR-C05：首条消息发送前遇群/全局限流时延后重排为 DELAYED，不计失败、不消耗 max_retries；
+        按 Account -> TaskSet -> Task -> Queue 统一锁序持锁直至 commit()，杜绝与并发停用产生校验-写回竞态；
+        受管任务若版本已失效或停用，直接收口为 CANCELLED 并返回 ("cancelled", current_deferrals)。
+        """
         if not execution_token:
-            return False, 0
-        result = await db.execute(
-            select(TaskQueueItem)
-            .where(
-                TaskQueueItem.id == item_id,
-                TaskQueueItem.status == TaskQueueStatus.RUNNING,
-                TaskQueueItem.execution_token == execution_token,
+            return "limit_reached", 0
+        if not _locks_already_held:
+            peek = (
+                await db.execute(
+                    select(
+                        TaskQueueItem.account_id,
+                        TaskQueueItem.managed_task_set_id,
+                        TaskQueueItem.task_id,
+                    ).where(TaskQueueItem.id == item_id)
+                )
+            ).first()
+            if peek is None:
+                return "cancelled", 0
+            async with three_level_serial_guard(
+                account_ids=[peek[0]] if peek[0] is not None else [],
+                task_set_ids=[peek[1]] if peek[1] is not None else [],
+                task_ids=[peek[2]] if peek[2] is not None else [],
+            ):
+                return await TaskQueueService.defer_for_rate_limit(
+                    db,
+                    item_id,
+                    execution_token,
+                    delay_seconds=delay_seconds,
+                    max_deferrals=max_deferrals,
+                    reason=reason,
+                    _locks_already_held=True,
+                )
+
+        try:
+            peek2 = (
+                await db.execute(
+                    select(
+                        TaskQueueItem.account_id,
+                        TaskQueueItem.managed_task_set_id,
+                        TaskQueueItem.task_id,
+                    ).where(TaskQueueItem.id == item_id)
+                )
+            ).first()
+            if peek2 is None:
+                return "cancelled", 0
+            await lock_db_rows_in_order(
+                db,
+                account_ids=[peek2[0]] if peek2[0] is not None else [],
+                task_set_ids=[peek2[1]] if peek2[1] is not None else [],
+                task_ids=[peek2[2]] if peek2[2] is not None else [],
             )
-            .with_for_update()
-        )
-        item = result.scalar_one_or_none()
-        if not item:
-            return False, 0
+            result = await db.execute(
+                select(TaskQueueItem)
+                .where(
+                    TaskQueueItem.id == item_id,
+                    TaskQueueItem.status == TaskQueueStatus.RUNNING,
+                    TaskQueueItem.execution_token == execution_token,
+                )
+                .with_for_update()
+            )
+            item = result.scalar_one_or_none()
+            if not item:
+                return "cancelled", 0
 
-        current_deferrals = int(item.rate_limit_deferrals or 0)
-        if current_deferrals >= max_deferrals:
-            return False, current_deferrals
+            now = datetime.now(timezone.utc)
+            current_deferrals = int(item.rate_limit_deferrals or 0)
+            if item.managed_task_set_id is not None:
+                ok_live, live_reason = await TaskQueueService.validate_managed_queue_item_live(
+                    db, item
+                )
+                if not ok_live:
+                    item.status = TaskQueueStatus.CANCELLED
+                    item.completed_at = now
+                    item.heartbeat_at = None
+                    item.execution_token = None
+                    item.last_error = live_reason[:4000]
+                    await TaskQueueService._schedule_next(db, item.account_id)
+                    await db.commit()
+                    return "cancelled", current_deferrals
 
-        now = datetime.now(timezone.utc)
-        item.rate_limit_deferrals = current_deferrals + 1
-        item.status = TaskQueueStatus.DELAYED
-        item.available_at = now + timedelta(seconds=max(delay_seconds, 1.0))
-        item.started_at = None
-        item.heartbeat_at = None
-        item.execution_token = None
-        item.attempts = max(int(item.attempts or 1) - 1, 0)
-        item.last_error = f"限流顺延({item.rate_limit_deferrals}/{max_deferrals}): {reason}"[:4000]
-        await db.commit()
-        return True, item.rate_limit_deferrals
+            if current_deferrals >= max_deferrals:
+                return "limit_reached", current_deferrals
+
+            item.rate_limit_deferrals = current_deferrals + 1
+            item.status = TaskQueueStatus.DELAYED
+            item.available_at = now + timedelta(seconds=max(delay_seconds, 1.0))
+            item.started_at = None
+            item.heartbeat_at = None
+            item.execution_token = None
+            item.attempts = max(int(item.attempts or 1) - 1, 0)
+            item.last_error = f"限流顺延({item.rate_limit_deferrals}/{max_deferrals}): {reason}"[:4000]
+            await db.commit()
+            return "deferred", item.rate_limit_deferrals
+        except Exception:
+            await db.rollback()
+            raise
 
     @staticmethod
     async def increment_rate_limit_deferrals(
@@ -564,28 +879,91 @@ class TaskQueueService:
         execution_token: Optional[str],
         *,
         max_deferrals: int,
-    ) -> tuple[bool, int]:
-        """D05：批内第 2+ 条消息中途遇群/全局限流时递增计数，避免整批重发。"""
+        _locks_already_held: bool = False,
+    ) -> tuple[str, int]:
+        """
+        D05 / CR-02 / CR-C05：批内第 2+ 条消息中途遇群/全局限流时递增计数；
+        严格按 Account -> TaskSet -> Task -> Queue 锁序持锁至 commit()，受管任务失效直接返回 "cancelled"。
+        """
         if not execution_token:
-            return False, 0
-        result = await db.execute(
-            select(TaskQueueItem)
-            .where(
-                TaskQueueItem.id == item_id,
-                TaskQueueItem.status == TaskQueueStatus.RUNNING,
-                TaskQueueItem.execution_token == execution_token,
+            return "limit_reached", 0
+        if not _locks_already_held:
+            peek = (
+                await db.execute(
+                    select(
+                        TaskQueueItem.account_id,
+                        TaskQueueItem.managed_task_set_id,
+                        TaskQueueItem.task_id,
+                    ).where(TaskQueueItem.id == item_id)
+                )
+            ).first()
+            if peek is None:
+                return "cancelled", 0
+            async with three_level_serial_guard(
+                account_ids=[peek[0]] if peek[0] is not None else [],
+                task_set_ids=[peek[1]] if peek[1] is not None else [],
+                task_ids=[peek[2]] if peek[2] is not None else [],
+            ):
+                return await TaskQueueService.increment_rate_limit_deferrals(
+                    db,
+                    item_id,
+                    execution_token,
+                    max_deferrals=max_deferrals,
+                    _locks_already_held=True,
+                )
+
+        try:
+            peek2 = (
+                await db.execute(
+                    select(
+                        TaskQueueItem.account_id,
+                        TaskQueueItem.managed_task_set_id,
+                        TaskQueueItem.task_id,
+                    ).where(TaskQueueItem.id == item_id)
+                )
+            ).first()
+            if peek2 is None:
+                return "cancelled", 0
+            await lock_db_rows_in_order(
+                db,
+                account_ids=[peek2[0]] if peek2[0] is not None else [],
+                task_set_ids=[peek2[1]] if peek2[1] is not None else [],
+                task_ids=[peek2[2]] if peek2[2] is not None else [],
             )
-            .with_for_update()
-        )
-        item = result.scalar_one_or_none()
-        if not item:
-            return False, 0
-        current = int(item.rate_limit_deferrals or 0)
-        if current >= max_deferrals:
-            return False, current
-        item.rate_limit_deferrals = current + 1
-        await db.commit()
-        return True, item.rate_limit_deferrals
+            result = await db.execute(
+                select(TaskQueueItem)
+                .where(
+                    TaskQueueItem.id == item_id,
+                    TaskQueueItem.status == TaskQueueStatus.RUNNING,
+                    TaskQueueItem.execution_token == execution_token,
+                )
+                .with_for_update()
+            )
+            item = result.scalar_one_or_none()
+            if not item:
+                return "cancelled", 0
+            current = int(item.rate_limit_deferrals or 0)
+            if item.managed_task_set_id is not None:
+                ok_live, live_reason = await TaskQueueService.validate_managed_queue_item_live(
+                    db, item
+                )
+                if not ok_live:
+                    item.status = TaskQueueStatus.CANCELLED
+                    item.completed_at = datetime.now(timezone.utc)
+                    item.heartbeat_at = None
+                    item.execution_token = None
+                    item.last_error = live_reason[:4000]
+                    await TaskQueueService._schedule_next(db, item.account_id)
+                    await db.commit()
+                    return "cancelled", current
+            if current >= max_deferrals:
+                return "limit_reached", current
+            item.rate_limit_deferrals = current + 1
+            await db.commit()
+            return "deferred", item.rate_limit_deferrals
+        except Exception:
+            await db.rollback()
+            raise
 
     @staticmethod
     async def recover_stale_running(
@@ -625,28 +1003,126 @@ class TaskQueueService:
         db: AsyncSession,
         item_id: int,
         execution_token: Optional[str] = None,
+        *,
+        _locks_already_held: bool = False,
     ) -> None:
-        """应用优雅退出时立即释放执行实例，异常崩溃仍由租约恢复兜底。"""
+        """
+        应用优雅退出时立即释放执行实例；按 Account -> TaskSet -> Task -> Queue 锁序持锁至 commit()，
+        若受管来源已失效或版本不符则标 CANCELLED 不复排（CR-02 / CR-C05）。
+        """
         if not execution_token:
             return
-        conditions = [
-            TaskQueueItem.id == item_id,
-            TaskQueueItem.status == TaskQueueStatus.RUNNING,
-            TaskQueueItem.execution_token == execution_token,
-        ]
-        await db.execute(
-            update(TaskQueueItem)
-            .where(*conditions)
-            .values(
-                status=TaskQueueStatus.PENDING,
-                available_at=datetime.now(timezone.utc),
-                started_at=None,
-                heartbeat_at=None,
-                execution_token=None,
-                last_error="执行进程正常退出，队列任务已重新排队",
+        if not _locks_already_held:
+            peek = (
+                await db.execute(
+                    select(
+                        TaskQueueItem.account_id,
+                        TaskQueueItem.managed_task_set_id,
+                        TaskQueueItem.task_id,
+                    ).where(TaskQueueItem.id == item_id)
+                )
+            ).first()
+            if peek is None:
+                return
+            async with three_level_serial_guard(
+                account_ids=[peek[0]] if peek[0] is not None else [],
+                task_set_ids=[peek[1]] if peek[1] is not None else [],
+                task_ids=[peek[2]] if peek[2] is not None else [],
+            ):
+                await TaskQueueService.requeue_running(
+                    db,
+                    item_id,
+                    execution_token,
+                    _locks_already_held=True,
+                )
+                return
+
+        try:
+            peek2 = (
+                await db.execute(
+                    select(
+                        TaskQueueItem.account_id,
+                        TaskQueueItem.managed_task_set_id,
+                        TaskQueueItem.task_id,
+                    ).where(TaskQueueItem.id == item_id)
+                )
+            ).first()
+            if peek2 is None:
+                return
+            await lock_db_rows_in_order(
+                db,
+                account_ids=[peek2[0]] if peek2[0] is not None else [],
+                task_set_ids=[peek2[1]] if peek2[1] is not None else [],
+                task_ids=[peek2[2]] if peek2[2] is not None else [],
             )
+            result = await db.execute(
+                select(TaskQueueItem)
+                .where(
+                    TaskQueueItem.id == item_id,
+                    TaskQueueItem.status == TaskQueueStatus.RUNNING,
+                    TaskQueueItem.execution_token == execution_token,
+                )
+                .with_for_update()
+            )
+            item = result.scalar_one_or_none()
+            if not item:
+                return
+            now = datetime.now(timezone.utc)
+            if item.managed_task_set_id is not None:
+                ok_live, live_reason = await TaskQueueService.validate_managed_queue_item_live(
+                    db, item
+                )
+                if not ok_live:
+                    item.status = TaskQueueStatus.CANCELLED
+                    item.completed_at = now
+                    item.heartbeat_at = None
+                    item.execution_token = None
+                    item.last_error = live_reason[:4000]
+                    await TaskQueueService._schedule_next(db, item.account_id)
+                    await db.commit()
+                    return
+
+            item.status = TaskQueueStatus.PENDING
+            item.available_at = now
+            item.started_at = None
+            item.heartbeat_at = None
+            item.execution_token = None
+            item.last_error = "执行进程正常退出，队列任务已重新排队"
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+    @staticmethod
+    async def cancel_running(
+        db: AsyncSession,
+        item_id: int,
+        reason: str,
+        execution_token: Optional[str] = None,
+    ) -> bool:
+        """CR-01：运行中因受管任务停用/变更/末端校验中止时，收口为 CANCELLED 且推进同账号下一项。"""
+        if not execution_token:
+            return False
+        result = await db.execute(
+            select(TaskQueueItem)
+            .where(
+                TaskQueueItem.id == item_id,
+                TaskQueueItem.status == TaskQueueStatus.RUNNING,
+                TaskQueueItem.execution_token == execution_token,
+            )
+            .with_for_update()
         )
+        item = result.scalar_one_or_none()
+        if not item:
+            return False
+        item.status = TaskQueueStatus.CANCELLED
+        item.completed_at = datetime.now(timezone.utc)
+        item.heartbeat_at = None
+        item.execution_token = None
+        item.last_error = (reason or "任务已取消")[:4000]
+        await TaskQueueService._schedule_next(db, item.account_id)
         await db.commit()
+        return True
 
     @staticmethod
     async def _get_delay(db: AsyncSession) -> float:
@@ -753,7 +1229,17 @@ class TaskQueueService:
         await db.commit()
 
     @staticmethod
-    async def cancel_pending_for_task(db: AsyncSession, task_id: int) -> None:
+    async def cancel_pending_for_task(
+        db: AsyncSession,
+        task_id: int,
+        reason: Optional[str] = None,
+    ) -> None:
+        values: dict[str, Any] = {
+            "status": TaskQueueStatus.CANCELLED,
+            "completed_at": datetime.now(timezone.utc),
+        }
+        if reason is not None:
+            values["last_error"] = reason[:4000]
         await db.execute(
             update(TaskQueueItem)
             .where(
@@ -762,12 +1248,37 @@ class TaskQueueService:
                     (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
                 ),
             )
-            .values(
-                status=TaskQueueStatus.CANCELLED,
-                completed_at=datetime.now(timezone.utc),
-            )
+            .values(**values)
         )
         await db.flush()
+
+    @staticmethod
+    async def cancel_pending_for_tasks(
+        db: AsyncSession,
+        task_ids: list[int],
+        reason: Optional[str] = None,
+    ) -> int:
+        unique_ids = sorted({int(tid) for tid in task_ids if tid is not None})
+        if not unique_ids:
+            return 0
+        values: dict[str, Any] = {
+            "status": TaskQueueStatus.CANCELLED,
+            "completed_at": datetime.now(timezone.utc),
+        }
+        if reason is not None:
+            values["last_error"] = reason[:4000]
+        res = await db.execute(
+            update(TaskQueueItem)
+            .where(
+                TaskQueueItem.task_id.in_(unique_ids),
+                TaskQueueItem.status.in_(
+                    (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+                ),
+            )
+            .values(**values)
+        )
+        await db.flush()
+        return int(res.rowcount or 0)
 
     @staticmethod
     async def cancel_pending_conflict_for_accounts(
@@ -832,63 +1343,174 @@ class TaskQueueService:
         db: AsyncSession,
         item_id: int,
         owner_user_id: int,
+        *,
+        _locks_already_held: bool = False,
     ) -> tuple[bool, str, Optional[TaskQueueItem]]:
         """
         基于失败或已取消的队列快照新建待执行记录，保留原记录用于审计。
-        CR-01：若目标账号已停用则拒绝重试；
-        CR-06：完整复制新增快照列并重置 rate_limit_deferrals=0。
+        CR-01/CR-02/CR-04：受管快照强制三层锁序并校验来源存活与版本一致；复制 managed_task_set_id/managed_version。
         """
-        result = await db.execute(
-            select(TaskQueueItem).where(
-                TaskQueueItem.id == item_id,
-                TaskQueueItem.owner_user_id == owner_user_id,
-            )
-        )
-        source = result.scalar_one_or_none()
-        if not source:
-            return False, "队列记录不存在", None
-        if source.status not in (TaskQueueStatus.FAILED, TaskQueueStatus.CANCELLED):
-            return False, "仅失败或已取消状态的记录支持重试", source
+        if not _locks_already_held:
+            peek = (
+                await db.execute(
+                    select(
+                        TaskQueueItem.account_id,
+                        TaskQueueItem.managed_task_set_id,
+                        TaskQueueItem.task_id,
+                    ).where(
+                        TaskQueueItem.id == item_id,
+                        TaskQueueItem.owner_user_id == owner_user_id,
+                    )
+                )
+            ).first()
+            if peek is None:
+                return False, "队列记录不存在", None
+            async with three_level_serial_guard(
+                account_ids=[peek[0]] if peek[0] is not None else [],
+                task_set_ids=[peek[1]] if peek[1] is not None else [],
+                task_ids=[peek[2]] if peek[2] is not None else [],
+            ):
+                return await TaskQueueService.retry_item(
+                    db, item_id, owner_user_id, _locks_already_held=True
+                )
 
-        if source.account_id is not None:
-            account = await db.get(Account, source.account_id)
-            if not account or not account.is_active:
-                return False, "关联账号不存在或已停用，请先确认并重新启用账号后再试", source
+        try:
+            peek2 = (
+                await db.execute(
+                    select(
+                        TaskQueueItem.account_id,
+                        TaskQueueItem.managed_task_set_id,
+                        TaskQueueItem.task_id,
+                    ).where(
+                        TaskQueueItem.id == item_id,
+                        TaskQueueItem.owner_user_id == owner_user_id,
+                    )
+                )
+            ).first()
+            if peek2 is None:
+                return False, "队列记录不存在", None
 
-        now = datetime.now(timezone.utc)
-        new_item = TaskQueueItem(
-            task_id=source.task_id,
-            owner_user_id=source.owner_user_id,
-            account_id=source.account_id,
-            group_id=source.group_id,
-            status=TaskQueueStatus.PENDING,
-            available_at=now,
-            message_content=source.message_content,
-            messages_json=source.messages_json,
-            random_delay_min=source.random_delay_min,
-            random_delay_max=source.random_delay_max,
-            max_retries=source.max_retries,
-            conflict_policy=source.conflict_policy or ConflictPolicy.BLOCK_WHEN_BUSY,
-            rate_limit_deferrals=0,
-            capture_reply=bool(source.capture_reply),
-            bot_identifier=source.bot_identifier,
-            pause_keywords=source.pause_keywords,
-            normalize_dot_prefix=bool(source.normalize_dot_prefix),
-            end_time=source.end_time,
-            max_attempts=1,
-        )
-        db.add(new_item)
-        await db.flush()
-        loaded = await db.execute(
-            select(TaskQueueItem)
-            .options(
-                selectinload(TaskQueueItem.task),
-                selectinload(TaskQueueItem.account),
-                selectinload(TaskQueueItem.group),
+            await lock_db_rows_in_order(
+                db,
+                account_ids=[peek2[0]] if peek2[0] is not None else [],
+                task_set_ids=[peek2[1]] if peek2[1] is not None else [],
+                task_ids=[peek2[2]] if peek2[2] is not None else [],
             )
-            .where(TaskQueueItem.id == new_item.id)
-        )
-        return True, "已重新加入任务队列", loaded.scalar_one()
+
+            result = await db.execute(
+                select(TaskQueueItem)
+                .where(
+                    TaskQueueItem.id == item_id,
+                    TaskQueueItem.owner_user_id == owner_user_id,
+                )
+                .with_for_update()
+            )
+            source = result.scalar_one_or_none()
+            if not source:
+                return False, "队列记录不存在", None
+
+            if source.status not in (TaskQueueStatus.FAILED, TaskQueueStatus.CANCELLED):
+                return False, "仅失败或已取消状态的记录支持重试", source
+
+            now = datetime.now(timezone.utc)
+            if source.account_id is not None:
+                account = await db.get(Account, source.account_id)
+                if not account or not account.is_active:
+                    return False, "关联账号不存在或已停用，请先确认并重新启用账号后再试", source
+
+            task_row = await db.get(Task, source.task_id) if source.task_id is not None else None
+            if source.managed_task_set_id is not None:
+                ok_live, live_reason = await TaskQueueService.validate_managed_queue_item_live(
+                    db, source, allow_completed_same_version=False
+                )
+                if not ok_live:
+                    return False, f"受管任务不可重试：{live_reason}", source
+                if task_row is not None and is_date_task_expired(task_row, now=now):
+                    if task_row.status != TaskStatus.FAILED:
+                        task_row.status = TaskStatus.COMPLETED
+                    task_row.is_active = False
+                    await db.commit()
+                    return False, "受管任务不可重试：一次性定时任务已过期", source
+
+            # CR-C05：复用互斥锁冲突检查与活跃队列去重（防双击同一失败项生成多条重复待发）
+            effective_conflict_policy = (
+                source.conflict_policy
+                or (task_row.conflict_policy if task_row is not None else None)
+                or ConflictPolicy.BLOCK_WHEN_BUSY
+            )
+            if (
+                effective_conflict_policy == ConflictPolicy.BLOCK_WHEN_BUSY
+                and source.account_id is not None
+                and await AccountLockService.is_account_locked(db, source.account_id, now)
+            ):
+                return False, "关联账号正被协同剧本互斥锁占用，暂不可重试", source
+
+            if source.task_id is not None and source.account_id is not None:
+                should_dedup = (
+                    True
+                    if source.managed_task_set_id is not None
+                    else bool(task_row.skip_duplicate_enqueue)
+                    if task_row is not None
+                    else True
+                )
+                if should_dedup:
+                    dup_statuses = (
+                        TaskQueueService.ACTIVE_STATUSES
+                        if source.managed_task_set_id is not None
+                        else (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+                    )
+                    dup_res = await db.execute(
+                        select(TaskQueueItem.id)
+                        .where(
+                            TaskQueueItem.task_id == source.task_id,
+                            TaskQueueItem.account_id == source.account_id,
+                            TaskQueueItem.status.in_(dup_statuses),
+                        )
+                        .limit(1)
+                    )
+                    if dup_res.scalar_one_or_none() is not None:
+                        return False, "该任务已存在待执行或执行中的队列记录，去重跳过重复重试", source
+
+            new_item = TaskQueueItem(
+                task_id=source.task_id,
+                managed_task_set_id=source.managed_task_set_id,
+                managed_version=source.managed_version,
+                owner_user_id=source.owner_user_id,
+                account_id=source.account_id,
+                group_id=source.group_id,
+                status=TaskQueueStatus.PENDING,
+                available_at=now,
+                message_content=source.message_content,
+                messages_json=source.messages_json,
+                random_delay_min=source.random_delay_min,
+                random_delay_max=source.random_delay_max,
+                max_retries=source.max_retries,
+                conflict_policy=effective_conflict_policy,
+                rate_limit_deferrals=0,
+                capture_reply=bool(source.capture_reply),
+                bot_identifier=source.bot_identifier,
+                pause_keywords=source.pause_keywords,
+                normalize_dot_prefix=bool(source.normalize_dot_prefix),
+                end_time=source.end_time,
+                max_attempts=1,
+            )
+            db.add(new_item)
+            await db.flush()
+            new_id = new_item.id
+            await db.commit()
+            loaded = await db.execute(
+                select(TaskQueueItem)
+                .options(
+                    selectinload(TaskQueueItem.task),
+                    selectinload(TaskQueueItem.account),
+                    selectinload(TaskQueueItem.group),
+                )
+                .where(TaskQueueItem.id == new_id)
+            )
+            return True, "已重新加入任务队列", loaded.scalar_one()
+        except Exception:
+            await db.rollback()
+            raise
 
     @staticmethod
     async def get_all(

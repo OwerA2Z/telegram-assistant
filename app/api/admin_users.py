@@ -1,7 +1,12 @@
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import get_current_admin_user
+from app.core.security import (
+    get_current_admin_user,
+    get_update_allowed_usernames,
+    is_system_update_allowed_user,
+)
 from app.db.session import get_db
 from app.models.admin_user import AdminUser
 from app.schemas.admin_user import (
@@ -37,14 +42,25 @@ async def list_admin_users(
 @router.post("")
 async def create_admin_user(
     body: AdminUserCreate,
-    _: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    existing = await AdminUserService.get_by_username(db, body.username)
+    target_username = body.username.strip()
+    # CR-08：非白名单管理员禁止抢注/创建白名单受保护管理员账号
+    if (
+        target_username in get_update_allowed_usernames()
+        and not is_system_update_allowed_user(current_user)
+    ):
+        return JSONResponse(
+            status_code=403,
+            content=error_response("无权创建系统更新白名单受保护的管理员账号"),
+        )
+
+    existing = await AdminUserService.get_by_username(db, target_username)
     if existing:
         return error_response("用户名已存在")
 
-    user = await AdminUserService.create(db, body.username, body.password)
+    user = await AdminUserService.create(db, target_username, body.password)
     fresh_user = await AdminUserService.get_by_id(db, user.id)
     return success_response(AdminUserOut.model_validate(fresh_user or user).model_dump())
 
@@ -53,12 +69,24 @@ async def create_admin_user(
 async def update_admin_user_password(
     user_id: int,
     body: AdminUserPasswordUpdate,
-    _: AdminUser = Depends(get_current_admin_user),
+    current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    user = await AdminUserService.set_password(db, user_id, body.password)
-    if not user:
+    target_user = await AdminUserService.get_by_id(db, user_id)
+    if not target_user:
         return error_response("管理员不存在")
+    # CR-08：白名单受保护账号仅允许本人或白名单管理员改密，防止普通平级管理员提权接管
+    if (
+        target_user.username.strip() in get_update_allowed_usernames()
+        and target_user.id != current_user.id
+        and not is_system_update_allowed_user(current_user)
+    ):
+        return JSONResponse(
+            status_code=403,
+            content=error_response("无权修改系统更新白名单受保护管理员的密码"),
+        )
+
+    user = await AdminUserService.set_password(db, user_id, body.password)
     fresh_user = await AdminUserService.get_by_id(db, user.id)
     return success_response(AdminUserOut.model_validate(fresh_user or user).model_dump())
 
@@ -73,6 +101,15 @@ async def update_admin_user_status(
     target_user = await AdminUserService.get_by_id(db, user_id)
     if not target_user:
         return error_response("管理员不存在")
+    # CR-08：非白名单管理员禁止停用或启用白名单受保护账号
+    if (
+        target_user.username.strip() in get_update_allowed_usernames()
+        and not is_system_update_allowed_user(current_user)
+    ):
+        return JSONResponse(
+            status_code=403,
+            content=error_response("无权变更系统更新白名单受保护管理员的启停状态"),
+        )
     if target_user.id == current_user.id and not body.is_active:
         return error_response("不能禁用当前登录账号")
 

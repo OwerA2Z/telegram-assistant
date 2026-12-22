@@ -60,7 +60,23 @@ class Settings(BaseSettings):
     ADMIN_USERNAME: str = "admin"
     ADMIN_PASSWORD: str = "admin123"
 
+    # ── Online System Update (R09) ────
+    SYSTEM_UPDATE_ENABLED: bool = False
+    SYSTEM_UPDATE_ALLOWED_USERS: str = ""
+    SYSTEM_UPDATE_SOCKET_PATH: str = "/var/run/telegram-updater/updater.sock"
+    SYSTEM_UPDATE_URL: str = ""
+    SYSTEM_UPDATE_TOKEN: str = ""
+    SYSTEM_UPDATE_BRANCH: str = "main"
+    SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS: int = 60
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
+
+    @field_validator("SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS")
+    @classmethod
+    def validate_drain_timeout(cls, v: int) -> int:
+        if v < 5 or v > 600:
+            raise ValueError("SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS 必须在 5 ~ 600 之间")
+        return v
 
     @property
     def cors_origins_list(self) -> list[str]:

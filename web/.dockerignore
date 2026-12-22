@@ -1,0 +1,10 @@
+# 隔绝本地依赖、构建产物、环境与隐藏文件进入前端镜像上下文（CR-10）
+node_modules/
+dist/
+.git
+.env
+.env.*
+*.log
+*.tsbuildinfo
+.DS_Store
+coverage/

@@ -1,14 +1,14 @@
 FROM node:20-alpine AS build
 
+# 构建代理仅保留为 ARG，不持久化写入镜像 ENV
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
-ENV HTTP_PROXY=$HTTP_PROXY \
-    HTTPS_PROXY=$HTTPS_PROXY
 
 WORKDIR /app
-COPY package.json ./
-RUN npm install
-COPY . .
+COPY package.json package-lock.json* ./
+RUN npm ci || npm install
+COPY index.html tsconfig.json vite.config.ts nginx.conf ./
+COPY src ./src
 RUN npm run build
 
 FROM nginx:alpine

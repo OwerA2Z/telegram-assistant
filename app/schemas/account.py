@@ -45,6 +45,9 @@ class AccountOut(BaseModel):
     phone: Optional[str] = None
     status: str
     is_active: bool
+    risk_paused: bool = False
+    risk_paused_reason: Optional[str] = None
+    risk_paused_at: Optional[datetime] = None
     tags: list[str] = Field(default_factory=list)
     custom_vars: dict[str, str] = Field(default_factory=dict)
     active_lock: Optional[AccountLockOut] = None

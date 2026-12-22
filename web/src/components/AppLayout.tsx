@@ -11,6 +11,7 @@ import {
   UnorderedListOutlined,
   SettingOutlined,
   ApartmentOutlined,
+  AppstoreOutlined,
 } from "@ant-design/icons";
 
 const { Sider, Content } = Layout;
@@ -19,6 +20,7 @@ const menuItems = [
   { key: "/dashboard", icon: <DashboardOutlined />, label: "总览" },
   { key: "/accounts", icon: <UserOutlined />, label: "账号管理" },
   { key: "/groups", icon: <TeamOutlined />, label: "群组管理" },
+  { key: "/task-sets", icon: <AppstoreOutlined />, label: "任务集合" },
   { key: "/tasks", icon: <ClockCircleOutlined />, label: "任务管理" },
   { key: "/playbooks", icon: <ApartmentOutlined />, label: "协同剧本" },
   { key: "/logs", icon: <FileTextOutlined />, label: "发送日志" },

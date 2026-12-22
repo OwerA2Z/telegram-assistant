@@ -1,0 +1,16 @@
+# 本地开发默认覆盖配置（执行 `docker compose up -d` 自动加载）：
+# 生产环境使用 `docker compose -f docker-compose.yml -f docker-compose.prod.yml` 时不会加载此文件，
+# 从而彻底保证生产容器零宿主机源码挂载、零数据库与 Redis 公网端口暴露（CR-09）。
+services:
+  app:
+    volumes:
+      - ./app:/app/app
+      - ./alembic:/app/alembic
+
+  postgres:
+    ports:
+      - "15432:5432"
+
+  redis:
+    ports:
+      - "16379:6379"

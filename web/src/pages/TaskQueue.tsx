@@ -65,6 +65,18 @@ export function TaskQueue() {
 
   const columns = [
     { title: "队列 ID", dataIndex: "id", width: 90 },
+    {
+      title: "来源",
+      width: 150,
+      render: (_: unknown, item: TaskQueueItem) =>
+        item.is_managed ? (
+          <Tag color="geekblue">
+            集合: {item.task_set_name || `#${item.managed_task_set_id}`}
+          </Tag>
+        ) : (
+          <Tag>手动任务</Tag>
+        ),
+    },
     { title: "任务", dataIndex: "task_name", width: 180, ellipsis: true },
     {
       title: "账号",
