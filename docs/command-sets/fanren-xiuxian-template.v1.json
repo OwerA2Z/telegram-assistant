@@ -1,0 +1,810 @@
+{
+  "schema_version": "1.0",
+  "pack_name": "凡人修仙-多小号日常与经典组队副本模板（基于 commands-v1.json 2026-12-18）",
+  "defaults": {
+    "group_name": "修仙主群",
+    "bot_identifier": "@your_xiuxian_bot",
+    "normalize_dot_prefix": true,
+    "human_verify_keywords": ["自证", "验证码", "举报机器人"]
+  },
+  "tasks": [
+    {
+      "code": "daily_biguan",
+      "name": "常规闭关修炼（副本期间自动互斥跳过）",
+      "account_selector": {
+        "mode": "by_tags",
+        "required_tags": ["挂机号"],
+        "exclude_tags": ["休眠"],
+        "only_active": true,
+        "only_idle": false
+      },
+      "trigger_type": "interval",
+      "trigger_config": { "seconds": 1800 },
+      "daily_window_start": "07:30",
+      "daily_window_end": "23:45",
+      "stagger_min_seconds": 12,
+      "stagger_max_seconds": 35,
+      "random_delay_min": 2,
+      "random_delay_max": 8,
+      "conflict_policy": "block_when_busy",
+      "skip_duplicate_enqueue": true,
+      "send_strategy": "all",
+      "capture_reply": false,
+      "pause_keywords": "自证,验证码,举报机器人",
+      "is_active": true,
+      "messages": [
+        { "content": ".闭关修炼", "delay_after_min": 0, "delay_after_max": 0 }
+      ]
+    },
+    {
+      "code": "daily_daowu",
+      "name": "仙途道务一键日常打理",
+      "account_selector": {
+        "mode": "by_tags",
+        "required_tags": ["挂机号"],
+        "exclude_tags": ["休眠"],
+        "only_active": true
+      },
+      "trigger_type": "cron",
+      "trigger_config": { "hour": 8, "minute": 15 },
+      "stagger_min_seconds": 15,
+      "stagger_max_seconds": 40,
+      "random_delay_min": 2,
+      "random_delay_max": 10,
+      "conflict_policy": "block_when_busy",
+      "skip_duplicate_enqueue": true,
+      "send_strategy": "all",
+      "capture_reply": true,
+      "pause_keywords": "自证,验证码,举报机器人",
+      "is_active": true,
+      "messages": [
+        { "content": ".道务", "delay_after_min": 0, "delay_after_max": 0 }
+      ]
+    },
+    {
+      "code": "daily_junwu_and_xinjie",
+      "name": "边境军务与共历心劫",
+      "account_selector": {
+        "mode": "by_tags",
+        "required_tags": ["挂机号"],
+        "exclude_tags": ["休眠"],
+        "only_active": true
+      },
+      "trigger_type": "cron",
+      "trigger_config": { "hour": 9, "minute": 10 },
+      "stagger_min_seconds": 15,
+      "stagger_max_seconds": 40,
+      "random_delay_min": 2,
+      "random_delay_max": 8,
+      "conflict_policy": "block_when_busy",
+      "skip_duplicate_enqueue": true,
+      "send_strategy": "all",
+      "capture_reply": false,
+      "pause_keywords": "自证,验证码,举报机器人",
+      "is_active": true,
+      "messages": [
+        { "content": ".军务", "delay_after_min": 4, "delay_after_max": 8 },
+        { "content": ".共历心劫", "delay_after_min": 0, "delay_after_max": 0 }
+      ]
+    },
+    {
+      "code": "daily_rike_settle",
+      "name": "仙途日课提交与领活跃箱",
+      "account_selector": {
+        "mode": "by_tags",
+        "required_tags": ["挂机号"],
+        "exclude_tags": ["休眠"],
+        "only_active": true
+      },
+      "trigger_type": "cron",
+      "trigger_config": { "hour": 21, "minute": 30 },
+      "stagger_min_seconds": 15,
+      "stagger_max_seconds": 40,
+      "random_delay_min": 2,
+      "random_delay_max": 8,
+      "conflict_policy": "block_when_busy",
+      "skip_duplicate_enqueue": true,
+      "send_strategy": "all",
+      "capture_reply": true,
+      "pause_keywords": "自证,验证码,举报机器人",
+      "is_active": true,
+      "messages": [
+        { "content": ".交日课", "delay_after_min": 4, "delay_after_max": 8 },
+        { "content": ".领日课", "delay_after_min": 0, "delay_after_max": 0 }
+      ]
+    },
+    {
+      "code": "daily_lilian",
+      "name": "野外历练（周期错峰）",
+      "account_selector": {
+        "mode": "by_tags",
+        "required_tags": ["挂机号"],
+        "exclude_tags": ["休眠"],
+        "only_active": true
+      },
+      "trigger_type": "interval",
+      "trigger_config": { "seconds": 7200 },
+      "daily_window_start": "08:00",
+      "daily_window_end": "23:00",
+      "stagger_min_seconds": 15,
+      "stagger_max_seconds": 45,
+      "random_delay_min": 2,
+      "random_delay_max": 10,
+      "conflict_policy": "block_when_busy",
+      "skip_duplicate_enqueue": true,
+      "send_strategy": "all",
+      "is_active": false,
+      "status": "paused",
+      "messages": [
+        { "content": ".野外历练", "delay_after_min": 0, "delay_after_max": 0 }
+      ]
+    }
+  ],
+  "playbooks": [
+    {
+      "code": "dungeon_xutiandian",
+      "name": "虚天殿 5人组队副本",
+      "description": "主号 .开启虚天殿 确认成功并提取动态房间号 -> 4个小号依次错峰 .加入副本 -> 主号 .进入虚天殿 -> 等待自动结算解锁（全程互斥日常修炼）。",
+      "trigger_type": "manual",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 900,
+      "cancel_queued_conflict_tasks": false,
+      "vars": {},
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["大号"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["副本小号"],
+            "exclude_tags": ["休眠"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 4
+          },
+          "min_count": 4
+        }
+      },
+      "steps": [
+        {
+          "id": "open_room",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".开启虚天殿",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "extract_vars": {
+              "room_id": "(?:房间号|房间ID|队伍编号|加入副本)[：:\\s#]+([A-Za-z0-9_-]+)"
+            },
+            "required_vars": ["room_id"],
+            "failure_keywords": ["冷却", "不足", "已在副本", "正在闭关", "失败", "无法开启"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "command": ".加入副本 {{ctx.room_id}}",
+          "delay_between_members": [2.5, 5.0],
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "success_keywords": ["加入成功", "已加入"],
+            "failure_keywords": ["已满", "不存在", "正在闭关", "冷却", "境界不足", "失败"]
+          },
+          "min_success": 4,
+          "on_error": "abort"
+        },
+        {
+          "id": "enter_dungeon",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".进入虚天殿",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "failure_keywords": ["人数不足", "无法进入", "失败"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_settle",
+          "type": "wait",
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 420,
+          "poll_interval_seconds": 15,
+          "keywords": ["副本通关", "副本结算", "虚天殿结算", "全军覆没", "挑战失败"]
+        }
+      ],
+      "on_failure_steps": [
+        {
+          "id": "disband_on_fail",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".解散副本",
+          "wait_reply": null,
+          "on_error": "continue"
+        }
+      ]
+    },
+    {
+      "code": "dungeon_xiaojigong",
+      "name": "北冥小极宫 4-5人组队副本",
+      "description": "队长需元婴后期并持有北冥寒令，队员需元婴初期（4-5人），允许最少3名小号进队即开打。",
+      "trigger_type": "manual",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 900,
+      "vars": {},
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["大号"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["元婴小号"],
+            "exclude_tags": ["休眠"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 4
+          },
+          "min_count": 3
+        }
+      },
+      "steps": [
+        {
+          "id": "open_room",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".开启小极宫",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "extract_vars": {
+              "room_id": "(?:房间号|房间ID|加入小极宫)[：:\\s#]+([A-Za-z0-9_-]+)"
+            },
+            "required_vars": ["room_id"],
+            "failure_keywords": ["冷却", "不足", "已在副本", "正在闭关", "失败", "北冥寒令"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "command": ".加入小极宫 {{ctx.room_id}}",
+          "delay_between_members": [2.5, 5.0],
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "success_keywords": ["加入成功", "已加入"],
+            "failure_keywords": ["已满", "不存在", "正在闭关", "冷却", "境界不足", "失败"]
+          },
+          "min_success": 3,
+          "on_error": "abort"
+        },
+        {
+          "id": "enter_dungeon",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".进入小极宫",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "failure_keywords": ["人数不足", "无法进入", "失败"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_settle",
+          "type": "wait",
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 420,
+          "poll_interval_seconds": 15,
+          "keywords": ["副本通关", "副本结算", "小极宫结算", "全军覆没", "挑战失败"]
+        }
+      ],
+      "on_failure_steps": [
+        {
+          "id": "disband_on_fail",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".解散小极宫",
+          "wait_reply": null,
+          "on_error": "continue"
+        }
+      ]
+    },
+    {
+      "code": "dungeon_kunwushan",
+      "name": "昆吾山·封魔塔 5人组队副本",
+      "description": "主号 .开启昆吾山 提取房间ID -> 小号 .加入昆吾山 -> 主号 .进入昆吾山 -> 等待结算。",
+      "trigger_type": "manual",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 900,
+      "vars": {},
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["大号"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["副本小号"],
+            "exclude_tags": ["休眠"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 4
+          },
+          "min_count": 4
+        }
+      },
+      "steps": [
+        {
+          "id": "open_room",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".开启昆吾山",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "extract_vars": {
+              "room_id": "(?:房间号|房间ID|加入昆吾山)[：:\\s#]+([A-Za-z0-9_-]+)"
+            },
+            "required_vars": ["room_id"],
+            "failure_keywords": ["冷却", "不足", "已在副本", "正在闭关", "失败", "通行令"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "command": ".加入昆吾山 {{ctx.room_id}}",
+          "delay_between_members": [2.5, 5.0],
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "success_keywords": ["加入成功", "已加入"],
+            "failure_keywords": ["已满", "不存在", "正在闭关", "冷却", "境界不足", "失败"]
+          },
+          "min_success": 4,
+          "on_error": "abort"
+        },
+        {
+          "id": "enter_dungeon",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".进入昆吾山",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "failure_keywords": ["人数不足", "无法进入", "失败"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_settle",
+          "type": "wait",
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 420,
+          "poll_interval_seconds": 15,
+          "keywords": ["副本通关", "副本结算", "封魔塔结算", "全军覆没", "挑战失败"]
+        }
+      ],
+      "on_failure_steps": [
+        {
+          "id": "disband_on_fail",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".解散昆吾山",
+          "wait_reply": null,
+          "on_error": "continue"
+        }
+      ]
+    },
+    {
+      "code": "dungeon_zhuimogu",
+      "name": "坠魔谷 5人组队副本",
+      "description": "主号消耗禁制令 .开启坠魔谷 提取房间ID -> 4小号 .加入坠魔谷 -> 主号 .进入坠魔谷 -> 等待结算。",
+      "trigger_type": "manual",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 900,
+      "vars": {},
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["大号"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["副本小号"],
+            "exclude_tags": ["休眠"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 4
+          },
+          "min_count": 4
+        }
+      },
+      "steps": [
+        {
+          "id": "open_room",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".开启坠魔谷",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "extract_vars": {
+              "room_id": "(?:房间号|房间ID|加入坠魔谷)[：:\\s#]+([A-Za-z0-9_-]+)"
+            },
+            "required_vars": ["room_id"],
+            "failure_keywords": ["冷却", "不足", "已在副本", "正在闭关", "失败", "禁制令"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "command": ".加入坠魔谷 {{ctx.room_id}}",
+          "delay_between_members": [2.5, 5.0],
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "success_keywords": ["加入成功", "已加入"],
+            "failure_keywords": ["已满", "不存在", "正在闭关", "冷却", "境界不足", "失败"]
+          },
+          "min_success": 4,
+          "on_error": "abort"
+        },
+        {
+          "id": "enter_dungeon",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".进入坠魔谷",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "failure_keywords": ["人数不足", "无法进入", "失败"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_settle",
+          "type": "wait",
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 420,
+          "poll_interval_seconds": 15,
+          "keywords": ["副本通关", "副本结算", "坠魔谷结算", "全军覆没", "挑战失败"]
+        }
+      ],
+      "on_failure_steps": [
+        {
+          "id": "disband_on_fail",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".解散坠魔谷",
+          "wait_reply": null,
+          "on_error": "continue"
+        }
+      ]
+    },
+    {
+      "code": "dungeon_xueseshilian",
+      "name": "血色试炼 3人组队副本",
+      "description": "1-3人小队副本模板（1队长 + 2小号，最少1名小号进队即出发）。",
+      "trigger_type": "manual",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 600,
+      "vars": {},
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["血色队长"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["血色小号"],
+            "exclude_tags": ["休眠"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 2
+          },
+          "min_count": 1
+        }
+      },
+      "steps": [
+        {
+          "id": "open_room",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".开启血色试炼",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "extract_vars": {
+              "room_id": "(?:房间号|房间ID|加入血色试炼)[：:\\s#]+([A-Za-z0-9_-]+)"
+            },
+            "required_vars": ["room_id"],
+            "failure_keywords": ["冷却", "不足", "已在副本", "正在闭关", "失败", "境界"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "command": ".加入血色试炼 {{ctx.room_id}}",
+          "delay_between_members": [2.0, 4.5],
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "success_keywords": ["加入成功", "已加入"],
+            "failure_keywords": ["已满", "不存在", "正在闭关", "冷却", "境界", "失败"]
+          },
+          "min_success": 1,
+          "on_error": "abort"
+        },
+        {
+          "id": "enter_dungeon",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".进入血色试炼",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "failure_keywords": ["人数不足", "无法进入", "失败"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_settle",
+          "type": "wait",
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 300,
+          "poll_interval_seconds": 15,
+          "keywords": ["试炼结束", "副本通关", "副本结算", "撤离成功", "全军覆没"]
+        }
+      ],
+      "on_failure_steps": [
+        {
+          "id": "disband_on_fail",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".解散血色试炼",
+          "wait_reply": null,
+          "on_error": "continue"
+        }
+      ]
+    },
+    {
+      "code": "dungeon_yuejing_night",
+      "name": "越京夜行·黑煞教（无房间号直接召集示例）",
+      "description": "无房间号类新副本模板：主号 .夜探越京 确认召集成功 -> 队员 .同往（满3人起开，5人秒开） -> 主号 .入城 -> 失败自动 .散越京。",
+      "trigger_type": "manual",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 600,
+      "vars": {},
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["大号"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["副本小号"],
+            "exclude_tags": ["休眠"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 4
+          },
+          "min_count": 2
+        }
+      },
+      "steps": [
+        {
+          "id": "open_gather",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".夜探越京",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "success_keywords": ["同往", "发起", "召集", "等待"],
+            "failure_keywords": ["冷却", "不足", "已有", "正在闭关", "失败"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "command": ".同往",
+          "delay_between_members": [2.0, 4.5],
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "success_keywords": ["加入", "同行", "同往", "出发"],
+            "failure_keywords": ["已满", "没有", "同一主魂", "失败", "正在闭关"]
+          },
+          "min_success": 2,
+          "on_error": "abort"
+        },
+        {
+          "id": "enter_city",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".入城",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "failure_keywords": ["人数不足", "失败"]
+          },
+          "on_error": "continue"
+        },
+        {
+          "id": "wait_settle",
+          "type": "wait",
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 360,
+          "poll_interval_seconds": 15,
+          "keywords": ["越京夜行结束", "副本通关", "结算", "失败"]
+        }
+      ],
+      "on_failure_steps": [
+        {
+          "id": "disband_on_fail",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".散越京",
+          "wait_reply": null,
+          "on_error": "continue"
+        }
+      ]
+    },
+    {
+      "code": "social_dual_cultivation",
+      "name": "双人闭关双修",
+      "description": "跨账号双人互动示例：主号发 .闭关双修 确认发出 -> 道侣号发 .我愿意。",
+      "trigger_type": "manual",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 120,
+      "vars": {},
+      "roles": {
+        "initiator": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["大号"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "partner": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["道侣号"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        }
+      },
+      "steps": [
+        {
+          "id": "invite",
+          "type": "send_command",
+          "target_role": "initiator",
+          "execution_mode": "single",
+          "command": ".闭关双修",
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "failure_keywords": ["冷却", "不足", "正在闭关", "失败"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "accept",
+          "type": "send_command",
+          "target_role": "partner",
+          "execution_mode": "single",
+          "command": ".我愿意",
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "failure_keywords": ["失败", "过期", "冷却"]
+          },
+          "on_error": "abort"
+        }
+      ],
+      "on_failure_steps": []
+    }
+  ]
+}
