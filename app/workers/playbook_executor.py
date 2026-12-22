@@ -1,7 +1,9 @@
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import json
 import random
+import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -23,6 +25,7 @@ from app.models.playbook_run import (
 from app.models.playbook_run_step import PlaybookRunStep, PlaybookStepStatus
 from app.models.task import Task
 from app.models.task_set_account import TaskSetAccount
+from app.schemas.playbook import PlaybookCapacityCheck
 from app.services.account_lock_service import AccountLockService, three_level_serial_guard
 from app.services.account_selector_service import AccountSelectorService
 from app.services.account_service import AccountService
@@ -42,6 +45,196 @@ from app.workers.task_executor import task_executor
 settings = get_settings()
 
 DEFAULT_HUMAN_VERIFY_KEYWORDS = ["自证", "验证码", "举报机器人"]
+MAX_RUNTIME_EXECUTED_STEPS = 200
+MAX_STEP_ID_LEN = 100
+MAX_ROLE_NAME_LEN = 60
+_ITER_VAR_RE = re.compile(r"^vars\.([A-Za-z0-9_.-]+)$")
+
+
+class PlaybookCapacityBlockedError(ValueError):
+    """启动前限流容量静态预检未通过（D6=B / CR-03）。"""
+
+    def __init__(self, message: str, capacity_check: PlaybookCapacityCheck):
+        super().__init__(message)
+        self.capacity_check = capacity_check
+
+
+def _format_step_id(raw_id: str) -> str:
+    """R10：保证写入 PostgreSQL playbook_run_steps.step_id 恒 <= 100 字符且稳定可辨。"""
+    s = str(raw_id or "step")
+    if len(s) <= MAX_STEP_ID_LEN:
+        return s
+    digest = hashlib.sha1(s.encode("utf-8")).hexdigest()[:11]
+    return f"{s[:88]}~{digest}"
+
+
+def _format_role_name(raw_role: Optional[str]) -> Optional[str]:
+    """R10：保证写入 PostgreSQL playbook_run_steps.role_name 恒 <= 60 字符。"""
+    if raw_role is None:
+        return None
+    s = str(raw_role)
+    if len(s) <= MAX_ROLE_NAME_LEN:
+        return s
+    digest = hashlib.sha1(s.encode("utf-8")).hexdigest()[:11]
+    return f"{s[:48]}~{digest}"
+
+
+def _lookup_dotted(mapping: dict[str, Any], path: str) -> tuple[bool, Any]:
+    if path in mapping:
+        return True, mapping[path]
+    cur: Any = mapping
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return False, None
+    return True, cur
+
+
+def _resolve_var_ref(
+    var_ref: str,
+    *,
+    context_vars: dict[str, Any],
+    playbook_vars: dict[str, Any],
+) -> tuple[bool, Any]:
+    cleaned = str(var_ref or "").strip()
+    if cleaned.startswith("vars."):
+        return _lookup_dotted(playbook_vars, cleaned[5:])
+    if cleaned.startswith("ctx."):
+        return _lookup_dotted(context_vars, cleaned[4:])
+    return _lookup_dotted(context_vars, cleaned)
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if left == right:
+        return True
+    # 兼容正则提取的数字字符串（如 "3"）与数值字面量（如 3）比较
+    if isinstance(left, (int, float)) and isinstance(right, str):
+        rf = _safe_float(right.strip())
+        return rf is not None and float(left) == rf
+    if isinstance(right, (int, float)) and isinstance(left, str):
+        lf = _safe_float(left.strip())
+        return lf is not None and lf == float(right)
+    return False
+
+
+def _evaluate_condition(
+    cond: Optional[dict[str, Any]],
+    *,
+    context_vars: dict[str, Any],
+    playbook_vars: dict[str, Any],
+) -> bool:
+    """求值 StepCondition（支持 all/any 组合与全量原子操作符，符合 design.md §3.1 边界语义）。"""
+    if not cond:
+        return True
+    if cond.get("all") is not None:
+        return all(
+            _evaluate_condition(sub, context_vars=context_vars, playbook_vars=playbook_vars)
+            for sub in (cond.get("all") or [])
+        )
+    if cond.get("any") is not None:
+        return any(
+            _evaluate_condition(sub, context_vars=context_vars, playbook_vars=playbook_vars)
+            for sub in (cond.get("any") or [])
+        )
+
+    var_ref = str(cond.get("var") or "")
+    op = str(cond.get("op") or "")
+    target = cond.get("value")
+    found, val = _resolve_var_ref(
+        var_ref, context_vars=context_vars, playbook_vars=playbook_vars
+    )
+    exists = found and val is not None and (not isinstance(val, str) or val != "")
+
+    if op == "exists":
+        return exists
+    if op == "not_exists":
+        return not exists
+    if op == "eq":
+        if not found:
+            return False
+        return _values_equal(val, target)
+    if op == "ne":
+        if not found:
+            return True
+        return not _values_equal(val, target)
+    if op == "in":
+        if not found or val is None:
+            return False
+        if isinstance(target, (list, tuple, set)):
+            return any(_values_equal(val, item) for item in target)
+        if isinstance(target, str):
+            return str(val) in target
+        return False
+    if op == "not_in":
+        if not found or val is None:
+            return True
+        if isinstance(target, (list, tuple, set)):
+            return not any(_values_equal(val, item) for item in target)
+        if isinstance(target, str):
+            return str(val) not in target
+        return True
+    if op == "contains":
+        if not found or val is None or target is None:
+            return False
+        return str(target) in str(val)
+    if op == "not_contains":
+        if not found or val is None or target is None:
+            return True
+        return str(target) not in str(val)
+    if op == "regex":
+        if not found or val is None or not isinstance(target, str):
+            return False
+        try:
+            return re.search(target, str(val)) is not None
+        except re.error:
+            return False
+    if op in ("gt", "gte", "lt", "lte"):
+        if not found:
+            return False
+        lv = _safe_float(val)
+        rv = _safe_float(target)
+        if lv is None or rv is None:
+            return False
+        if op == "gt":
+            return lv > rv
+        if op == "gte":
+            return lv >= rv
+        if op == "lt":
+            return lv < rv
+        return lv <= rv
+    return False
+
+
+def _resolve_loop_iterations_runtime(
+    step: dict[str, Any],
+    playbook_vars: dict[str, Any],
+) -> int:
+    max_iter = max(1, min(int(step.get("max_iterations") or 1), 20))
+    iter_var = step.get("iterations_var")
+    if isinstance(iter_var, str) and iter_var.strip():
+        m = _ITER_VAR_RE.match(iter_var.strip())
+        if m:
+            found, raw = _lookup_dotted(playbook_vars, m.group(1))
+            if found and raw is not None and not isinstance(raw, bool):
+                try:
+                    parsed = int(raw)
+                    if parsed >= 1:
+                        return min(parsed, max_iter)
+                except (TypeError, ValueError):
+                    pass
+    return max_iter
 
 
 class PlaybookExecutor:
@@ -61,6 +254,39 @@ class PlaybookExecutor:
         self._cancel_events: dict[int, asyncio.Event] = {}
         self._stopping = False
         self._stop_event = asyncio.Event()
+
+    def _now_wall(self) -> datetime:
+        """可注入 UTC 挂钟时钟（用于 CR-05 公告 msg.date 迟读扣减）。"""
+        return datetime.now(timezone.utc)
+
+    def _now_mono(self) -> float:
+        """可注入单调时钟（用于 CR-05 批次时间窗截止判定）。"""
+        return time.monotonic()
+
+    def _sample_rate_limit_backoff(self) -> float:
+        """群/全局限流退避采样（可注入以便可控时钟稳定复现）。"""
+        return random.uniform(2.0, 5.0)
+
+    def _start_window(
+        self,
+        run_state: dict[str, Any],
+        window_name: str,
+        duration_seconds: float,
+        *,
+        msg_date: Optional[datetime] = None,
+    ) -> None:
+        now_mono = self._now_mono()
+        lag = 0.0
+        if msg_date is not None:
+            now_wall = self._now_wall()
+            m_utc = (
+                msg_date.replace(tzinfo=timezone.utc)
+                if msg_date.tzinfo is None
+                else msg_date.astimezone(timezone.utc)
+            )
+            lag = max(0.0, (now_wall - m_utc).total_seconds())
+        remaining = float(duration_seconds) - lag
+        run_state["window_deadlines"][window_name] = now_mono + remaining
 
     def start_worker(self) -> None:
         if self._worker_task is None or self._worker_task.done():
@@ -230,10 +456,13 @@ class PlaybookExecutor:
         *,
         override_vars: Optional[dict[str, Any]] = None,
         wait_completion: bool = False,
+        enforce_rate_limit_check: bool = False,
+        ignore_rate_limit_check: bool = False,
     ) -> Optional[PlaybookRun]:
         """
         创建 PlaybookRun 快照并异步执行；测试可设 wait_completion=True 同步等待结束。
-        CR-11：原子准入登记在首行 DB 查询前执行；剧本不存在或移交前任何异常均立即释放计数句柄。
+        CR-11：原子准入登记在首行 DB 查询前执行；剧本不存在或预检阻断或移交前任何异常均立即释放计数句柄。
+        CR-03 / D6=B：enforce_rate_limit_check=True 且未 ignore 时，建 Run 前执行三层容量预检（无 limit 标签池实查 DB 人数）。
         """
         admit_handle = await maintenance_gate.try_admit("playbook")
         if admit_handle is None:
@@ -241,7 +470,7 @@ class PlaybookExecutor:
 
         handed_off = False
         try:
-            now = datetime.now(timezone.utc)
+            now = self._now_wall()
             execution_token = secrets.token_urlsafe(32)
 
             async with db_factory() as db:
@@ -256,6 +485,53 @@ class PlaybookExecutor:
                     return None
 
                 snapshot = self._build_snapshot(pb, override_vars=override_vars)
+
+                if enforce_rate_limit_check and not ignore_rate_limit_check:
+                    from app.services.playbook_service import PlaybookService
+
+                    roles_cfg: dict[str, Any] = snapshot.get("roles") or {}
+                    has_unbounded_tag_role = any(
+                        (r_def.get("selector") or {}).get("mode", "by_tags") == "by_tags"
+                        and (r_def.get("selector") or {}).get("limit") is None
+                        for r_def in roles_cfg.values()
+                        if isinstance(r_def, dict)
+                    )
+                    resolved_counts: Optional[dict[str, int]] = None
+                    if has_unbounded_tag_role:
+                        resolved_counts = {}
+                        exclude_ids: set[int] = set()
+                        for r_name, r_def in roles_cfg.items():
+                            if not isinstance(r_def, dict):
+                                continue
+                            selector = r_def.get("selector") or {}
+                            min_cnt = max(1, int(r_def.get("min_count") or 1))
+                            matched = await AccountSelectorService.resolve(
+                                db,
+                                owner_user_id,
+                                selector,
+                                exclude_account_ids=exclude_ids,
+                                enforce_active=True,
+                                require_logged_in=True,
+                            )
+                            exclude_ids.update(acc.id for acc in matched)
+                            if (
+                                selector.get("mode", "by_tags") == "by_tags"
+                                and selector.get("limit") is None
+                            ):
+                                resolved_counts[r_name] = max(len(matched), min_cnt)
+
+                    cap = PlaybookService.estimate_rate_capacity(
+                        roles_cfg,
+                        snapshot.get("steps") or [],
+                        vars_map=snapshot.get("vars") or {},
+                        resolved_role_counts=resolved_counts,
+                    )
+                    if not cap.is_sufficient:
+                        raise PlaybookCapacityBlockedError(
+                            cap.warning or "当前限流配置容量不足，已阻止启动剧本",
+                            cap,
+                        )
+
                 run = PlaybookRun(
                     playbook_id=pb.id,
                     owner_user_id=owner_user_id,
@@ -714,7 +990,31 @@ class PlaybookExecutor:
             if not still_active:
                 return
 
-            # 4. 执行主步骤流
+            # 4. 初始化内存运行态（零跨 I/O DB Session）并预加载己方参与账号名（供 CR-CODE-02 广播自证归属）
+            own_account_names: dict[int, str] = {}
+            if all_account_ids:
+                async with db_factory() as db:
+                    acc_rows = (
+                        await db.execute(
+                            select(Account.id, Account.name).where(
+                                Account.id.in_(all_account_ids)
+                            )
+                        )
+                    ).all()
+                    for aid, aname in acc_rows:
+                        if aid is not None and aname:
+                            own_account_names[int(aid)] = str(aname)
+
+            run_state: dict[str, Any] = {
+                "cursor_msg_id": None,
+                "consumed_bot_msg_ids": set(),
+                "own_sent_msg_ids": set(),
+                "own_sent_msg_accounts": {},
+                "own_account_names": own_account_names,
+                "account_groups": {},
+                "window_deadlines": {},
+                "executed_steps_count": 0,
+            }
             main_steps: list[dict[str, Any]] = list(snapshot.get("steps") or [])
             main_result = await self._run_step_list(
                 steps=main_steps,
@@ -727,6 +1027,7 @@ class PlaybookExecutor:
                 all_account_ids=all_account_ids,
                 context_vars=context_vars,
                 playbook_vars=playbook_vars,
+                run_state=run_state,
                 bot_identifier=bot_identifier,
                 hv_keywords=hv_keywords,
                 normalize_dot_prefix=normalize_dot_prefix,
@@ -770,6 +1071,7 @@ class PlaybookExecutor:
                         all_account_ids=all_account_ids,
                         context_vars=context_vars,
                         playbook_vars=playbook_vars,
+                        run_state=run_state,
                         bot_identifier=bot_identifier,
                         hv_keywords=hv_keywords,
                         normalize_dot_prefix=normalize_dot_prefix,
@@ -853,6 +1155,55 @@ class PlaybookExecutor:
             if admission_handle is not None:
                 await admission_handle.release()
 
+    async def _record_skipped_step(
+        self,
+        db_factory,
+        *,
+        run_id: int,
+        step_index: int,
+        step_id: str,
+        step_type: str,
+        phase: str,
+        reason: str,
+        role_name: Optional[str] = None,
+    ) -> None:
+        now = self._now_wall()
+        async with db_factory() as db:
+            db.add(
+                PlaybookRunStep(
+                    run_id=run_id,
+                    step_index=step_index,
+                    step_id=_format_step_id(step_id),
+                    step_type=str(step_type or "step")[:30],
+                    phase=phase,
+                    role_name=_format_role_name(role_name),
+                    status=PlaybookStepStatus.SKIPPED,
+                    error_message=reason,
+                    duration_ms=0.0,
+                    started_at=now,
+                    completed_at=now,
+                )
+            )
+            await db.commit()
+
+    async def _sync_context_vars(
+        self,
+        db_factory,
+        *,
+        run_id: int,
+        execution_token: str,
+        context_vars: dict[str, Any],
+    ) -> None:
+        await self._conditional_update_run(
+            db_factory,
+            run_id=run_id,
+            execution_token=execution_token,
+            values={
+                "context_vars_json": json.dumps(context_vars, ensure_ascii=False),
+                "heartbeat_at": self._now_wall(),
+            },
+        )
+
     async def _run_step_list(
         self,
         *,
@@ -866,6 +1217,7 @@ class PlaybookExecutor:
         all_account_ids: list[int],
         context_vars: dict[str, Any],
         playbook_vars: dict[str, Any],
+        run_state: dict[str, Any],
         bot_identifier: Optional[str],
         hv_keywords: list[str],
         normalize_dot_prefix: bool,
@@ -874,6 +1226,8 @@ class PlaybookExecutor:
         cancel_event: asyncio.Event,
         abort_event: asyncio.Event,
         db_factory,
+        path_prefix: str = "",
+        loop_break_when: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         for step_index, step in enumerate(steps):
             if cancel_event.is_set() or self._stop_event.is_set():
@@ -881,24 +1235,59 @@ class PlaybookExecutor:
             if abort_event.is_set():
                 return {"status": "lock_lost", "error": "运行租约或互斥锁已失效，中止执行"}
 
-            if phase == "main":
+            if phase == "main" and not path_prefix:
                 ok_step_idx = await self._conditional_update_run(
                     db_factory,
                     run_id=run_id,
                     execution_token=execution_token,
                     values={
                         "current_step_index": step_index,
-                        "heartbeat_at": datetime.now(timezone.utc),
+                        "status": PlaybookRunStatus.RUNNING,
+                        "heartbeat_at": self._now_wall(),
                     },
                 )
                 if not ok_step_idx:
                     return {"status": "cancelled", "error": "剧本运行已停止"}
 
+            raw_id = str(step.get("id") or f"step_{step_index}")
+            step_path = f"{path_prefix}/{raw_id}" if path_prefix else raw_id
             step_type = step.get("type")
+
+            # 条件判断（when）：不满足时写入 SKIPPED 轨迹并跳过
+            when_cond = step.get("when")
+            if when_cond is not None and not _evaluate_condition(
+                when_cond, context_vars=context_vars, playbook_vars=playbook_vars
+            ):
+                await self._record_skipped_step(
+                    db_factory,
+                    run_id=run_id,
+                    step_index=step_index,
+                    step_id=step_path,
+                    step_type=str(step_type or "step"),
+                    phase=phase,
+                    reason="条件不满足，已跳过",
+                )
+                continue
+
+            # 若处于循环体内且 break_when 已为真、当前子步又未被自身 when 跳过，则立即截断防误执行
+            if loop_break_when is not None and _evaluate_condition(
+                loop_break_when, context_vars=context_vars, playbook_vars=playbook_vars
+            ):
+                return {"status": "completed", "error": None, "broke_early": True}
+
+            if step_type != "loop":
+                run_state["executed_steps_count"] = int(run_state.get("executed_steps_count", 0)) + 1
+                if run_state["executed_steps_count"] > MAX_RUNTIME_EXECUTED_STEPS:
+                    return {
+                        "status": "failed",
+                        "error": f"步骤 {step_path}: 运行期累计执行步数超过硬上限（{MAX_RUNTIME_EXECUTED_STEPS}）",
+                    }
+
             if step_type == "send_command":
                 res = await self._execute_send_command_step(
                     step=step,
                     step_index=step_index,
+                    step_path=step_path,
                     phase=phase,
                     run_id=run_id,
                     owner_user_id=owner_user_id,
@@ -908,6 +1297,7 @@ class PlaybookExecutor:
                     all_account_ids=all_account_ids,
                     context_vars=context_vars,
                     playbook_vars=playbook_vars,
+                    run_state=run_state,
                     bot_identifier=bot_identifier,
                     hv_keywords=hv_keywords,
                     normalize_dot_prefix=normalize_dot_prefix,
@@ -921,14 +1311,54 @@ class PlaybookExecutor:
                 res = await self._execute_wait_step(
                     step=step,
                     step_index=step_index,
+                    step_path=step_path,
                     phase=phase,
                     run_id=run_id,
                     execution_token=execution_token,
                     group=group,
                     resolved_roles=resolved_roles,
                     all_account_ids=all_account_ids,
+                    context_vars=context_vars,
+                    playbook_vars=playbook_vars,
+                    run_state=run_state,
                     bot_identifier=bot_identifier,
                     hv_keywords=hv_keywords,
+                    exclusive_lock=exclusive_lock,
+                    lock_token=lock_token,
+                    cancel_event=cancel_event,
+                    abort_event=abort_event,
+                    db_factory=db_factory,
+                )
+            elif step_type == "map_var":
+                res = await self._execute_map_var_step(
+                    step=step,
+                    step_index=step_index,
+                    step_path=step_path,
+                    phase=phase,
+                    run_id=run_id,
+                    execution_token=execution_token,
+                    context_vars=context_vars,
+                    playbook_vars=playbook_vars,
+                    db_factory=db_factory,
+                )
+            elif step_type == "loop":
+                res = await self._execute_loop_step(
+                    step=step,
+                    step_index=step_index,
+                    step_path=step_path,
+                    phase=phase,
+                    run_id=run_id,
+                    owner_user_id=owner_user_id,
+                    execution_token=execution_token,
+                    group=group,
+                    resolved_roles=resolved_roles,
+                    all_account_ids=all_account_ids,
+                    context_vars=context_vars,
+                    playbook_vars=playbook_vars,
+                    run_state=run_state,
+                    bot_identifier=bot_identifier,
+                    hv_keywords=hv_keywords,
+                    normalize_dot_prefix=normalize_dot_prefix,
                     exclusive_lock=exclusive_lock,
                     lock_token=lock_token,
                     cancel_event=cancel_event,
@@ -948,13 +1378,14 @@ class PlaybookExecutor:
                     continue
                 return res
 
-        return {"status": "completed", "error": None}
+        return {"status": "completed", "error": None, "broke_early": False}
 
     async def _execute_send_command_step(
         self,
         *,
         step: dict[str, Any],
         step_index: int,
+        step_path: str,
         phase: str,
         run_id: int,
         owner_user_id: int,
@@ -964,6 +1395,7 @@ class PlaybookExecutor:
         all_account_ids: list[int],
         context_vars: dict[str, Any],
         playbook_vars: dict[str, Any],
+        run_state: dict[str, Any],
         bot_identifier: Optional[str],
         hv_keywords: list[str],
         normalize_dot_prefix: bool,
@@ -973,11 +1405,62 @@ class PlaybookExecutor:
         abort_event: asyncio.Event,
         db_factory,
     ) -> dict[str, Any]:
-        step_id = str(step.get("id") or f"step_{step_index}")
-        role_name = step.get("target_role")
-        account_ids = list(resolved_roles.get(role_name) or [])
+        step_id = str(step_path or step.get("id") or f"step_{step_index}")
+        db_step_id = _format_step_id(step_id)
+
+        # CR-01/CR-04：四选一互斥目标解析（target_role 按字面精确查 roles，不将 "all" 特殊展开）
+        target_role = step.get("target_role")
+        target_roles = step.get("target_roles")
+        target_scope = step.get("target_scope")
+        target_group = step.get("target_group")
+
+        account_ids: list[int] = []
+        display_role: Optional[str] = None
+        if isinstance(target_role, str) and target_role.strip():
+            display_role = target_role
+            account_ids = list(resolved_roles.get(target_role) or [])
+        elif isinstance(target_roles, list) and target_roles:
+            display_role = ",".join(str(r) for r in target_roles)
+            seen_aids: set[int] = set()
+            for r_name in target_roles:
+                for aid in resolved_roles.get(r_name) or []:
+                    if aid not in seen_aids:
+                        seen_aids.add(aid)
+                        account_ids.append(aid)
+        elif target_scope == "all_roles":
+            display_role = "all_roles"
+            seen_aids = set()
+            for r_ids in resolved_roles.values():
+                for aid in r_ids or []:
+                    if aid not in seen_aids:
+                        seen_aids.add(aid)
+                        account_ids.append(aid)
+        elif isinstance(target_group, str) and target_group.strip():
+            display_role = f"group:{target_group}"
+            account_ids = list((run_state.get("account_groups") or {}).get(target_group) or [])
+
+        db_role_name = _format_role_name(display_role)
         if not account_ids:
-            return {"status": "failed", "error": f"步骤 {step_id}: 角色 '{role_name}' 无可用账号"}
+            err_empty = f"步骤 {step_id}: 目标 '{display_role}' 无可用账号"
+            now = self._now_wall()
+            async with db_factory() as db:
+                db.add(
+                    PlaybookRunStep(
+                        run_id=run_id,
+                        step_index=step_index,
+                        step_id=db_step_id,
+                        step_type="send_command",
+                        phase=phase,
+                        role_name=db_role_name,
+                        status=PlaybookStepStatus.FAILED,
+                        error_message=err_empty,
+                        duration_ms=0.0,
+                        started_at=now,
+                        completed_at=now,
+                    )
+                )
+                await db.commit()
+            return {"status": "failed", "error": err_empty}
 
         execution_mode = step.get("execution_mode", "single")
         if execution_mode == "single":
@@ -985,9 +1468,75 @@ class PlaybookExecutor:
 
         delay_range = step.get("delay_between_members")
         wait_reply = step.get("wait_reply")
-        min_success = int(step.get("min_success") or 1)
-        success_count = 0
+        require_all_targets = bool(step.get("require_all_targets", False))
+        required_success = (
+            len(account_ids) if require_all_targets else int(step.get("min_success") or 1)
+        )
+
+        # CR-05 / CR-CODE-03：计算批次有效截止单调时刻；未开启的 deadline_window 严格 Fail-Closed 禁止发信
+        deadlines: list[float] = []
+        dl_win_name = step.get("deadline_window")
+        if isinstance(dl_win_name, str) and dl_win_name.strip():
+            win_key = dl_win_name.strip()
+            win_dl = (run_state.get("window_deadlines") or {}).get(win_key)
+            if win_dl is None:
+                err_no_win = f"步骤 {step_id}: 截止时间窗 '{win_key}' 未开启，禁止发送"
+                now_dt = self._now_wall()
+                async with db_factory() as db:
+                    db.add(
+                        PlaybookRunStep(
+                            run_id=run_id,
+                            step_index=step_index,
+                            step_id=db_step_id,
+                            step_type="send_command",
+                            phase=phase,
+                            role_name=db_role_name,
+                            status=PlaybookStepStatus.TIMEOUT,
+                            error_message=err_no_win,
+                            duration_ms=0.0,
+                            started_at=now_dt,
+                            completed_at=now_dt,
+                        )
+                    )
+                    await db.commit()
+                return {"status": "failed", "error": err_no_win}
+            deadlines.append(float(win_dl))
+        batch_timeout = step.get("batch_timeout_seconds")
+        if batch_timeout is not None:
+            deadlines.append(self._now_mono() + float(batch_timeout))
+        effective_deadline: Optional[float] = min(deadlines) if deadlines else None
+        on_deadline_exceeded = str(step.get("on_deadline_exceeded") or "fail")
+
+        succeeded_account_ids: list[int] = []
         last_error: Optional[str] = None
+        deadline_breached = False
+        deadline_error: Optional[str] = None
+        latest_success_reply_date: Optional[datetime] = None
+        matched_window_date: Optional[datetime] = None
+        start_win_name = step.get("start_window_name")
+        start_win_secs = step.get("start_window_seconds")
+        start_win_when = step.get("start_window_when")
+
+        async def _record_member_timeout(acc_id: int, err_text: str, started_ts: float) -> None:
+            now_dt = self._now_wall()
+            async with db_factory() as db:
+                db.add(
+                    PlaybookRunStep(
+                        run_id=run_id,
+                        step_index=step_index,
+                        step_id=db_step_id,
+                        step_type="send_command",
+                        phase=phase,
+                        role_name=db_role_name,
+                        account_id=acc_id,
+                        status=PlaybookStepStatus.TIMEOUT,
+                        error_message=err_text,
+                        duration_ms=(time.time() - started_ts) * 1000,
+                        started_at=now_dt,
+                        completed_at=now_dt,
+                    )
+                )
+                await db.commit()
 
         for member_idx, account_id in enumerate(account_ids):
             if cancel_event.is_set() or self._stop_event.is_set():
@@ -995,9 +1544,25 @@ class PlaybookExecutor:
             if abort_event.is_set():
                 return {"status": "lock_lost", "error": "互斥锁或租约已失效"}
 
+            step_start_ts = time.time()
+
+            # CR-05：进入成员前检查截止窗
+            if effective_deadline is not None and self._now_mono() > effective_deadline:
+                deadline_breached = True
+                deadline_error = f"步骤 {step_id}: 超过批次截止时间窗，拦截账号 {account_id} 不再发送"
+                await _record_member_timeout(account_id, deadline_error, step_start_ts)
+                break
+
             if member_idx > 0 and delay_range and len(delay_range) == 2:
                 gap = random.uniform(float(delay_range[0]), float(delay_range[1]))
                 if gap > 0:
+                    if effective_deadline is not None and self._now_mono() + gap > effective_deadline:
+                        deadline_breached = True
+                        deadline_error = (
+                            f"步骤 {step_id}: 成员错峰等待 {gap:.2f}s 将超过批次截止时间窗，已拦截账号 {account_id}"
+                        )
+                        await _record_member_timeout(account_id, deadline_error, step_start_ts)
+                        break
                     ok_sleep = await self._interruptible_sleep(
                         gap, cancel_event, abort_event, self._stop_event
                     )
@@ -1006,34 +1571,61 @@ class PlaybookExecutor:
                             "status": "cancelled" if cancel_event.is_set() else "lock_lost",
                             "error": "成员错峰等待被中止",
                         }
+                    if effective_deadline is not None and self._now_mono() > effective_deadline:
+                        deadline_breached = True
+                        deadline_error = f"步骤 {step_id}: 成员错峰后超过批次截止时间窗，拦截账号 {account_id}"
+                        await _record_member_timeout(account_id, deadline_error, step_start_ts)
+                        break
 
-            step_start_ts = time.time()
+            lock_wait_timeout = 5.0
+            if effective_deadline is not None:
+                rem_lock = effective_deadline - self._now_mono()
+                if rem_lock <= 0:
+                    deadline_breached = True
+                    deadline_error = f"步骤 {step_id}: 获取发送锁前已超过批次截止时间窗"
+                    await _record_member_timeout(account_id, deadline_error, step_start_ts)
+                    break
+                lock_wait_timeout = min(5.0, max(rem_lock, 0.01))
+
             # CR-C02：使用带自动续租与失锁通知的共享 Redis 发信锁上下文
-            async with task_executor.account_send_lock(account_id, timeout_seconds=5.0) as (
+            async with task_executor.account_send_lock(
+                account_id, timeout_seconds=lock_wait_timeout
+            ) as (
                 redis_lock_token,
                 redis_lock_lost,
             ):
                 if not redis_lock_token:
+                    if effective_deadline is not None and self._now_mono() > effective_deadline:
+                        deadline_breached = True
+                        deadline_error = f"步骤 {step_id}: 账号 {account_id} 等待发送锁超批次截止窗"
+                        await _record_member_timeout(account_id, deadline_error, step_start_ts)
+                        break
                     last_error = f"账号 {account_id} 获取发送锁超时"
                     async with db_factory() as db:
                         db.add(
                             PlaybookRunStep(
                                 run_id=run_id,
                                 step_index=step_index,
-                                step_id=step_id,
+                                step_id=db_step_id,
                                 step_type="send_command",
                                 phase=phase,
-                                role_name=role_name,
+                                role_name=db_role_name,
                                 account_id=account_id,
                                 status=PlaybookStepStatus.FAILED,
                                 error_message=last_error,
                                 duration_ms=(time.time() - step_start_ts) * 1000,
-                                started_at=datetime.now(timezone.utc),
-                                completed_at=datetime.now(timezone.utc),
+                                started_at=self._now_wall(),
+                                completed_at=self._now_wall(),
                             )
                         )
                         await db.commit()
                     continue
+
+                if effective_deadline is not None and self._now_mono() > effective_deadline:
+                    deadline_breached = True
+                    deadline_error = f"步骤 {step_id}: 持锁后超过批次截止时间窗，拦截账号 {account_id}"
+                    await _record_member_timeout(account_id, deadline_error, step_start_ts)
+                    break
 
                 # 初次预检（含全员独占锁、run 状态、账号 is_active）
                 ok, account, reason_kind, check_err = await self._preflight_verify_before_send(
@@ -1058,22 +1650,24 @@ class PlaybookExecutor:
                             PlaybookRunStep(
                                 run_id=run_id,
                                 step_index=step_index,
-                                step_id=step_id,
+                                step_id=db_step_id,
                                 step_type="send_command",
                                 phase=phase,
-                                role_name=role_name,
+                                role_name=db_role_name,
                                 account_id=account_id,
                                 status=PlaybookStepStatus.FAILED,
                                 error_message=check_err,
                                 duration_ms=(time.time() - step_start_ts) * 1000,
-                                started_at=datetime.now(timezone.utc),
-                                completed_at=datetime.now(timezone.utc),
+                                started_at=self._now_wall(),
+                                completed_at=self._now_wall(),
                             )
                         )
                         await db.commit()
                     continue
 
-                # 渲染命令模板
+                # 渲染命令模板与可选 wait_reply.match_contains / ownership_match 模板
+                rendered_match_contains: Optional[str] = None
+                rendered_wr_ownership: Optional[str] = None
                 try:
                     rendered_cmd = render_template(
                         str(step.get("command") or ""),
@@ -1082,6 +1676,24 @@ class PlaybookExecutor:
                         vars_map=playbook_vars,
                         normalize_dot_prefix=normalize_dot_prefix,
                     )
+                    if wait_reply and wait_reply.get("match_contains"):
+                        rendered_match_contains = render_template(
+                            str(wait_reply.get("match_contains")),
+                            ctx=context_vars,
+                            account=account,
+                            vars_map=playbook_vars,
+                            normalize_dot_prefix=False,
+                        )
+                    if wait_reply and wait_reply.get("ownership_match"):
+                        raw_wr_own = render_template(
+                            str(wait_reply.get("ownership_match")),
+                            ctx=context_vars,
+                            account=account,
+                            vars_map=playbook_vars,
+                            normalize_dot_prefix=False,
+                        )
+                        if raw_wr_own.strip():
+                            rendered_wr_ownership = raw_wr_own.strip()
                 except TemplateRenderError as exc:
                     last_error = str(exc)
                     async with db_factory() as db:
@@ -1089,23 +1701,23 @@ class PlaybookExecutor:
                             PlaybookRunStep(
                                 run_id=run_id,
                                 step_index=step_index,
-                                step_id=step_id,
+                                step_id=db_step_id,
                                 step_type="send_command",
                                 phase=phase,
-                                role_name=role_name,
+                                role_name=db_role_name,
                                 account_id=account_id,
                                 rendered_command=str(step.get("command") or ""),
                                 status=PlaybookStepStatus.FAILED,
                                 error_message=last_error,
                                 duration_ms=(time.time() - step_start_ts) * 1000,
-                                started_at=datetime.now(timezone.utc),
-                                completed_at=datetime.now(timezone.utc),
+                                started_at=self._now_wall(),
+                                completed_at=self._now_wall(),
                             )
                         )
                         await db.commit()
                     continue
 
-                # 检查限流（若群/全局限流则短等重试最多 2 次）
+                # 检查限流（若群/全局限流则短等重试最多 2 次；CR-05 退避将跨截止窗时立即放弃不补发）
                 rate_allowed = False
                 rate_reason = ""
                 waited_rate_limit = False
@@ -1115,6 +1727,10 @@ class PlaybookExecutor:
                         return {"status": "lock_lost", "error": "限流前发送锁或互斥锁已丢失"}
                     if cancel_event.is_set() or self._stop_event.is_set():
                         return {"status": "cancelled", "error": "运行已取消"}
+                    if effective_deadline is not None and self._now_mono() > effective_deadline:
+                        deadline_breached = True
+                        deadline_error = f"步骤 {step_id}: 限流检查前已超过批次截止时间窗"
+                        break
 
                     rc = await rate_limiter.check_all(account.id, group.id)
                     if rc["allowed"]:
@@ -1123,9 +1739,19 @@ class PlaybookExecutor:
                     rate_reason = rc["reason"]
                     lvl = rate_limiter.infer_level(rc)
                     if lvl in ("group", "global") and _attempt < 2:
+                        backoff = self._sample_rate_limit_backoff()
+                        if (
+                            effective_deadline is not None
+                            and self._now_mono() + backoff > effective_deadline
+                        ):
+                            deadline_breached = True
+                            deadline_error = (
+                                f"步骤 {step_id}: 触发限流（{rate_reason}），退避 {backoff:.1f}s 将超过批次截止时间窗，已放弃重试"
+                            )
+                            break
                         waited_rate_limit = True
                         ok_wait = await self._interruptible_sleep(
-                            random.uniform(2.0, 5.0),
+                            backoff,
                             cancel_event,
                             abort_event,
                             redis_lock_lost,
@@ -1139,6 +1765,12 @@ class PlaybookExecutor:
                         continue
                     break
 
+                if deadline_breached:
+                    await _record_member_timeout(
+                        account_id, deadline_error or "超过批次截止时间窗", step_start_ts
+                    )
+                    break
+
                 if not rate_allowed:
                     last_error = f"触发限流：{rate_reason}"
                     async with db_factory() as db:
@@ -1146,17 +1778,17 @@ class PlaybookExecutor:
                             PlaybookRunStep(
                                 run_id=run_id,
                                 step_index=step_index,
-                                step_id=step_id,
+                                step_id=db_step_id,
                                 step_type="send_command",
                                 phase=phase,
-                                role_name=role_name,
+                                role_name=db_role_name,
                                 account_id=account_id,
                                 rendered_command=rendered_cmd,
                                 status=PlaybookStepStatus.FAILED,
                                 error_message=last_error,
                                 duration_ms=(time.time() - step_start_ts) * 1000,
-                                started_at=datetime.now(timezone.utc),
-                                completed_at=datetime.now(timezone.utc),
+                                started_at=self._now_wall(),
+                                completed_at=self._now_wall(),
                             )
                         )
                         await db.commit()
@@ -1187,15 +1819,15 @@ class PlaybookExecutor:
                     account = account2
 
                 # 短事务创建 RUNNING step 与 PENDING MessageLog
-                now = datetime.now(timezone.utc)
+                now = self._now_wall()
                 async with db_factory() as db:
                     step_row = PlaybookRunStep(
                         run_id=run_id,
                         step_index=step_index,
-                        step_id=step_id,
+                        step_id=db_step_id,
                         step_type="send_command",
                         phase=phase,
-                        role_name=role_name,
+                        role_name=db_role_name,
                         account_id=account_id,
                         rendered_command=rendered_cmd,
                         status=PlaybookStepStatus.RUNNING,
@@ -1215,7 +1847,7 @@ class PlaybookExecutor:
                     step_row_id = step_row.id
                     log_row_id = log_row.id
 
-                # 无 DB 会话：发起 Telethon 发送与（可选）等待 Bot 回复；CR-C01 持续联动全部中断事件并在真正发信前复核全员锁/运行状态
+                # 无 DB 会话：发起 Telethon 发送与（可选）等待 Bot 回复；CR-C01/CR-05 临发复查全员锁/运行态/截止窗
                 is_success = False
                 is_human_verify = False
                 final_step_status = PlaybookStepStatus.FAILED
@@ -1223,6 +1855,8 @@ class PlaybookExecutor:
                 sent_msg_id: Optional[int] = None
                 reply_text: Optional[str] = None
                 reply_msg_id: Optional[int] = None
+                reply_date: Optional[datetime] = None
+                matched_via_broadcast = False
                 extracted: dict[str, Any] = {}
                 duration_ms = 0.0
                 abort_kind_holder: dict[str, Optional[str]] = {"kind": None, "error": None}
@@ -1236,6 +1870,12 @@ class PlaybookExecutor:
                         abort_event.set()
                         abort_kind_holder["kind"] = "lock_lost"
                         abort_kind_holder["error"] = "发送前独占锁或发送锁已失效"
+                        return abort_kind_holder["error"]
+                    if effective_deadline is not None and self._now_mono() > effective_deadline:
+                        abort_kind_holder["kind"] = "deadline_exceeded"
+                        abort_kind_holder["error"] = (
+                            f"步骤 {step_id}: 临发复查已超过批次截止时间窗，放弃发送"
+                        )
                         return abort_kind_holder["error"]
                     ok_now, _acc_now, rk_now, err_now = await self._preflight_verify_before_send(
                         db_factory,
@@ -1252,6 +1892,13 @@ class PlaybookExecutor:
                         if rk_now == "lock_lost":
                             abort_event.set()
                         return abort_kind_holder["error"]
+                    # CR-CODE-03：最后异步 DB 校验完成后再次核对截止窗，杜绝查库耗时跨窗发信
+                    if effective_deadline is not None and self._now_mono() > effective_deadline:
+                        abort_kind_holder["kind"] = "deadline_exceeded"
+                        abort_kind_holder["error"] = (
+                            f"步骤 {step_id}: 临发异步校验后已超过批次截止时间窗，放弃发送"
+                        )
+                        return abort_kind_holder["error"]
                     return None
 
                 try:
@@ -1263,22 +1910,71 @@ class PlaybookExecutor:
                             for kw in wait_reply.get("human_verify_keywords") or []:
                                 if kw not in merged_hv:
                                     merged_hv.append(kw)
-                            inter_res = await message_engine.send_and_wait_reply(
-                                account,
-                                group,
-                                rendered_cmd,
-                                bot_identifier=bot_identifier,
-                                timeout_seconds=float(wait_reply.get("timeout_seconds") or 15.0),
-                                poll_interval_seconds=float(wait_reply.get("poll_interval_seconds") or 1.0),
-                                extract_vars=wait_reply.get("extract_vars"),
-                                required_vars=wait_reply.get("required_vars"),
-                                success_keywords=wait_reply.get("success_keywords"),
-                                failure_keywords=wait_reply.get("failure_keywords"),
-                                human_verify_keywords=merged_hv,
-                                match_contains=wait_reply.get("match_contains"),
-                                stop_event=linked_stop,
-                                before_send_check=_before_actual_send,
-                            )
+                            wr_timeout = float(wait_reply.get("timeout_seconds") or 15.0)
+                            wr_extra_kwargs: dict[str, Any] = {}
+                            if wait_reply.get("reply_match_mode") and wait_reply.get("reply_match_mode") != "any":
+                                wr_extra_kwargs["reply_match_mode"] = wait_reply["reply_match_mode"]
+                            if rendered_wr_ownership:
+                                wr_extra_kwargs["ownership_match"] = rendered_wr_ownership
+                            if wait_reply.get("allow_broadcast_keywords"):
+                                wr_extra_kwargs["allow_broadcast_keywords"] = list(
+                                    wait_reply["allow_broadcast_keywords"]
+                                )
+                            if effective_deadline is not None:
+                                rem_wr = effective_deadline - self._now_mono()
+                                if rem_wr <= 0:
+                                    abort_kind_holder["kind"] = "deadline_exceeded"
+                                    abort_kind_holder["error"] = (
+                                        f"步骤 {step_id}: 发信前已超过批次截止时间窗"
+                                    )
+                                    inter_res = InteractiveResult(
+                                        success=False,
+                                        status="aborted",
+                                        error=abort_kind_holder["error"],
+                                        execution_time_ms=(time.time() - step_start_ts) * 1000,
+                                    )
+                                else:
+                                    inter_res = await message_engine.send_and_wait_reply(
+                                        account,
+                                        group,
+                                        rendered_cmd,
+                                        bot_identifier=bot_identifier,
+                                        timeout_seconds=min(wr_timeout, max(rem_wr, 0.05)),
+                                        poll_interval_seconds=float(
+                                            wait_reply.get("poll_interval_seconds") or 1.0
+                                        ),
+                                        extract_vars=wait_reply.get("extract_vars"),
+                                        required_vars=wait_reply.get("required_vars"),
+                                        success_keywords=wait_reply.get("success_keywords"),
+                                        failure_keywords=wait_reply.get("failure_keywords"),
+                                        human_verify_keywords=merged_hv,
+                                        match_contains=rendered_match_contains,
+                                        absolute_deadline=effective_deadline,
+                                        clock=self._now_mono,
+                                        stop_event=linked_stop,
+                                        before_send_check=_before_actual_send,
+                                        **wr_extra_kwargs,
+                                    )
+                            else:
+                                inter_res = await message_engine.send_and_wait_reply(
+                                    account,
+                                    group,
+                                    rendered_cmd,
+                                    bot_identifier=bot_identifier,
+                                    timeout_seconds=wr_timeout,
+                                    poll_interval_seconds=float(
+                                        wait_reply.get("poll_interval_seconds") or 1.0
+                                    ),
+                                    extract_vars=wait_reply.get("extract_vars"),
+                                    required_vars=wait_reply.get("required_vars"),
+                                    success_keywords=wait_reply.get("success_keywords"),
+                                    failure_keywords=wait_reply.get("failure_keywords"),
+                                    human_verify_keywords=merged_hv,
+                                    match_contains=rendered_match_contains,
+                                    stop_event=linked_stop,
+                                    before_send_check=_before_actual_send,
+                                    **wr_extra_kwargs,
+                                )
                             step_status_map = {
                                 "success": PlaybookStepStatus.SUCCESS,
                                 "timeout": PlaybookStepStatus.TIMEOUT,
@@ -1286,7 +1982,11 @@ class PlaybookExecutor:
                                 "failure": PlaybookStepStatus.FAILED,
                                 "extract_failed": PlaybookStepStatus.FAILED,
                                 "send_failed": PlaybookStepStatus.FAILED,
-                                "aborted": PlaybookStepStatus.FAILED,
+                                "aborted": (
+                                    PlaybookStepStatus.TIMEOUT
+                                    if abort_kind_holder["kind"] == "deadline_exceeded"
+                                    else PlaybookStepStatus.FAILED
+                                ),
                                 "no_match": PlaybookStepStatus.FAILED,
                             }
                             final_step_status = step_status_map.get(
@@ -1298,14 +1998,36 @@ class PlaybookExecutor:
                             sent_msg_id = inter_res.sent_message_id
                             reply_text = inter_res.bot_reply_text
                             reply_msg_id = inter_res.bot_reply_msg_id
+                            reply_date = getattr(inter_res, "bot_reply_date", None)
+                            matched_via_broadcast = bool(
+                                getattr(inter_res, "matched_via_broadcast", False)
+                            )
                             extracted = dict(inter_res.extracted_vars or {})
-                            duration_ms = inter_res.execution_time_ms or (time.time() - step_start_ts) * 1000
+                            duration_ms = (
+                                inter_res.execution_time_ms or (time.time() - step_start_ts) * 1000
+                            )
+                            if (
+                                not is_success
+                                and not is_human_verify
+                                and effective_deadline is not None
+                                and inter_res.status == "timeout"
+                                and self._now_mono() >= effective_deadline
+                                and abort_kind_holder["kind"] is None
+                            ):
+                                abort_kind_holder["kind"] = "deadline_exceeded"
+                                abort_kind_holder["error"] = (
+                                    err_msg or f"步骤 {step_id}: 等待 Bot 回复已超过批次截止时间窗"
+                                )
                         else:
                             pre_abort = await _before_actual_send()
                             if pre_abort:
                                 is_success = False
                                 is_human_verify = False
-                                final_step_status = PlaybookStepStatus.FAILED
+                                final_step_status = (
+                                    PlaybookStepStatus.TIMEOUT
+                                    if abort_kind_holder["kind"] == "deadline_exceeded"
+                                    else PlaybookStepStatus.FAILED
+                                )
                                 err_msg = pre_abort
                                 duration_ms = (time.time() - step_start_ts) * 1000
                             else:
@@ -1320,11 +2042,20 @@ class PlaybookExecutor:
                                 is_success = send_res.success
                                 is_human_verify = False
                                 final_step_status = (
-                                    PlaybookStepStatus.SUCCESS if send_res.success else PlaybookStepStatus.FAILED
+                                    PlaybookStepStatus.SUCCESS
+                                    if send_res.success
+                                    else (
+                                        PlaybookStepStatus.TIMEOUT
+                                        if abort_kind_holder["kind"] == "deadline_exceeded"
+                                        else PlaybookStepStatus.FAILED
+                                    )
                                 )
                                 err_msg = send_res.error
                                 sent_msg_id = send_res.message_id
-                                duration_ms = send_res.execution_time_ms or (time.time() - step_start_ts) * 1000
+                                duration_ms = (
+                                    send_res.execution_time_ms
+                                    or (time.time() - step_start_ts) * 1000
+                                )
                 except asyncio.CancelledError:
                     # 优雅收口步骤与日志后再向上传播取消
                     async with db_factory() as db:
@@ -1332,7 +2063,7 @@ class PlaybookExecutor:
                         if s_row:
                             s_row.status = PlaybookStepStatus.FAILED
                             s_row.error_message = "步骤执行被取消"
-                            s_row.completed_at = datetime.now(timezone.utc)
+                            s_row.completed_at = self._now_wall()
                         await MessageLogService.update_result(
                             db, log_row_id, LogStatus.FAILED, error_message="步骤执行被取消"
                         )
@@ -1345,11 +2076,43 @@ class PlaybookExecutor:
                     err_msg = f"步骤执行异常: {exc}"
                     duration_ms = (time.time() - step_start_ts) * 1000
 
+                # CR-06 / CR-CODE-01 / CR-CODE-02：
+                # 1) 记录 sent_msg_id -> account_id 归属映射，供后续 wait 迟到直回反挂机停对号；
+                # 2) 首个正整数发信 ID 初始化 cursor_msg_id（后续成员严禁覆盖防越过紧邻公告）；
+                # 3) 配置 keep_reply_for_wait 或经由广播命中的回复不写入 consumed_bot_msg_ids，确保紧邻/合并公告由对应 wait 消费一次。
+                if isinstance(sent_msg_id, int) and sent_msg_id > 0:
+                    run_state["own_sent_msg_ids"].add(sent_msg_id)
+                    run_state.setdefault("own_sent_msg_accounts", {})[sent_msg_id] = account.id
+                    if run_state["cursor_msg_id"] is None:
+                        run_state["cursor_msg_id"] = sent_msg_id
+                keep_for_wait = bool(
+                    (wait_reply and wait_reply.get("keep_reply_for_wait"))
+                    or matched_via_broadcast
+                )
+                if isinstance(reply_msg_id, int) and reply_msg_id > 0:
+                    if not keep_for_wait:
+                        run_state["consumed_bot_msg_ids"].add(reply_msg_id)
+                    if run_state["cursor_msg_id"] is None:
+                        if not keep_for_wait:
+                            run_state["cursor_msg_id"] = reply_msg_id
+                        elif reply_msg_id > 1:
+                            run_state["cursor_msg_id"] = reply_msg_id - 1
+
                 # CR-C03：仅当步骤确认成功时，才发布提取变量到共享 context_vars
                 published_vars: dict[str, Any] = {}
                 if is_success and extracted:
                     context_vars.update(extracted)
                     published_vars = dict(extracted)
+
+                if is_success:
+                    latest_success_reply_date = reply_date or latest_success_reply_date
+                    if start_win_name and start_win_secs is not None:
+                        if start_win_when is None or _evaluate_condition(
+                            start_win_when,
+                            context_vars=context_vars,
+                            playbook_vars=playbook_vars,
+                        ):
+                            matched_window_date = reply_date
 
                 # 短事务落盘步骤结果、日志、上下文；命中反挂机词时按三层锁序持锁至 commit() 提交跨绑定风控态
                 paused_task_ids: list[int] = []
@@ -1393,7 +2156,7 @@ class PlaybookExecutor:
                                 )
                                 s_row.error_message = err_msg
                                 s_row.duration_ms = duration_ms
-                                s_row.completed_at = datetime.now(timezone.utc)
+                                s_row.completed_at = self._now_wall()
 
                             await MessageLogService.update_result(
                                 db,
@@ -1420,7 +2183,7 @@ class PlaybookExecutor:
                                 )
                                 .values(
                                     status=PlaybookRunStatus.HUMAN_PAUSED,
-                                    completed_at=datetime.now(timezone.utc),
+                                    completed_at=self._now_wall(),
                                     error_message=(err_msg or "命中反挂机验证关键词，已暂停账号")[:4000],
                                 )
                             )
@@ -1440,7 +2203,7 @@ class PlaybookExecutor:
                             )
                             s_row.error_message = err_msg
                             s_row.duration_ms = duration_ms
-                            s_row.completed_at = datetime.now(timezone.utc)
+                            s_row.completed_at = self._now_wall()
 
                         await MessageLogService.update_result(
                             db,
@@ -1464,7 +2227,7 @@ class PlaybookExecutor:
                                 )
                                 .values(
                                     context_vars_json=json.dumps(context_vars, ensure_ascii=False),
-                                    heartbeat_at=datetime.now(timezone.utc),
+                                    heartbeat_at=self._now_wall(),
                                 )
                             )
                         await db.commit()
@@ -1484,19 +2247,72 @@ class PlaybookExecutor:
                 if abort_kind_holder["kind"] == "lock_lost" or redis_lock_lost.is_set() or abort_event.is_set():
                     abort_event.set()
                     return {"status": "lock_lost", "error": abort_kind_holder["error"] or err_msg or "执行期间锁已丢失"}
+                if abort_kind_holder["kind"] == "deadline_exceeded":
+                    deadline_breached = True
+                    deadline_error = abort_kind_holder["error"] or err_msg
+                    break
 
                 if is_success:
-                    success_count += 1
+                    succeeded_account_ids.append(account_id)
                 else:
                     last_error = err_msg or f"步骤 {step_id} 执行失败"
 
-        if success_count >= min_success:
+        if deadline_breached and on_deadline_exceeded == "fail":
+            return {
+                "status": "failed",
+                "error": deadline_error or f"步骤 {step_id} 超过批次截止时间窗",
+            }
+
+        success_count = len(succeeded_account_ids)
+        if success_count >= required_success:
+            # CR-04：仅确认步骤成功后才更新动态参与名单与 count
+            save_to = step.get("save_success_accounts_to")
+            append_to = step.get("append_success_accounts_to")
+            ctx_dirty = False
+            if isinstance(save_to, str) and save_to.strip():
+                g_key = save_to.strip()
+                run_state["account_groups"][g_key] = list(succeeded_account_ids)
+                context_vars[f"{g_key}_count"] = len(succeeded_account_ids)
+                ctx_dirty = True
+            if isinstance(append_to, str) and append_to.strip():
+                g_key = append_to.strip()
+                existing_grp = list(run_state["account_groups"].get(g_key) or [])
+                seen_grp = set(existing_grp)
+                for aid in succeeded_account_ids:
+                    if aid not in seen_grp:
+                        seen_grp.add(aid)
+                        existing_grp.append(aid)
+                run_state["account_groups"][g_key] = existing_grp
+                context_vars[f"{g_key}_count"] = len(existing_grp)
+                ctx_dirty = True
+            if ctx_dirty:
+                await self._sync_context_vars(
+                    db_factory,
+                    run_id=run_id,
+                    execution_token=execution_token,
+                    context_vars=context_vars,
+                )
+
+            # CR-05：若步骤配置了起算时间窗且条件满足（例如合并回复开匣），按回复时间锚定时间窗
+            if start_win_name and start_win_secs is not None:
+                if start_win_when is None or _evaluate_condition(
+                    start_win_when,
+                    context_vars=context_vars,
+                    playbook_vars=playbook_vars,
+                ):
+                    self._start_window(
+                        run_state,
+                        str(start_win_name).strip(),
+                        float(start_win_secs),
+                        msg_date=matched_window_date or latest_success_reply_date,
+                    )
+
             return {"status": "completed", "error": None}
         return {
             "status": "failed",
             "error": (
-                f"步骤 {step_id} 成功人数不足（{success_count}/{min_success}）："
-                f"{last_error or '未知错误'}"
+                f"步骤 {step_id} 成功人数不足（{success_count}/{required_success}）："
+                f"{last_error or deadline_error or '未知错误'}"
             ),
         }
 
@@ -1505,12 +2321,16 @@ class PlaybookExecutor:
         *,
         step: dict[str, Any],
         step_index: int,
+        step_path: str,
         phase: str,
         run_id: int,
         execution_token: str,
         group: Group,
         resolved_roles: dict[str, list[int]],
         all_account_ids: list[int],
+        context_vars: dict[str, Any],
+        playbook_vars: dict[str, Any],
+        run_state: dict[str, Any],
         bot_identifier: Optional[str],
         hv_keywords: list[str],
         exclusive_lock: bool,
@@ -1519,12 +2339,18 @@ class PlaybookExecutor:
         abort_event: asyncio.Event,
         db_factory,
     ) -> dict[str, Any]:
-        step_id = str(step.get("id") or f"wait_{step_index}")
+        step_id = str(step_path or step.get("id") or f"wait_{step_index}")
+        db_step_id = _format_step_id(step_id)
         mode = step.get("mode", "fixed")
         duration = float(step.get("duration_seconds") or 0.0)
         poll_interval = float(step.get("poll_interval_seconds") or 15.0)
         observer_role = step.get("observer_role")
-        keywords = list(step.get("keywords") or [])
+        db_role_name = _format_role_name(observer_role)
+        raw_keywords = list(step.get("keywords") or [])
+        cursor_mode = str(step.get("cursor_mode") or "latest")
+        ignore_replies_to_others = bool(step.get("ignore_replies_to_others", False))
+        early_exit_require_ownership = bool(step.get("early_exit_require_ownership", False))
+        on_timeout = str(step.get("on_timeout") or "continue")
         start_ts = time.time()
 
         observer_account_id: Optional[int] = None
@@ -1539,8 +2365,8 @@ class PlaybookExecutor:
             run_id=run_id,
             execution_token=execution_token,
             values={
-                "status": PlaybookRunStatus.WAITING,
-                "heartbeat_at": datetime.now(timezone.utc),
+                "status": PlaybookRunStatus.WAITING if phase == "main" else PlaybookRunStatus.CLEANING,
+                "heartbeat_at": self._now_wall(),
             },
         )
         if not waiting_ok:
@@ -1550,19 +2376,25 @@ class PlaybookExecutor:
             step_row = PlaybookRunStep(
                 run_id=run_id,
                 step_index=step_index,
-                step_id=step_id,
+                step_id=db_step_id,
                 step_type="wait",
                 phase=phase,
-                role_name=observer_role,
+                role_name=db_role_name,
                 account_id=observer_account_id,
                 status=PlaybookStepStatus.RUNNING,
-                started_at=datetime.now(timezone.utc),
+                started_at=self._now_wall(),
             )
             db.add(step_row)
             await db.commit()
             step_row_id = step_row.id
 
-        async def _finish_wait_step(status_val: str, err: Optional[str] = None, reply: Optional[str] = None, reply_id: Optional[int] = None):
+        async def _finish_wait_step(
+            status_val: str,
+            err: Optional[str] = None,
+            reply: Optional[str] = None,
+            reply_id: Optional[int] = None,
+            ext_vars: Optional[dict[str, Any]] = None,
+        ):
             async with db_factory() as db:
                 row = await db.get(PlaybookRunStep, step_row_id)
                 if row:
@@ -1573,8 +2405,10 @@ class PlaybookExecutor:
                         row.bot_reply_text = reply
                     if reply_id is not None:
                         row.bot_reply_msg_id = reply_id
+                    if ext_vars:
+                        row.extracted_vars_json = json.dumps(ext_vars, ensure_ascii=False)
                     row.duration_ms = (time.time() - start_ts) * 1000
-                    row.completed_at = datetime.now(timezone.utc)
+                    row.completed_at = self._now_wall()
                 await db.commit()
 
         if mode == "fixed":
@@ -1620,6 +2454,58 @@ class PlaybookExecutor:
                     return {"status": "cancelled", "error": check_err}
                 return {"status": "failed", "error": check_err}
 
+            # 渲染归属词 / 当前轮内容匹配词 / 关键词模板
+            try:
+                rendered_ownership: Optional[str] = None
+                raw_ownership = step.get("ownership_match")
+                if isinstance(raw_ownership, str) and raw_ownership.strip():
+                    rendered_ownership = render_template(
+                        raw_ownership,
+                        ctx=context_vars,
+                        account=account,
+                        vars_map=playbook_vars,
+                        normalize_dot_prefix=False,
+                    )
+                    if not rendered_ownership.strip():
+                        rendered_ownership = None
+
+                rendered_match_contains: Optional[str] = None
+                raw_mc = step.get("match_contains")
+                if isinstance(raw_mc, str) and raw_mc.strip():
+                    rendered_match_contains = render_template(
+                        raw_mc,
+                        ctx=context_vars,
+                        account=account,
+                        vars_map=playbook_vars,
+                        normalize_dot_prefix=False,
+                    )
+
+                rendered_keywords: list[str] = []
+                for kw in raw_keywords:
+                    kw_s = str(kw)
+                    if "{{" in kw_s:
+                        kw_s = render_template(
+                            kw_s,
+                            ctx=context_vars,
+                            account=account,
+                            vars_map=playbook_vars,
+                            normalize_dot_prefix=False,
+                        )
+                    if kw_s.strip():
+                        rendered_keywords.append(kw_s)
+            except TemplateRenderError as exc:
+                err_txt = f"等待步骤 {step_id} 模板渲染失败: {exc}"
+                await _finish_wait_step(PlaybookStepStatus.FAILED, err_txt)
+                return {"status": "failed", "error": err_txt}
+
+            # CR-06：cursor_mode="latest" 强制传 None 保旧语义；"continue" 传首发/上次推进的 cursor_msg_id（兜底 min(own_sent_msg_ids)）
+            if cursor_mode == "continue":
+                effective_after_id = run_state.get("cursor_msg_id")
+                if effective_after_id is None and run_state.get("own_sent_msg_ids"):
+                    effective_after_id = min(run_state["own_sent_msg_ids"])
+            else:
+                effective_after_id = None
+
             try:
                 async with self._linked_stop_event(
                     cancel_event, abort_event, redis_lock_lost, self._stop_event
@@ -1628,11 +2514,26 @@ class PlaybookExecutor:
                         account,
                         group,
                         bot_identifier=bot_identifier,
-                        keywords=keywords,
+                        keywords=rendered_keywords,
                         human_verify_keywords=hv_keywords,
                         duration_seconds=duration,
                         poll_interval_seconds=poll_interval,
                         stop_event=linked_stop,
+                        after_message_id=effective_after_id,
+                        exclude_message_ids=set(run_state.get("consumed_bot_msg_ids") or set()),
+                        own_sent_msg_ids=set(run_state.get("own_sent_msg_ids") or set()),
+                        own_sent_msg_accounts=dict(run_state.get("own_sent_msg_accounts") or {}),
+                        own_account_names=dict(run_state.get("own_account_names") or {}),
+                        ignore_replies_to_others=ignore_replies_to_others,
+                        ownership_match=rendered_ownership,
+                        early_exit_require_ownership=early_exit_require_ownership,
+                        match_contains=rendered_match_contains,
+                        extract_vars=step.get("extract_vars") or None,
+                        required_vars=step.get("required_vars") or None,
+                        failure_keywords=step.get("failure_keywords") or None,
+                        early_exit_keywords=step.get("early_exit_keywords") or None,
+                        early_exit_exclude_keywords=step.get("early_exit_exclude_keywords") or None,
+                        on_timeout=on_timeout,
                     )
             except asyncio.CancelledError:
                 await _finish_wait_step(PlaybookStepStatus.FAILED, "等待观察被取消")
@@ -1643,14 +2544,51 @@ class PlaybookExecutor:
                 return {"status": "failed", "error": err_txt}
 
             is_human_verify = wait_res.status == "human_verify"
+            published_vars: dict[str, Any] = {}
+
+            # CR-06：仅实际命中有效消息（success / early_exit）后推进游标，超时不推进
+            if wait_res.status in ("success", "early_exit"):
+                if isinstance(wait_res.bot_reply_msg_id, int) and wait_res.bot_reply_msg_id > 0:
+                    run_state["consumed_bot_msg_ids"].add(wait_res.bot_reply_msg_id)
+                    run_state["cursor_msg_id"] = max(
+                        int(run_state.get("cursor_msg_id") or 0),
+                        wait_res.bot_reply_msg_id,
+                    )
+                if wait_res.status == "success":
+                    if wait_res.extracted_vars:
+                        context_vars.update(wait_res.extracted_vars)
+                        published_vars = dict(wait_res.extracted_vars)
+                    sw_name = step.get("start_window_name")
+                    sw_secs = step.get("start_window_seconds")
+                    if sw_name and sw_secs is not None:
+                        self._start_window(
+                            run_state,
+                            str(sw_name).strip(),
+                            float(sw_secs),
+                            msg_date=getattr(wait_res, "bot_reply_date", None),
+                        )
+                elif wait_res.status == "early_exit":
+                    early_var = str(step.get("early_exit_var") or "ended_early_reason").strip()
+                    early_val = (
+                        wait_res.bot_reply_text
+                        or ",".join(wait_res.matched_keywords or ["early_exit"])
+                    )
+                    context_vars[early_var] = early_val
+                    published_vars = {early_var: early_val}
+
             paused_task_ids: list[int] = []
             if is_human_verify:
+                # CR-CODE-02：精确停用实际触发反挂机的己方账号（而非一律停观察者账号）
+                hv_account_id = getattr(wait_res, "human_verify_account_id", None) or account.id
+                hv_err_msg = wait_res.error or "剧本等待观察期间命中反挂机验证关键词"
+                if hv_account_id != account.id:
+                    hv_err_msg = f"{hv_err_msg}（已停用触发账号 ID={hv_account_id}）"
                 async with db_factory() as peek_db:
                     pb_set_ids = list(
                         (
                             await peek_db.execute(
                                 select(TaskSetAccount.task_set_id).where(
-                                    TaskSetAccount.account_id == account.id
+                                    TaskSetAccount.account_id == hv_account_id
                                 )
                             )
                         ).scalars().all()
@@ -1659,14 +2597,14 @@ class PlaybookExecutor:
                         (
                             await peek_db.execute(
                                 select(Task.id).where(
-                                    Task.account_id == account.id,
+                                    Task.account_id == hv_account_id,
                                     Task.account_selector_json.is_(None),
                                 )
                             )
                         ).scalars().all()
                     )
                 async with three_level_serial_guard(
-                    account_ids=[account.id],
+                    account_ids=[hv_account_id],
                     task_set_ids=pb_set_ids,
                     task_ids=pb_single_ids,
                 ):
@@ -1674,15 +2612,16 @@ class PlaybookExecutor:
                         row = await db.get(PlaybookRunStep, step_row_id)
                         if row:
                             row.status = PlaybookStepStatus.HUMAN_PAUSED
-                            row.error_message = wait_res.error
+                            row.account_id = hv_account_id
+                            row.error_message = hv_err_msg
                             row.bot_reply_text = wait_res.bot_reply_text
                             row.bot_reply_msg_id = wait_res.bot_reply_msg_id
                             row.duration_ms = wait_res.execution_time_ms or (time.time() - start_ts) * 1000
-                            row.completed_at = datetime.now(timezone.utc)
+                            row.completed_at = self._now_wall()
                         paused_task_ids = await AccountService.deactivate_for_human_verify(
                             db,
-                            account.id,
-                            reason=wait_res.error or "剧本等待观察期间命中反挂机验证关键词",
+                            hv_account_id,
+                            reason=hv_err_msg,
                             _locks_already_held=True,
                         )
                         await db.execute(
@@ -1693,10 +2632,8 @@ class PlaybookExecutor:
                             )
                             .values(
                                 status=PlaybookRunStatus.HUMAN_PAUSED,
-                                completed_at=datetime.now(timezone.utc),
-                                error_message=(
-                                    wait_res.error or "等待观察期间命中反挂机验证关键词"
-                                )[:4000],
+                                completed_at=self._now_wall(),
+                                error_message=hv_err_msg[:4000],
                             )
                         )
                         await db.commit()
@@ -1704,7 +2641,7 @@ class PlaybookExecutor:
                 async with db_factory() as db:
                     row = await db.get(PlaybookRunStep, step_row_id)
                     if row:
-                        if wait_res.status == "success":
+                        if wait_res.status in ("success", "early_exit"):
                             row.status = PlaybookStepStatus.SUCCESS
                         elif wait_res.status == "failure":
                             row.status = PlaybookStepStatus.FAILED
@@ -1714,10 +2651,28 @@ class PlaybookExecutor:
                             row.error_message = "等待被中止或锁已丢失"
                         else:
                             row.status = PlaybookStepStatus.TIMEOUT
+                            if wait_res.error:
+                                row.error_message = wait_res.error
                         row.bot_reply_text = wait_res.bot_reply_text
                         row.bot_reply_msg_id = wait_res.bot_reply_msg_id
+                        if published_vars:
+                            row.extracted_vars_json = json.dumps(published_vars, ensure_ascii=False)
                         row.duration_ms = wait_res.execution_time_ms or (time.time() - start_ts) * 1000
-                        row.completed_at = datetime.now(timezone.utc)
+                        row.completed_at = self._now_wall()
+
+                    if published_vars:
+                        await db.execute(
+                            update(PlaybookRun)
+                            .where(
+                                PlaybookRun.id == run_id,
+                                PlaybookRun.execution_token == execution_token,
+                                PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
+                            )
+                            .values(
+                                context_vars_json=json.dumps(context_vars, ensure_ascii=False),
+                                heartbeat_at=self._now_wall(),
+                            )
+                        )
                     await db.commit()
 
             if paused_task_ids:
@@ -1737,7 +2692,280 @@ class PlaybookExecutor:
                 return {"status": "lock_lost", "error": "等待期间互斥锁或发送锁已失效"}
             if wait_res.status == "failure":
                 return {"status": "failed", "error": wait_res.error or "观察步骤通信失败"}
+            if wait_res.status == "timeout" and (on_timeout == "fail" or not wait_res.success):
+                return {"status": "failed", "error": wait_res.error or f"等待步骤 {step_id} 超时"}
             return {"status": "completed", "error": None}
+
+    async def _execute_map_var_step(
+        self,
+        *,
+        step: dict[str, Any],
+        step_index: int,
+        step_path: str,
+        phase: str,
+        run_id: int,
+        execution_token: str,
+        context_vars: dict[str, Any],
+        playbook_vars: dict[str, Any],
+        db_factory,
+    ) -> dict[str, Any]:
+        """纯本地预设动作/常量映射（输出严格仅允许 {{vars.*}}，绝不执行 Bot 原文）。"""
+        step_id = str(step_path or step.get("id") or f"map_{step_index}")
+        db_step_id = _format_step_id(step_id)
+        start_ts = time.time()
+        source_var = str(step.get("source_var") or "").strip()
+        target_var = str(step.get("target_var") or "").strip()
+        rules = list(step.get("rules") or [])
+        default_value = step.get("default_value")
+        on_unmatched = str(step.get("on_unmatched") or "use_default")
+
+        found, raw_val = _resolve_var_ref(
+            source_var, context_vars=context_vars, playbook_vars=playbook_vars
+        )
+        src_text = "" if (not found or raw_val is None) else str(raw_val)
+
+        matched_raw_output: Optional[str] = None
+        for rule in rules:
+            m_type = str(rule.get("match_type") or "contains")
+            patterns = list(rule.get("patterns") or [])
+            hit = False
+            for pat in patterns:
+                pat_s = str(pat)
+                if m_type == "equals":
+                    hit = src_text == pat_s
+                elif m_type == "regex":
+                    try:
+                        hit = re.search(pat_s, src_text) is not None
+                    except re.error:
+                        hit = False
+                else:
+                    hit = pat_s in src_text
+                if hit:
+                    break
+            if hit:
+                matched_raw_output = str(rule.get("value") or "")
+                break
+
+        used_default = False
+        if matched_raw_output is None:
+            if on_unmatched == "skip":
+                await self._record_skipped_step(
+                    db_factory,
+                    run_id=run_id,
+                    step_index=step_index,
+                    step_id=step_id,
+                    step_type="map_var",
+                    phase=phase,
+                    reason=f"源值 '{src_text[:100]}' 未命中规则，已跳过",
+                )
+                return {"status": "completed", "error": None}
+            if on_unmatched == "fail" or default_value is None:
+                err_txt = f"步骤 {step_id}: 源变量 {source_var} 值 '{src_text[:100]}' 未命中任何映射规则"
+                now = self._now_wall()
+                async with db_factory() as db:
+                    db.add(
+                        PlaybookRunStep(
+                            run_id=run_id,
+                            step_index=step_index,
+                            step_id=db_step_id,
+                            step_type="map_var",
+                            phase=phase,
+                            bot_reply_text=src_text[:2000] if src_text else None,
+                            status=PlaybookStepStatus.FAILED,
+                            error_message=err_txt,
+                            duration_ms=(time.time() - start_ts) * 1000,
+                            started_at=now,
+                            completed_at=now,
+                        )
+                    )
+                    await db.commit()
+                return {"status": "failed", "error": err_txt}
+            matched_raw_output = str(default_value)
+            used_default = True
+
+        # 严格仅传 vars_map（ctx={}, account=None），物理杜绝执行 Bot 原文
+        try:
+            mapped_value = render_template(
+                matched_raw_output,
+                ctx={},
+                account=None,
+                vars_map=playbook_vars,
+                normalize_dot_prefix=False,
+            )
+        except TemplateRenderError as exc:
+            err_txt = f"步骤 {step_id} 映射输出渲染失败: {exc}"
+            now = self._now_wall()
+            async with db_factory() as db:
+                db.add(
+                    PlaybookRunStep(
+                        run_id=run_id,
+                        step_index=step_index,
+                        step_id=db_step_id,
+                        step_type="map_var",
+                        phase=phase,
+                        status=PlaybookStepStatus.FAILED,
+                        error_message=err_txt,
+                        duration_ms=(time.time() - start_ts) * 1000,
+                        started_at=now,
+                        completed_at=now,
+                    )
+                )
+                await db.commit()
+            return {"status": "failed", "error": err_txt}
+
+        context_vars[target_var] = mapped_value
+        extracted_map = {target_var: mapped_value}
+        now = self._now_wall()
+        async with db_factory() as db:
+            db.add(
+                PlaybookRunStep(
+                    run_id=run_id,
+                    step_index=step_index,
+                    step_id=db_step_id,
+                    step_type="map_var",
+                    phase=phase,
+                    rendered_command=(
+                        f"default:{mapped_value}" if used_default else mapped_value
+                    ),
+                    bot_reply_text=src_text[:2000] if src_text else None,
+                    extracted_vars_json=json.dumps(extracted_map, ensure_ascii=False),
+                    status=PlaybookStepStatus.SUCCESS,
+                    duration_ms=(time.time() - start_ts) * 1000,
+                    started_at=now,
+                    completed_at=now,
+                )
+            )
+            await db.execute(
+                update(PlaybookRun)
+                .where(
+                    PlaybookRun.id == run_id,
+                    PlaybookRun.execution_token == execution_token,
+                    PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
+                )
+                .values(
+                    context_vars_json=json.dumps(context_vars, ensure_ascii=False),
+                    heartbeat_at=now,
+                )
+            )
+            await db.commit()
+        return {"status": "completed", "error": None}
+
+    async def _execute_loop_step(
+        self,
+        *,
+        step: dict[str, Any],
+        step_index: int,
+        step_path: str,
+        phase: str,
+        run_id: int,
+        owner_user_id: int,
+        execution_token: str,
+        group: Group,
+        resolved_roles: dict[str, list[int]],
+        all_account_ids: list[int],
+        context_vars: dict[str, Any],
+        playbook_vars: dict[str, Any],
+        run_state: dict[str, Any],
+        bot_identifier: Optional[str],
+        hv_keywords: list[str],
+        normalize_dot_prefix: bool,
+        exclusive_lock: bool,
+        lock_token: Optional[str],
+        cancel_event: asyncio.Event,
+        abort_event: asyncio.Event,
+        db_factory,
+    ) -> dict[str, Any]:
+        iterations = _resolve_loop_iterations_runtime(step, playbook_vars)
+        start_index = int(step.get("start_index", 1))
+        index_var = str(step.get("index_var") or "loop_index")
+        reset_vars = list(step.get("reset_vars") or [])
+        reset_windows = list(step.get("reset_windows") or [])
+        break_when = step.get("break_when")
+        sub_steps = list(step.get("steps") or [])
+
+        for offset in range(iterations):
+            if cancel_event.is_set() or self._stop_event.is_set():
+                return {"status": "cancelled", "error": "运行已取消"}
+            if abort_event.is_set():
+                return {"status": "lock_lost", "error": "互斥锁或租约已失效"}
+
+            iter_val = start_index + offset
+            iter_prefix = f"{step_path}[{iter_val}]"
+
+            # 轮首检查提前结束条件
+            if break_when is not None and _evaluate_condition(
+                break_when, context_vars=context_vars, playbook_vars=playbook_vars
+            ):
+                await self._record_skipped_step(
+                    db_factory,
+                    run_id=run_id,
+                    step_index=step_index,
+                    step_id=f"{iter_prefix}/__break__",
+                    step_type="loop",
+                    phase=phase,
+                    reason="满足提前结束条件，跳出循环",
+                )
+                return {"status": "completed", "error": None}
+
+            # 清理上轮脏变量与上轮截止窗，写入本轮循环索引
+            for rv in reset_vars:
+                context_vars.pop(str(rv), None)
+            for rw in reset_windows:
+                (run_state.get("window_deadlines") or {}).pop(str(rw), None)
+            context_vars[index_var] = iter_val
+            await self._sync_context_vars(
+                db_factory,
+                run_id=run_id,
+                execution_token=execution_token,
+                context_vars=context_vars,
+            )
+
+            sub_res = await self._run_step_list(
+                steps=sub_steps,
+                phase=phase,
+                run_id=run_id,
+                owner_user_id=owner_user_id,
+                execution_token=execution_token,
+                group=group,
+                resolved_roles=resolved_roles,
+                all_account_ids=all_account_ids,
+                context_vars=context_vars,
+                playbook_vars=playbook_vars,
+                run_state=run_state,
+                bot_identifier=bot_identifier,
+                hv_keywords=hv_keywords,
+                normalize_dot_prefix=normalize_dot_prefix,
+                exclusive_lock=exclusive_lock,
+                lock_token=lock_token,
+                cancel_event=cancel_event,
+                abort_event=abort_event,
+                db_factory=db_factory,
+                path_prefix=iter_prefix,
+                loop_break_when=break_when,
+            )
+
+            if sub_res["status"] in ("human_paused", "cancelled", "lock_lost", "failed"):
+                return sub_res
+
+            # 若轮内子步骤触发 break_when（被提前截断或本轮结束已满足 break_when），产出明确 __break__ 轨迹并跳出
+            if sub_res.get("broke_early") or (
+                break_when is not None
+                and _evaluate_condition(
+                    break_when, context_vars=context_vars, playbook_vars=playbook_vars
+                )
+            ):
+                await self._record_skipped_step(
+                    db_factory,
+                    run_id=run_id,
+                    step_index=step_index,
+                    step_id=f"{iter_prefix}/__break__",
+                    step_type="loop",
+                    phase=phase,
+                    reason="满足提前结束条件，跳出循环",
+                )
+                return {"status": "completed", "error": None}
+
+        return {"status": "completed", "error": None}
 
 
 playbook_executor = PlaybookExecutor()

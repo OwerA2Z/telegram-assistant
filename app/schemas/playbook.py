@@ -5,10 +5,43 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.task import AccountSelectorSchema, _validate_hhmm
 
+ConditionOp = Literal[
+    "eq",
+    "ne",
+    "in",
+    "not_in",
+    "contains",
+    "not_contains",
+    "regex",
+    "exists",
+    "not_exists",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+]
+
 
 class PlaybookRoleConfig(BaseModel):
     selector: AccountSelectorSchema
     min_count: int = Field(default=1, ge=1)
+
+
+class StepConditionSchema(BaseModel):
+    var: Optional[str] = None
+    op: Optional[ConditionOp] = None
+    value: Optional[Any] = None
+    all: Optional[list["StepConditionSchema"]] = None
+    any: Optional[list["StepConditionSchema"]] = None
+
+
+StepConditionSchema.model_rebuild()
+
+
+class MapVarRuleSchema(BaseModel):
+    match_type: Literal["contains", "equals", "regex"] = "contains"
+    patterns: list[str] = Field(min_length=1)
+    value: str = Field(min_length=1, max_length=200)
 
 
 class WaitReplyConfig(BaseModel):
@@ -20,31 +53,87 @@ class WaitReplyConfig(BaseModel):
     failure_keywords: list[str] = Field(default_factory=list)
     human_verify_keywords: Optional[list[str]] = None
     match_contains: Optional[str] = None
+    reply_match_mode: Literal["any", "direct_only", "direct_or_mention"] = "any"
+    ownership_match: Optional[str] = None
+    allow_broadcast_keywords: list[str] = Field(default_factory=list)
+    keep_reply_for_wait: bool = False
 
 
 class PlaybookStepSchema(BaseModel):
     id: str = Field(min_length=1, max_length=100)
-    type: Literal["send_command", "wait"]
-    # send_command fields
+    type: Literal["send_command", "wait", "map_var", "loop"]
+    when: Optional[StepConditionSchema] = None
+    on_error: Literal["abort", "continue"] = "abort"
+
+    # send_command fields（CR-01/04/05：目标四选一互斥，取消 "all" 保留字）
     target_role: Optional[str] = None
+    target_roles: Optional[list[str]] = None
+    target_scope: Optional[Literal["all_roles"]] = None
+    target_group: Optional[str] = None
     execution_mode: Literal["single", "sequential"] = "single"
     command: Optional[str] = None
     delay_between_members: Optional[list[float]] = None
     wait_reply: Optional[WaitReplyConfig] = None
     min_success: Optional[int] = Field(default=None, ge=1)
-    on_error: Literal["abort", "continue"] = "abort"
-    # wait fields
+    require_all_targets: bool = False
+    save_success_accounts_to: Optional[str] = None
+    append_success_accounts_to: Optional[str] = None
+
+    # 通用公告时间窗起算与批次截止约束（CR-05）
+    start_window_name: Optional[str] = None
+    start_window_seconds: Optional[float] = Field(default=None, gt=0, le=3600)
+    start_window_when: Optional[StepConditionSchema] = None
+    deadline_window: Optional[str] = None
+    batch_timeout_seconds: Optional[float] = Field(default=None, gt=0, le=3600)
+    on_deadline_exceeded: Literal["fail", "skip_remaining"] = "fail"
+
+    # wait fields（CR-01/02/05：默认严格保持旧行为 cursor_mode="latest" / ignore_replies_to_others=False / on_timeout="continue"）
     mode: Literal["fixed", "bot_keyword_or_timeout"] = "fixed"
     duration_seconds: float = Field(default=5.0, ge=0, le=86400)
     observer_role: Optional[str] = None
     poll_interval_seconds: float = Field(default=15.0, ge=0.1, le=300)
     keywords: list[str] = Field(default_factory=list)
+    cursor_mode: Literal["latest", "continue"] = "latest"
+    ignore_replies_to_others: bool = False
+    ownership_match: Optional[str] = None
+    early_exit_require_ownership: bool = False
+    match_contains: Optional[str] = None
+    extract_vars: dict[str, str] = Field(default_factory=dict)
+    required_vars: list[str] = Field(default_factory=list)
+    failure_keywords: list[str] = Field(default_factory=list)
+    early_exit_keywords: list[str] = Field(default_factory=list)
+    early_exit_exclude_keywords: list[str] = Field(default_factory=list)
+    early_exit_var: Optional[str] = None
+    on_timeout: Literal["continue", "fail"] = "continue"
+
+    # map_var fields
+    source_var: Optional[str] = None
+    target_var: Optional[str] = None
+    rules: list[MapVarRuleSchema] = Field(default_factory=list)
+    default_value: Optional[str] = None
+    on_unmatched: Literal["use_default", "fail", "skip"] = "use_default"
+
+    # loop fields
+    max_iterations: int = Field(default=1, ge=1)
+    iterations_var: Optional[str] = None
+    index_var: str = Field(default="loop_index", min_length=1, max_length=60)
+    start_index: int = Field(default=1, ge=0, le=1000)
+    reset_vars: list[str] = Field(default_factory=list)
+    reset_windows: list[str] = Field(default_factory=list)
+    break_when: Optional[StepConditionSchema] = None
+    steps: list["PlaybookStepSchema"] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def check_id_not_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("步骤 id 不能为空白字符串")
+        return cleaned
 
     @model_validator(mode="after")
     def validate_step_fields(self) -> "PlaybookStepSchema":
         if self.type == "send_command":
-            if not self.target_role:
-                raise ValueError(f"步骤 {self.id}: send_command 必须指定 target_role")
             if not self.command or not self.command.strip():
                 raise ValueError(f"步骤 {self.id}: send_command 必须指定 command")
             if self.delay_between_members is not None:
@@ -56,6 +145,23 @@ class PlaybookStepSchema(BaseModel):
             if self.mode == "bot_keyword_or_timeout" and not self.observer_role:
                 raise ValueError(f"步骤 {self.id}: bot_keyword_or_timeout 模式必须指定 observer_role")
         return self
+
+
+PlaybookStepSchema.model_rebuild()
+
+
+class PlaybookCapacityCheck(BaseModel):
+    estimated_peak_group_messages: Optional[int] = None
+    estimated_peak_account_messages: Optional[int] = None
+    group_rate_limit: int
+    global_rate_limit: int
+    account_rate_limit: int
+    rate_window_seconds: int
+    count_unknown_roles: list[str] = Field(default_factory=list)
+    is_sufficient: bool = True
+    suggested_min_group_limit: Optional[int] = None
+    suggested_min_global_limit: Optional[int] = None
+    warning: Optional[str] = None
 
 
 class PlaybookCreate(BaseModel):
@@ -152,6 +258,7 @@ class PlaybookOut(BaseModel):
     roles: dict[str, Any] = Field(default_factory=dict)
     steps: list[dict[str, Any]] = Field(default_factory=list)
     on_failure_steps: list[dict[str, Any]] = Field(default_factory=list)
+    capacity_check: Optional[PlaybookCapacityCheck] = None
     last_run_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -211,6 +318,7 @@ class PlaybookRunListResponse(BaseModel):
 
 class PlaybookRunNowRequest(BaseModel):
     vars: Optional[dict[str, Any]] = None
+    ignore_rate_limit_check: bool = False
 
 
 class TestRegexRequest(BaseModel):

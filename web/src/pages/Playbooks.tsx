@@ -3,6 +3,7 @@ import {
   Alert,
   Button,
   Card,
+  Checkbox,
   Descriptions,
   Drawer,
   Form,
@@ -10,6 +11,7 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Segmented,
   Select,
   Space,
   Switch,
@@ -17,22 +19,24 @@ import {
   Tabs,
   Tag,
   Timeline,
+  Tooltip,
   Typography,
   message,
 } from "antd";
 import {
-  ArrowDownOutlined,
-  ArrowUpOutlined,
   CodeOutlined,
+  DeleteOutlined,
   DownloadOutlined,
   HistoryOutlined,
   PlayCircleOutlined,
   PlusOutlined,
   StopOutlined,
   UploadOutlined,
+  WarningOutlined,
 } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
+import type { ApiBusinessError } from "../api/client";
 import {
   cancelPlaybookRun,
   createPlaybook,
@@ -46,6 +50,7 @@ import {
   testPlaybookRegex,
   updatePlaybook,
   type Playbook,
+  type PlaybookCapacityCheck,
   type PlaybookRoleConfig,
   type PlaybookRun,
   type PlaybookStep,
@@ -58,6 +63,10 @@ import {
 } from "../api/commandSets";
 import { fetchGroups, type Group } from "../api/groups";
 import { fetchAccounts, type Account } from "../api/accounts";
+import {
+  PlaybookStepEditor,
+  checkStepsLossless,
+} from "../components/PlaybookStepEditor";
 
 type RoleRowForm = {
   role_name: string;
@@ -72,31 +81,34 @@ type RoleRowForm = {
   min_count: number;
 };
 
-type StepRowForm = {
-  id: string;
-  type: "send_command" | "wait";
-  target_role?: string;
-  execution_mode?: "single" | "sequential";
-  command?: string;
-  delay_min?: number;
-  delay_max?: number;
-  min_success?: number;
-  on_error?: "abort" | "continue";
-  enable_wait_reply?: boolean;
-  timeout_seconds?: number;
-  wait_reply_poll_interval_seconds?: number;
-  extract_vars_json?: string;
-  required_vars?: string[];
-  success_keywords?: string[];
-  failure_keywords?: string[];
-  wait_reply_human_verify_keywords?: string[];
-  match_contains?: string;
-  mode?: "fixed" | "bot_keyword_or_timeout";
-  duration_seconds?: number;
-  observer_role?: string;
-  poll_interval_seconds?: number;
-  keywords?: string[];
+type VarValueType = "string" | "number" | "boolean" | "null";
+
+type VarRowItem = {
+  key: string;
+  valueType: VarValueType;
+  value: string;
 };
+
+type RunVarRowItem = {
+  key: string;
+  valueType: VarValueType | "json";
+  value: string;
+  initialValue: string;
+  initialType: VarValueType | "json";
+  dirty: boolean;
+};
+
+const VAR_TYPE_OPTIONS: { label: string; value: VarValueType }[] = [
+  { label: "字符串", value: "string" },
+  { label: "数字", value: "number" },
+  { label: "布尔", value: "boolean" },
+  { label: "空值", value: "null" },
+];
+
+const RUN_VAR_TYPE_OPTIONS: { label: string; value: VarValueType | "json" }[] = [
+  ...VAR_TYPE_OPTIONS,
+  { label: "JSON", value: "json" },
+];
 
 const runStatusColor: Record<string, string> = {
   pending: "default",
@@ -119,85 +131,130 @@ const stepStatusColor: Record<string, string> = {
   skipped: "default",
 };
 
-function stepToFormRow(step: PlaybookStep): StepRowForm {
-  return {
-    id: step.id,
-    type: step.type,
-    target_role: step.target_role,
-    execution_mode: step.execution_mode ?? "single",
-    command: step.command,
-    delay_min: step.delay_between_members?.[0] ?? 0,
-    delay_max: step.delay_between_members?.[1] ?? 0,
-    min_success: step.min_success ?? undefined,
-    on_error: step.on_error ?? "abort",
-    enable_wait_reply: Boolean(step.wait_reply),
-    timeout_seconds: step.wait_reply?.timeout_seconds ?? 15,
-    wait_reply_poll_interval_seconds: step.wait_reply?.poll_interval_seconds ?? 1,
-    extract_vars_json: step.wait_reply?.extract_vars
-      ? JSON.stringify(step.wait_reply.extract_vars, null, 2)
-      : "{}",
-    required_vars: step.wait_reply?.required_vars ?? [],
-    success_keywords: step.wait_reply?.success_keywords ?? [],
-    failure_keywords: step.wait_reply?.failure_keywords ?? [],
-    wait_reply_human_verify_keywords: step.wait_reply?.human_verify_keywords ?? undefined,
-    match_contains: step.wait_reply?.match_contains ?? "",
-    mode: step.mode ?? "fixed",
-    duration_seconds: step.duration_seconds ?? 30,
-    observer_role: step.observer_role ?? undefined,
-    poll_interval_seconds: step.poll_interval_seconds ?? 15,
-    keywords: step.keywords ?? [],
-  };
+function canVarsBeRows(vars: Record<string, unknown>): boolean {
+  return Object.values(vars).every(
+    (v) =>
+      v === null ||
+      typeof v === "string" ||
+      (typeof v === "number" && Number.isFinite(v)) ||
+      typeof v === "boolean"
+  );
 }
 
-function formRowToStep(row: StepRowForm): PlaybookStep {
-  if (row.type === "wait") {
-    return {
-      id: row.id.trim(),
-      type: "wait",
-      mode: row.mode ?? "fixed",
-      duration_seconds: Number(row.duration_seconds ?? 30),
-      observer_role: row.mode === "bot_keyword_or_timeout" ? row.observer_role : null,
-      poll_interval_seconds: Number(row.poll_interval_seconds ?? 15),
-      keywords: row.keywords ?? [],
-      on_error: row.on_error ?? "abort",
-    };
-  }
+function detectVarType(value: unknown): VarValueType | "json" {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "number" && Number.isFinite(value)) return "number";
+  if (typeof value === "string") return "string";
+  return "json";
+}
 
-  let wait_reply = null;
-  if (row.enable_wait_reply) {
-    let extractVars: Record<string, string> = {};
-    if (row.extract_vars_json?.trim()) {
-      extractVars = JSON.parse(row.extract_vars_json);
+function formatTypedVarValue(value: unknown, vtype: VarValueType | "json"): string {
+  if (vtype === "null") return "";
+  if (vtype === "boolean") return value ? "true" : "false";
+  if (vtype === "number") return String(value);
+  if (vtype === "string") return String(value ?? "");
+  return JSON.stringify(value);
+}
+
+function parseTypedVarValue(key: string, vtype: VarValueType | "json", raw: string): unknown {
+  if (vtype === "null") return null;
+  if (vtype === "boolean") {
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+    throw new Error(`变量 "${key}" 的布尔值必须为 true 或 false`);
+  }
+  if (vtype === "number") {
+    const trimmed = raw.trim();
+    if (trimmed === "") {
+      throw new Error(`变量 "${key}" 的数字值不能为空`);
     }
-    wait_reply = {
-      timeout_seconds: Number(row.timeout_seconds ?? 15),
-      poll_interval_seconds: Number(row.wait_reply_poll_interval_seconds ?? 1),
-      extract_vars: extractVars,
-      required_vars: row.required_vars ?? [],
-      success_keywords: row.success_keywords ?? [],
-      failure_keywords: row.failure_keywords ?? [],
-      human_verify_keywords:
-        row.wait_reply_human_verify_keywords && row.wait_reply_human_verify_keywords.length > 0
-          ? row.wait_reply_human_verify_keywords
-          : undefined,
-      match_contains: row.match_contains?.trim() || undefined,
-    };
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) {
+      throw new Error(`变量 "${key}" 的数字值 "${raw}" 无效`);
+    }
+    return num;
   }
+  if (vtype === "json") {
+    try {
+      return JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`变量 "${key}" 的 JSON 格式错误：${(err as Error).message}`);
+    }
+  }
+  return raw;
+}
 
-  const dMin = Number(row.delay_min ?? 0);
-  const dMax = Math.max(Number(row.delay_max ?? 0), dMin);
+function varsObjectToRows(vars: Record<string, unknown>): VarRowItem[] {
+  return Object.entries(vars).map(([key, value]) => {
+    const detected = detectVarType(value);
+    const valueType: VarValueType = detected === "json" ? "string" : detected;
+    return {
+      key,
+      valueType,
+      value: formatTypedVarValue(value, valueType),
+    };
+  });
+}
 
-  return {
-    id: row.id.trim(),
-    type: "send_command",
-    target_role: row.target_role?.trim(),
-    execution_mode: row.execution_mode ?? "single",
-    command: row.command ?? "",
-    delay_between_members: dMax > 0 ? [dMin, dMax] : null,
-    wait_reply,
-    min_success: row.min_success ? Number(row.min_success) : null,
-    on_error: row.on_error ?? "abort",
-  };
+function rowsToVarsObject(rows: VarRowItem[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const row of rows) {
+    const k = row.key.trim();
+    if (!k) continue;
+    out[k] = parseTypedVarValue(k, row.valueType, row.value);
+  }
+  return out;
+}
+
+function varsObjectToRunRows(
+  baseVars: Record<string, unknown>,
+  overrideVars?: Record<string, unknown>
+): RunVarRowItem[] {
+  const keys = Array.from(
+    new Set([...Object.keys(baseVars ?? {}), ...Object.keys(overrideVars ?? {})])
+  );
+  return keys.map((key) => {
+    const hasOverride =
+      overrideVars !== undefined && Object.prototype.hasOwnProperty.call(overrideVars, key);
+    const baseVal = baseVars?.[key];
+    const baseType = detectVarType(baseVal);
+    const initialValue = formatTypedVarValue(baseVal, baseType);
+    if (hasOverride) {
+      const ovVal = overrideVars[key];
+      const ovType = detectVarType(ovVal);
+      const ovStr = formatTypedVarValue(ovVal, ovType);
+      return {
+        key,
+        valueType: ovType,
+        value: ovStr,
+        initialValue,
+        initialType: baseType,
+        dirty: true,
+      };
+    }
+    return {
+      key,
+      valueType: baseType,
+      value: initialValue,
+      initialValue,
+      initialType: baseType,
+      dirty: false,
+    };
+  });
+}
+
+function buildDirtyRunVarsOverride(
+  rows: RunVarRowItem[]
+): Record<string, unknown> | undefined {
+  const out: Record<string, unknown> = {};
+  for (const row of rows) {
+    if (!row.dirty) continue;
+    const k = row.key.trim();
+    if (!k) continue;
+    out[k] = parseTypedVarValue(k, row.valueType, row.value);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export function Playbooks() {
@@ -205,6 +262,31 @@ export function Playbooks() {
   const [editOpen, setEditOpen] = useState(false);
   const [editRecord, setEditRecord] = useState<Playbook | null>(null);
   const [form] = Form.useForm();
+  const watchedRoles = Form.useWatch("roles_list", form) as RoleRowForm[] | undefined;
+
+  // 变量键值行 / JSON 双模编辑状态（独立于列表查询，绝不被后台轮询覆盖）
+  const [varsMode, setVarsMode] = useState<"form" | "json">("form");
+  const [varsRows, setVarsRows] = useState<VarRowItem[]>([]);
+  const [varsJsonText, setVarsJsonText] = useState("{}");
+  const [varsLockedReason, setVarsLockedReason] = useState<string | null>(null);
+
+  // 主步骤流 / 清理步骤：可视化表单与高级 JSON 双向无损状态
+  const [stepsMode, setStepsMode] = useState<"form" | "json">("form");
+  const [stepsValue, setStepsValue] = useState<PlaybookStep[]>([]);
+  const [stepsJsonText, setStepsJsonText] = useState("[]");
+  const [stepsLockedReason, setStepsLockedReason] = useState<string | null>(null);
+
+  const [cleanupMode, setCleanupMode] = useState<"form" | "json">("form");
+  const [cleanupValue, setCleanupValue] = useState<PlaybookStep[]>([]);
+  const [cleanupJsonText, setCleanupJsonText] = useState("[]");
+  const [cleanupLockedReason, setCleanupLockedReason] = useState<string | null>(null);
+
+  // 执行参数 & 容量告警确认弹窗（D6=B / D7=A；无损保留类型并仅提交明确修改的参数）
+  const [runModalRecord, setRunModalRecord] = useState<Playbook | null>(null);
+  const [runModalVars, setRunModalVars] = useState<RunVarRowItem[]>([]);
+  const [runModalCapacity, setRunModalCapacity] = useState<PlaybookCapacityCheck | null>(null);
+  const [runModalBlockedMsg, setRunModalBlockedMsg] = useState<string | null>(null);
+  const [forceIgnoreRateLimit, setForceIgnoreRateLimit] = useState(false);
 
   // 正则测试器弹窗
   const [regexOpen, setRegexOpen] = useState(false);
@@ -254,6 +336,9 @@ export function Playbooks() {
 
   const groups: Group[] = groupsData?.items ?? [];
   const allAccounts: Account[] = accountsData?.items ?? [];
+  const currentRoleNames: string[] = (watchedRoles ?? [])
+    .map((r) => (r?.role_name || "").trim())
+    .filter(Boolean);
 
   const createMut = useMutation({
     mutationFn: (payload: Record<string, unknown>) => createPlaybook(payload),
@@ -289,15 +374,46 @@ export function Playbooks() {
   });
 
   const runNowMut = useMutation({
-    mutationFn: (id: number) => runPlaybookNow(id),
-    onSuccess: (res, playbookId) => {
+    mutationFn: ({
+      record,
+      vars,
+      ignoreRateLimitCheck,
+    }: {
+      record: Playbook;
+      vars?: Record<string, unknown>;
+      ignoreRateLimitCheck?: boolean;
+    }) => runPlaybookNow(record.id, vars, ignoreRateLimitCheck),
+    onSuccess: (res, variables) => {
       message.success(`剧本已启动（Run #${res.run_id}）`);
-      setFilterPlaybookId(playbookId);
+      setRunModalRecord(null);
+      setRunModalBlockedMsg(null);
+      setForceIgnoreRateLimit(false);
+      setFilterPlaybookId(variables.record.id);
       setSelectedRunId(res.run_id);
       setRunsDrawerOpen(true);
       qc.invalidateQueries({ queryKey: ["playbook-runs"] });
     },
-    onError: (err: Error) => message.error(err.message || "启动剧本失败"),
+    onError: (err: ApiBusinessError, variables) => {
+      const respData = err.responseData as
+        | { rate_limit_blocked?: boolean; capacity_check?: PlaybookCapacityCheck }
+        | undefined;
+      if (respData?.rate_limit_blocked) {
+        // 后端实查 DB 后触发容量阻断 -> 打开/更新确认弹窗供人工显式勾选强制放行，并无损保留变量与改值标记
+        setRunModalRecord(variables.record);
+        setRunModalVars((prev) =>
+          runModalRecord?.id === variables.record.id && prev.length > 0
+            ? prev
+            : varsObjectToRunRows(variables.record.vars ?? {}, variables.vars)
+        );
+        setRunModalCapacity(
+          respData.capacity_check ?? variables.record.capacity_check ?? null
+        );
+        setRunModalBlockedMsg(err.message || "限流容量预检未通过");
+        setForceIgnoreRateLimit(false);
+        return;
+      }
+      message.error(err.message || "启动剧本失败");
+    },
   });
 
   const pauseMut = useMutation({
@@ -359,36 +475,44 @@ export function Playbooks() {
       cancel_queued_conflict_tasks: false,
       normalize_dot_prefix: true,
       human_verify_keywords: ["自证", "验证码", "举报机器人"],
-      vars_json: "{}",
       roles_list: [
         {
           role_name: "leader",
           mode: "by_tags",
           required_tags: ["大号"],
           exclude_tags: [],
+          only_active: true,
           only_idle: true,
           limit: 1,
           min_count: 1,
         },
       ],
-      steps_list: [
-        {
-          id: "step_1",
-          type: "send_command",
-          target_role: "leader",
-          execution_mode: "single",
-          command: "",
-          on_error: "abort",
-          enable_wait_reply: true,
-          timeout_seconds: 15,
-          extract_vars_json: "{}",
-          required_vars: [],
-          success_keywords: [],
-          failure_keywords: [],
-        },
-      ],
-      cleanup_steps_list: [],
     });
+    setVarsMode("form");
+    setVarsRows([]);
+    setVarsJsonText("{}");
+    setVarsLockedReason(null);
+
+    const defaultSteps: PlaybookStep[] = [
+      {
+        id: "step_1",
+        type: "send_command",
+        target_role: "leader",
+        execution_mode: "single",
+        command: "",
+        on_error: "abort",
+      },
+    ];
+    setStepsMode("form");
+    setStepsValue(defaultSteps);
+    setStepsJsonText(JSON.stringify(defaultSteps, null, 2));
+    setStepsLockedReason(null);
+
+    setCleanupMode("form");
+    setCleanupValue([]);
+    setCleanupJsonText("[]");
+    setCleanupLockedReason(null);
+
     setEditOpen(true);
   };
 
@@ -424,17 +548,127 @@ export function Playbooks() {
       cancel_queued_conflict_tasks: record.cancel_queued_conflict_tasks,
       normalize_dot_prefix: record.normalize_dot_prefix,
       human_verify_keywords: record.human_verify_keywords ?? ["自证", "验证码", "举报机器人"],
-      vars_json: JSON.stringify(record.vars ?? {}, null, 2),
       roles_list: rolesList,
-      steps_list: (record.steps ?? []).map(stepToFormRow),
-      cleanup_steps_list: (record.on_failure_steps ?? []).map(stepToFormRow),
     });
+
+    const recVars = record.vars ?? {};
+    setVarsJsonText(JSON.stringify(recVars, null, 2));
+    if (canVarsBeRows(recVars)) {
+      setVarsRows(varsObjectToRows(recVars));
+      setVarsMode("form");
+      setVarsLockedReason(null);
+    } else {
+      setVarsRows([]);
+      setVarsMode("json");
+      setVarsLockedReason("变量包含嵌套对象或数组，已自动锁定 JSON 模式以保持无损");
+    }
+
+    // 严格按后端原始步骤回显，不做任何旧默认语义改写；不可无损时自动锁定 JSON 模式
+    const rawSteps = (record.steps ?? []) as PlaybookStep[];
+    const stepLossless = checkStepsLossless(rawSteps);
+    setStepsJsonText(JSON.stringify(rawSteps, null, 2));
+    if (stepLossless.ok) {
+      setStepsValue(JSON.parse(JSON.stringify(rawSteps)));
+      setStepsMode("form");
+      setStepsLockedReason(null);
+    } else {
+      setStepsValue([]);
+      setStepsMode("json");
+      setStepsLockedReason(stepLossless.reason ?? "包含高级配置，已锁定高级 JSON 模式");
+    }
+
+    const rawCleanup = (record.on_failure_steps ?? []) as PlaybookStep[];
+    const cleanupLossless = checkStepsLossless(rawCleanup);
+    setCleanupJsonText(JSON.stringify(rawCleanup, null, 2));
+    if (cleanupLossless.ok) {
+      setCleanupValue(JSON.parse(JSON.stringify(rawCleanup)));
+      setCleanupMode("form");
+      setCleanupLockedReason(null);
+    } else {
+      setCleanupValue([]);
+      setCleanupMode("json");
+      setCleanupLockedReason(cleanupLossless.reason ?? "包含高级配置，已锁定高级 JSON 模式");
+    }
+
     setEditOpen(true);
+  };
+
+  const handleSwitchVarsMode = (nextMode: "form" | "json") => {
+    if (nextMode === varsMode) return;
+    if (nextMode === "json") {
+      try {
+        setVarsJsonText(JSON.stringify(rowsToVarsObject(varsRows), null, 2));
+        setVarsMode("json");
+      } catch (err) {
+        message.error((err as Error).message);
+      }
+    } else {
+      try {
+        const parsed = JSON.parse(varsJsonText || "{}");
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          message.error("变量 JSON 必须为对象格式");
+          return;
+        }
+        if (!canVarsBeRows(parsed as Record<string, unknown>)) {
+          const reason = "变量包含嵌套对象或数组，已锁定 JSON 模式以保持无损";
+          setVarsLockedReason(reason);
+          message.warning(reason);
+          return;
+        }
+        setVarsRows(varsObjectToRows(parsed as Record<string, unknown>));
+        setVarsLockedReason(null);
+        setVarsMode("form");
+      } catch (err) {
+        message.error(`变量 JSON 语法错误：${(err as Error).message}`);
+      }
+    }
+  };
+
+  const handleSwitchStepsMode = (isCleanup: boolean, nextMode: "form" | "json") => {
+    const curMode = isCleanup ? cleanupMode : stepsMode;
+    if (nextMode === curMode) return;
+    if (nextMode === "json") {
+      const val = isCleanup ? cleanupValue : stepsValue;
+      const text = JSON.stringify(val, null, 2);
+      if (isCleanup) {
+        setCleanupJsonText(text);
+        setCleanupMode("json");
+      } else {
+        setStepsJsonText(text);
+        setStepsMode("json");
+      }
+    } else {
+      const text = isCleanup ? cleanupJsonText : stepsJsonText;
+      try {
+        const parsed = JSON.parse(text || "[]");
+        const check = checkStepsLossless(parsed);
+        if (!check.ok) {
+          if (isCleanup) {
+            setCleanupLockedReason(check.reason ?? "不可无损切换");
+          } else {
+            setStepsLockedReason(check.reason ?? "不可无损切换");
+          }
+          message.warning(check.reason || "当前 JSON 包含表单无法无损表示的配置，已保持 JSON 模式");
+          return;
+        }
+        if (isCleanup) {
+          setCleanupValue(parsed as PlaybookStep[]);
+          setCleanupLockedReason(null);
+          setCleanupMode("form");
+        } else {
+          setStepsValue(parsed as PlaybookStep[]);
+          setStepsLockedReason(null);
+          setStepsMode("form");
+        }
+      } catch (err) {
+        message.error(`步骤 JSON 语法错误：${(err as Error).message}`);
+      }
+    }
   };
 
   const handleSavePlaybook = (submittedVals: Record<string, unknown>) => {
     try {
-      // CR-C07：合并全表单 store（含未切换 Tab 字段），杜绝直接保存基础信息时清空角色/步骤/清理
+      // CR-C07：合并全表单 store（含未切换 Tab 字段），杜绝直接保存基础信息时清空角色
       const vals: Record<string, unknown> = {
         ...form.getFieldsValue(true),
         ...submittedVals,
@@ -459,11 +693,16 @@ export function Playbooks() {
         };
       }
 
-      const vars = vals.vars_json ? JSON.parse(String(vals.vars_json)) : {};
-      const steps = ((vals.steps_list as StepRowForm[]) ?? []).map(formRowToStep);
-      const on_failure_steps = ((vals.cleanup_steps_list as StepRowForm[]) ?? []).map(
-        formRowToStep
-      );
+      const vars =
+        varsMode === "json"
+          ? JSON.parse(varsJsonText || "{}")
+          : rowsToVarsObject(varsRows);
+      const steps =
+        stepsMode === "json" ? JSON.parse(stepsJsonText || "[]") : stepsValue;
+      const on_failure_steps =
+        cleanupMode === "json"
+          ? JSON.parse(cleanupJsonText || "[]")
+          : cleanupValue;
 
       const payload: Record<string, unknown> = {
         code: String(vals.code || "").trim(),
@@ -497,6 +736,45 @@ export function Playbooks() {
     } catch (err) {
       message.error(`JSON 格式解析失败：${(err as Error).message}`);
     }
+  };
+
+  const handleClickExecute = (record: Playbook) => {
+    const hasVars = record.vars && Object.keys(record.vars).length > 0;
+    const capInsufficient = record.capacity_check && !record.capacity_check.is_sufficient;
+    if (hasVars || capInsufficient) {
+      setRunModalRecord(record);
+      setRunModalVars(varsObjectToRunRows(record.vars ?? {}));
+      setRunModalCapacity(record.capacity_check ?? null);
+      setRunModalBlockedMsg(
+        capInsufficient ? (record.capacity_check?.warning ?? "限流容量不足") : null
+      );
+      setForceIgnoreRateLimit(false);
+      return;
+    }
+    runNowMut.mutate({ record });
+  };
+
+  const handleConfirmRunModal = () => {
+    if (!runModalRecord) return;
+    const needForce = Boolean(
+      runModalBlockedMsg || (runModalCapacity && !runModalCapacity.is_sufficient)
+    );
+    if (needForce && !forceIgnoreRateLimit) {
+      message.warning("请先勾选确认强制放行限流预检，或调整 .env 限流阈值后重试");
+      return;
+    }
+    let overrideVars: Record<string, unknown> | undefined;
+    try {
+      overrideVars = buildDirtyRunVarsOverride(runModalVars);
+    } catch (err) {
+      message.error((err as Error).message);
+      return;
+    }
+    runNowMut.mutate({
+      record: runModalRecord,
+      vars: overrideVars,
+      ignoreRateLimitCheck: needForce ? forceIgnoreRateLimit : false,
+    });
   };
 
   const handleImportSubmit = (dryRun: boolean) => {
@@ -540,290 +818,77 @@ export function Playbooks() {
     }
   };
 
-  const renderStepEditor = (listName: string, titlePrefix: string) => (
-    <Form.List name={listName}>
-      {(fields, { add, remove, move }) => (
-        <div>
-          <Space style={{ marginBottom: 12 }}>
-            <Button
-              type="dashed"
-              icon={<PlusOutlined />}
-              onClick={() =>
-                add({
-                  id: `${titlePrefix}_${fields.length + 1}`,
-                  type: "send_command",
-                  execution_mode: "single",
-                  on_error: "abort",
-                  enable_wait_reply: true,
-                  timeout_seconds: 15,
-                  extract_vars_json: "{}",
-                })
+  const renderDualModeStepsTab = (isCleanup: boolean) => {
+    const mode = isCleanup ? cleanupMode : stepsMode;
+    const lockedReason = isCleanup ? cleanupLockedReason : stepsLockedReason;
+    const value = isCleanup ? cleanupValue : stepsValue;
+    const jsonText = isCleanup ? cleanupJsonText : stepsJsonText;
+
+    return (
+      <div>
+        <Space style={{ marginBottom: 10, justifyContent: "space-between", width: "100%" }} wrap>
+          <Segmented
+            value={mode}
+            options={[
+              {
+                label: "可视化表单",
+                value: "form",
+                disabled: Boolean(lockedReason),
+              },
+              { label: "高级 JSON", value: "json" },
+            ]}
+            onChange={(val) =>
+              handleSwitchStepsMode(isCleanup, val as "form" | "json")
+            }
+          />
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {mode === "form"
+              ? "支持 send_command / wait / map_var / loop 全原语无损编辑与条件编排"
+              : "直接编辑步骤 JSON 数组，切换回表单时将自动核验无损性"}
+          </Typography.Text>
+        </Space>
+
+        {lockedReason && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 10 }}
+            message={`已锁定高级 JSON 模式防覆写：${lockedReason}`}
+          />
+        )}
+
+        {mode === "form" ? (
+          <PlaybookStepEditor
+            steps={value}
+            onChange={(next) => {
+              if (isCleanup) {
+                setCleanupValue(next);
+              } else {
+                setStepsValue(next);
               }
-            >
-              添加命令步骤 (send_command)
-            </Button>
-            <Button
-              type="dashed"
-              icon={<PlusOutlined />}
-              onClick={() =>
-                add({
-                  id: `wait_${fields.length + 1}`,
-                  type: "wait",
-                  mode: "bot_keyword_or_timeout",
-                  duration_seconds: 120,
-                  poll_interval_seconds: 15,
-                  keywords: [],
-                  on_error: "abort",
-                })
+            }}
+            roleNames={currentRoleNames}
+            isCleanup={isCleanup}
+            idPrefix={isCleanup ? "cleanup" : "step"}
+          />
+        ) : (
+          <Input.TextArea
+            rows={16}
+            value={jsonText}
+            onChange={(e) => {
+              if (isCleanup) {
+                setCleanupJsonText(e.target.value);
+              } else {
+                setStepsJsonText(e.target.value);
               }
-            >
-              添加等待步骤 (wait)
-            </Button>
-          </Space>
-
-          {fields.map((field, idx) => (
-            <Card
-              key={field.key}
-              size="small"
-              style={{ marginBottom: 12 }}
-              title={`#${idx + 1} 步骤`}
-              extra={
-                <Space>
-                  {idx > 0 && (
-                    <Button
-                      size="small"
-                      icon={<ArrowUpOutlined />}
-                      onClick={() => move(idx, idx - 1)}
-                    />
-                  )}
-                  {idx < fields.length - 1 && (
-                    <Button
-                      size="small"
-                      icon={<ArrowDownOutlined />}
-                      onClick={() => move(idx, idx + 1)}
-                    />
-                  )}
-                  <Button size="small" danger type="text" onClick={() => remove(field.name)}>
-                    删除
-                  </Button>
-                </Space>
-              }
-            >
-              <Space style={{ width: "100%" }} size="middle" align="start">
-                <Form.Item
-                  name={[field.name, "id"]}
-                  label="步骤 ID"
-                  rules={[{ required: true, message: "必填" }]}
-                  style={{ flex: 1 }}
-                >
-                  <Input placeholder="如 create_room" />
-                </Form.Item>
-                <Form.Item name={[field.name, "type"]} label="类型" style={{ width: 160 }}>
-                  <Select
-                    options={[
-                      { label: "send_command", value: "send_command" },
-                      { label: "wait", value: "wait" },
-                    ]}
-                  />
-                </Form.Item>
-                <Form.Item name={[field.name, "on_error"]} label="失败策略" style={{ width: 130 }}>
-                  <Select
-                    options={[
-                      { label: "abort 中止", value: "abort" },
-                      { label: "continue 继续", value: "continue" },
-                    ]}
-                  />
-                </Form.Item>
-              </Space>
-
-              <Form.Item noStyle shouldUpdate>
-                {() => {
-                  const stepType = form.getFieldValue([listName, field.name, "type"]);
-                  const enableWait = form.getFieldValue([
-                    listName,
-                    field.name,
-                    "enable_wait_reply",
-                  ]);
-                  const waitMode = form.getFieldValue([listName, field.name, "mode"]);
-
-                  if (stepType === "wait") {
-                    return (
-                      <>
-                        <Space style={{ width: "100%" }} size="middle" align="start">
-                          <Form.Item name={[field.name, "mode"]} label="等待模式" style={{ flex: 1 }}>
-                            <Select
-                              options={[
-                                { label: "fixed（固定时长）", value: "fixed" },
-                                {
-                                  label: "bot_keyword_or_timeout（监听关键词/超时）",
-                                  value: "bot_keyword_or_timeout",
-                                },
-                              ]}
-                            />
-                          </Form.Item>
-                          <Form.Item
-                            name={[field.name, "duration_seconds"]}
-                            label="最大时长(秒)"
-                            style={{ width: 140 }}
-                          >
-                            <InputNumber min={1} max={86400} style={{ width: "100%" }} />
-                          </Form.Item>
-                        </Space>
-                        {waitMode === "bot_keyword_or_timeout" && (
-                          <Space style={{ width: "100%" }} size="middle" align="start">
-                            <Form.Item
-                              name={[field.name, "observer_role"]}
-                              label="观察角色"
-                              style={{ width: 160 }}
-                            >
-                              <Input placeholder="leader" />
-                            </Form.Item>
-                            <Form.Item
-                              name={[field.name, "poll_interval_seconds"]}
-                              label="轮询间隔(秒)"
-                              style={{ width: 130 }}
-                            >
-                              <InputNumber min={1} max={300} style={{ width: "100%" }} />
-                            </Form.Item>
-                            <Form.Item
-                              name={[field.name, "keywords"]}
-                              label="提前结束关键词"
-                              style={{ flex: 1 }}
-                            >
-                              <Select mode="tags" placeholder="如 副本通关、副本结算" />
-                            </Form.Item>
-                          </Space>
-                        )}
-                      </>
-                    );
-                  }
-
-                  return (
-                    <>
-                      <Space style={{ width: "100%" }} size="middle" align="start">
-                        <Form.Item
-                          name={[field.name, "target_role"]}
-                          label="执行角色"
-                          rules={[{ required: true, message: "必填" }]}
-                          style={{ width: 150 }}
-                        >
-                          <Input placeholder="leader / members" />
-                        </Form.Item>
-                        <Form.Item
-                          name={[field.name, "execution_mode"]}
-                          label="执行方式"
-                          style={{ width: 150 }}
-                        >
-                          <Select
-                            options={[
-                              { label: "single（单号）", value: "single" },
-                              { label: "sequential（依次）", value: "sequential" },
-                            ]}
-                          />
-                        </Form.Item>
-                        <Form.Item
-                          name={[field.name, "command"]}
-                          label="发送命令（支持 {{ctx.*}} / {{account.*}}）"
-                          rules={[{ required: true, message: "必填" }]}
-                          style={{ flex: 1 }}
-                        >
-                          <Input placeholder="如 .加入副本 {{ctx.room_id}}" />
-                        </Form.Item>
-                      </Space>
-                      <Space style={{ width: "100%" }} size="middle" align="start">
-                        <Form.Item name={[field.name, "delay_min"]} label="成员最小间隔(秒)">
-                          <InputNumber min={0} step={0.5} />
-                        </Form.Item>
-                        <Form.Item name={[field.name, "delay_max"]} label="成员最大间隔(秒)">
-                          <InputNumber min={0} step={0.5} />
-                        </Form.Item>
-                        <Form.Item name={[field.name, "min_success"]} label="最少成功数">
-                          <InputNumber min={1} />
-                        </Form.Item>
-                        <Form.Item
-                          name={[field.name, "enable_wait_reply"]}
-                          label="等待 Bot 回复"
-                          valuePropName="checked"
-                        >
-                          <Switch />
-                        </Form.Item>
-                      </Space>
-                      {enableWait && (
-                        <Card size="small" type="inner" title="回复捕获与变量提取配置">
-                          <Space style={{ width: "100%" }} size="middle" align="start">
-                            <Form.Item
-                              name={[field.name, "timeout_seconds"]}
-                              label="超时(秒)"
-                              style={{ width: 100 }}
-                            >
-                              <InputNumber min={1} max={300} style={{ width: "100%" }} />
-                            </Form.Item>
-                            <Form.Item
-                              name={[field.name, "wait_reply_poll_interval_seconds"]}
-                              label="轮询(秒)"
-                              style={{ width: 100 }}
-                            >
-                              <InputNumber min={0.1} max={30} step={0.5} style={{ width: "100%" }} />
-                            </Form.Item>
-                            <Form.Item
-                              name={[field.name, "required_vars"]}
-                              label="必填提取变量"
-                              style={{ flex: 1 }}
-                            >
-                              <Select mode="tags" placeholder="如 room_id" />
-                            </Form.Item>
-                            <Form.Item
-                              name={[field.name, "match_contains"]}
-                              label="防串房特征词（可选）"
-                              style={{ flex: 1 }}
-                            >
-                              <Input placeholder="非直接回复时必须包含的文本" />
-                            </Form.Item>
-                          </Space>
-                          <Form.Item
-                            name={[field.name, "extract_vars_json"]}
-                            label="变量正则提取映射 (JSON)"
-                          >
-                            <Input.TextArea
-                              rows={2}
-                              placeholder='{"room_id": "(?:房间号|编号)[：:\\s#]*([A-Za-z0-9_-]+)"}'
-                            />
-                          </Form.Item>
-                          <Space style={{ width: "100%" }} size="middle" align="start">
-                            <Form.Item
-                              name={[field.name, "success_keywords"]}
-                              label="成功关键词"
-                              style={{ flex: 1 }}
-                            >
-                              <Select mode="tags" placeholder="如 加入成功、已加入" />
-                            </Form.Item>
-                            <Form.Item
-                              name={[field.name, "failure_keywords"]}
-                              label="失败关键词"
-                              style={{ flex: 1 }}
-                            >
-                              <Select mode="tags" placeholder="如 冷却、已满、不足" />
-                            </Form.Item>
-                            <Form.Item
-                              name={[field.name, "wait_reply_human_verify_keywords"]}
-                              label="步骤额外验证词"
-                              style={{ flex: 1 }}
-                            >
-                              <Select mode="tags" placeholder="可选，叠加剧本默认词" />
-                            </Form.Item>
-                          </Space>
-                        </Card>
-                      )}
-                    </>
-                  );
-                }}
-              </Form.Item>
-            </Card>
-          ))}
-        </div>
-      )}
-    </Form.List>
-  );
+            }}
+            style={{ fontFamily: "monospace" }}
+            placeholder='[{"id": "step_1", "type": "send_command", ...}]'
+          />
+        )}
+      </div>
+    );
+  };
 
   const columns = [
     { title: "ID", dataIndex: "id", width: 60 },
@@ -841,7 +906,7 @@ export function Playbooks() {
     },
     {
       title: "目标群 / Bot",
-      width: 180,
+      width: 170,
       render: (_: unknown, record: Playbook) => (
         <div>
           <div>{record.group_name || (record.group_id ? `群组 #${record.group_id}` : "-")}</div>
@@ -853,7 +918,7 @@ export function Playbooks() {
     },
     {
       title: "触发与互斥",
-      width: 170,
+      width: 160,
       render: (_: unknown, record: Playbook) => (
         <Space size={4} wrap>
           <Tag>{record.trigger_type}</Tag>
@@ -863,17 +928,36 @@ export function Playbooks() {
       ),
     },
     {
-      title: "角色 / 步骤",
-      width: 140,
-      render: (_: unknown, record: Playbook) => (
-        <span>
-          {Object.keys(record.roles ?? {}).length} 角色 / {record.steps?.length ?? 0} 步
-        </span>
-      ),
+      title: "角色 / 步骤 / 容量",
+      width: 200,
+      render: (_: unknown, record: Playbook) => {
+        const cap = record.capacity_check;
+        return (
+          <Space direction="vertical" size={2}>
+            <span>
+              {Object.keys(record.roles ?? {}).length} 角色 / {record.steps?.length ?? 0} 步
+            </span>
+            {cap &&
+              (cap.is_sufficient ? (
+                <Tag color="green">
+                  容量充足（{cap.estimated_peak_group_messages ?? 0}/{cap.group_rate_limit}）
+                </Tag>
+              ) : (
+                <Tooltip title={cap.warning || "容量预检未通过"}>
+                  <Tag color="volcano" icon={<WarningOutlined />}>
+                    {cap.count_unknown_roles.length > 0
+                      ? `人数未知(${cap.count_unknown_roles.join(",")})`
+                      : `预计 ${cap.estimated_peak_group_messages}/${cap.group_rate_limit} 超限`}
+                  </Tag>
+                </Tooltip>
+              ))}
+          </Space>
+        );
+      },
     },
     {
       title: "状态",
-      width: 85,
+      width: 80,
       render: (_: unknown, record: Playbook) => (
         <Tag color={record.is_active ? "green" : "orange"}>
           {record.is_active ? "启用" : "暂停"}
@@ -883,13 +967,13 @@ export function Playbooks() {
     {
       title: "上次运行",
       dataIndex: "last_run_at",
-      width: 150,
+      width: 145,
       render: (v?: string | null) => (v ? dayjs(v).format("MM-DD HH:mm:ss") : "-"),
     },
     {
       title: "操作",
       key: "actions",
-      width: 320,
+      width: 310,
       render: (_: unknown, record: Playbook) => (
         <Space wrap>
           <Button
@@ -897,7 +981,7 @@ export function Playbooks() {
             type="primary"
             icon={<PlayCircleOutlined />}
             loading={runNowMut.isPending}
-            onClick={() => runNowMut.mutate(record.id)}
+            onClick={() => handleClickExecute(record)}
           >
             执行
           </Button>
@@ -934,6 +1018,10 @@ export function Playbooks() {
     },
   ];
 
+  const needForceConfirm = Boolean(
+    runModalBlockedMsg || (runModalCapacity && !runModalCapacity.is_sufficient)
+  );
+
   return (
     <div>
       <h2>协同剧本与动态命令集</h2>
@@ -941,7 +1029,7 @@ export function Playbooks() {
         type="info"
         showIcon
         style={{ marginBottom: 14 }}
-        message="与具体玩法解耦的通用多账号协同引擎：支持开房确认提取动态变量（如 room_id）、队员依次错峰跟进、全员互斥锁屏蔽日常任务、反挂机验证自动停号与 JSON 一键导入导出。"
+        message="与具体玩法完全解耦的通用多账号协同引擎：支持后台从零可视化配置多角色、动态参与名单、有界循环、公告游标续接与归属隔离、正则提取、条件分支、预设映射、时间窗约束与三层限流容量预检。"
       />
 
       <Space style={{ marginBottom: 16 }} wrap>
@@ -995,14 +1083,14 @@ export function Playbooks() {
         dataSource={playbooksData?.items ?? []}
         loading={isLoading}
         pagination={false}
-        scroll={{ x: 1320 }}
+        scroll={{ x: 1380 }}
       />
 
       {/* 新建 / 编辑剧本弹窗 */}
       <Modal
         title={editRecord ? `编辑剧本：${editRecord.name}` : "新建协同剧本"}
         open={editOpen}
-        width={960}
+        width={1060}
         onCancel={() => {
           setEditOpen(false);
           setEditRecord(null);
@@ -1015,7 +1103,7 @@ export function Playbooks() {
             items={[
               {
                 key: "basic",
-                label: "基础与风控配置",
+                label: "基础、变量与风控",
                 forceRender: true,
                 children: (
                   <>
@@ -1026,7 +1114,7 @@ export function Playbooks() {
                         rules={[{ required: true, message: "必填" }]}
                         style={{ flex: 1 }}
                       >
-                        <Input placeholder="如 dungeon_xiaojigong" />
+                        <Input placeholder="如 custom_team_checkin" />
                       </Form.Item>
                       <Form.Item
                         name="name"
@@ -1034,7 +1122,7 @@ export function Playbooks() {
                         rules={[{ required: true, message: "必填" }]}
                         style={{ flex: 2 }}
                       >
-                        <Input placeholder="如 5人组队副本" />
+                        <Input placeholder="如 协同签到" />
                       </Form.Item>
                     </Space>
                     <Form.Item name="description" label="描述">
@@ -1104,9 +1192,141 @@ export function Playbooks() {
                     >
                       <Select mode="tags" />
                     </Form.Item>
-                    <Form.Item name="vars_json" label="剧本静态变量 (JSON，供 {{vars.*}} 引用)">
-                      <Input.TextArea rows={2} />
-                    </Form.Item>
+
+                    <Card
+                      size="small"
+                      title="剧本静态变量（供 {{vars.*}} 引用，执行时可临时覆写）"
+                      extra={
+                        <Segmented
+                          size="small"
+                          value={varsMode}
+                          options={[
+                            { label: "键值行", value: "form" },
+                            { label: "JSON", value: "json" },
+                          ]}
+                          onChange={(v) => handleSwitchVarsMode(v as "form" | "json")}
+                        />
+                      }
+                    >
+                      {varsLockedReason && varsMode === "json" && (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          style={{ marginBottom: 8 }}
+                          message={varsLockedReason}
+                        />
+                      )}
+                      {varsMode === "form" ? (
+                        <div>
+                          <Button
+                            size="small"
+                            type="dashed"
+                            icon={<PlusOutlined />}
+                            style={{ marginBottom: 8 }}
+                            onClick={() =>
+                              setVarsRows([
+                                ...varsRows,
+                                { key: "", valueType: "string", value: "" },
+                              ])
+                            }
+                          >
+                            添加变量
+                          </Button>
+                          {varsRows.map((row, idx) => (
+                            <Space key={idx} style={{ display: "flex", marginBottom: 6 }} wrap>
+                              <Input
+                                size="small"
+                                style={{ width: 180 }}
+                                placeholder="变量名，如 stake / red_cmd"
+                                value={row.key}
+                                onChange={(e) => {
+                                  const next = [...varsRows];
+                                  next[idx] = { ...row, key: e.target.value };
+                                  setVarsRows(next);
+                                }}
+                              />
+                              <Select
+                                size="small"
+                                style={{ width: 92 }}
+                                value={row.valueType}
+                                options={VAR_TYPE_OPTIONS}
+                                onChange={(nextType: VarValueType) => {
+                                  const next = [...varsRows];
+                                  next[idx] = {
+                                    ...row,
+                                    valueType: nextType,
+                                    value:
+                                      nextType === "null"
+                                        ? ""
+                                        : nextType === "boolean"
+                                        ? row.value === "true"
+                                          ? "true"
+                                          : "false"
+                                        : row.value,
+                                  };
+                                  setVarsRows(next);
+                                }}
+                              />
+                              {row.valueType === "boolean" ? (
+                                <Select
+                                  size="small"
+                                  style={{ width: 260 }}
+                                  value={row.value === "true" ? "true" : "false"}
+                                  options={[
+                                    { label: "true", value: "true" },
+                                    { label: "false", value: "false" },
+                                  ]}
+                                  onChange={(val) => {
+                                    const next = [...varsRows];
+                                    next[idx] = { ...row, value: val };
+                                    setVarsRows(next);
+                                  }}
+                                />
+                              ) : row.valueType === "null" ? (
+                                <Input
+                                  size="small"
+                                  style={{ width: 260 }}
+                                  value="null"
+                                  disabled
+                                />
+                              ) : (
+                                <Input
+                                  size="small"
+                                  style={{ width: 260 }}
+                                  placeholder={
+                                    row.valueType === "number"
+                                      ? "数字值，如 20000"
+                                      : "原样字符串，如 001 / 收到甲"
+                                  }
+                                  value={row.value}
+                                  onChange={(e) => {
+                                    const next = [...varsRows];
+                                    next[idx] = { ...row, value: e.target.value };
+                                    setVarsRows(next);
+                                  }}
+                                />
+                              )}
+                              <Button
+                                size="small"
+                                danger
+                                type="text"
+                                icon={<DeleteOutlined />}
+                                onClick={() =>
+                                  setVarsRows(varsRows.filter((_, i) => i !== idx))
+                                }
+                              />
+                            </Space>
+                          ))}
+                        </div>
+                      ) : (
+                        <Input.TextArea
+                          rows={4}
+                          value={varsJsonText}
+                          onChange={(e) => setVarsJsonText(e.target.value)}
+                          style={{ fontFamily: "monospace" }}
+                        />
+                      )}
+                    </Card>
                   </>
                 ),
               },
@@ -1206,7 +1426,7 @@ export function Playbooks() {
                                         label="必须标签"
                                         style={{ width: 200 }}
                                       >
-                                        <Select mode="tags" placeholder="如 大号 / 元婴小号" />
+                                        <Select mode="tags" placeholder="如 大号 / 协同小号" />
                                       </Form.Item>
                                       <Form.Item
                                         name={[field.name, "exclude_tags"]}
@@ -1259,17 +1479,156 @@ export function Playbooks() {
                 key: "steps",
                 label: "主步骤流",
                 forceRender: true,
-                children: renderStepEditor("steps_list", "step"),
+                children: renderDualModeStepsTab(false),
               },
               {
                 key: "cleanup",
                 label: "失败清理步骤",
                 forceRender: true,
-                children: renderStepEditor("cleanup_steps_list", "cleanup"),
+                children: renderDualModeStepsTab(true),
               },
             ]}
           />
         </Form>
+      </Modal>
+
+      {/* 执行参数与 D6 容量告警确认弹窗 */}
+      <Modal
+        title={`执行剧本：${runModalRecord?.name ?? ""}`}
+        open={Boolean(runModalRecord)}
+        width={640}
+        onCancel={() => {
+          setRunModalRecord(null);
+          setRunModalBlockedMsg(null);
+          setForceIgnoreRateLimit(false);
+        }}
+        onOk={handleConfirmRunModal}
+        okText={needForceConfirm ? "确认强制放行并执行" : "开始执行"}
+        okButtonProps={{
+          danger: needForceConfirm,
+          disabled: needForceConfirm && !forceIgnoreRateLimit,
+          loading: runNowMut.isPending,
+        }}
+      >
+        {runModalCapacity && !runModalCapacity.is_sufficient && (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginBottom: 14 }}
+            message="三层限流容量预检告警"
+            description={
+              <div>
+                <div>{runModalBlockedMsg || runModalCapacity.warning}</div>
+                <div style={{ marginTop: 6, fontSize: 12 }}>
+                  当前限流（{runModalCapacity.rate_window_seconds}s 滑窗）：
+                  群 {runModalCapacity.group_rate_limit} / 全局{" "}
+                  {runModalCapacity.global_rate_limit} / 单号{" "}
+                  {runModalCapacity.account_rate_limit}
+                  {runModalCapacity.estimated_peak_group_messages != null && (
+                    <>
+                      {" ｜ "}预计峰值：群 {runModalCapacity.estimated_peak_group_messages} 条，单号{" "}
+                      {runModalCapacity.estimated_peak_account_messages ?? "-"} 条
+                    </>
+                  )}
+                  {runModalCapacity.count_unknown_roles.length > 0 && (
+                    <>
+                      {" ｜ "}人数未知角色：{runModalCapacity.count_unknown_roles.join(", ")}
+                    </>
+                  )}
+                </div>
+              </div>
+            }
+          />
+        )}
+
+        {runModalVars.length > 0 && (
+          <Card
+            size="small"
+            title="本次运行参数（仅提交明确修改项，未改项严格沿用剧本原值与原类型）"
+            style={{ marginBottom: 12 }}
+          >
+            {runModalVars.map((row, idx) => {
+              const updateRunRow = (nextType: VarValueType | "json", nextVal: string) => {
+                const next = [...runModalVars];
+                next[idx] = {
+                  ...row,
+                  valueType: nextType,
+                  value: nextVal,
+                  dirty: nextType !== row.initialType || nextVal !== row.initialValue,
+                };
+                setRunModalVars(next);
+              };
+              return (
+                <Space
+                  key={row.key}
+                  align="start"
+                  style={{ display: "flex", marginBottom: 8 }}
+                  wrap
+                >
+                  <Typography.Text strong style={{ width: 130, display: "inline-block" }}>
+                    {row.key}
+                  </Typography.Text>
+                  <Select
+                    size="small"
+                    style={{ width: 88 }}
+                    value={row.valueType}
+                    options={RUN_VAR_TYPE_OPTIONS}
+                    onChange={(nextType: VarValueType | "json") => {
+                      const nextVal =
+                        nextType === "null"
+                          ? ""
+                          : nextType === "boolean"
+                          ? row.value === "true"
+                            ? "true"
+                            : "false"
+                          : row.value;
+                      updateRunRow(nextType, nextVal);
+                    }}
+                  />
+                  {row.valueType === "boolean" ? (
+                    <Select
+                      size="small"
+                      style={{ width: 270 }}
+                      value={row.value === "true" ? "true" : "false"}
+                      options={[
+                        { label: "true", value: "true" },
+                        { label: "false", value: "false" },
+                      ]}
+                      onChange={(val) => updateRunRow("boolean", val)}
+                    />
+                  ) : row.valueType === "null" ? (
+                    <Input size="small" style={{ width: 270 }} value="null" disabled />
+                  ) : row.valueType === "json" ? (
+                    <Input.TextArea
+                      size="small"
+                      autoSize={{ minRows: 1, maxRows: 4 }}
+                      style={{ width: 270, fontFamily: "monospace" }}
+                      value={row.value}
+                      onChange={(e) => updateRunRow("json", e.target.value)}
+                    />
+                  ) : (
+                    <Input
+                      size="small"
+                      style={{ width: 270 }}
+                      value={row.value}
+                      onChange={(e) => updateRunRow(row.valueType, e.target.value)}
+                    />
+                  )}
+                  {row.dirty && <Tag color="blue">已改值</Tag>}
+                </Space>
+              );
+            })}
+          </Card>
+        )}
+
+        {needForceConfirm && (
+          <Checkbox
+            checked={forceIgnoreRateLimit}
+            onChange={(e) => setForceIgnoreRateLimit(e.target.checked)}
+          >
+            我已知晓容量风险，本次跳过启动预检强制放行（运行期仍严格受真实 RateLimiter 保护，撞限将中止失败）
+          </Checkbox>
+        )}
       </Modal>
 
       {/* 在线正则测试器 */}
@@ -1523,43 +1882,62 @@ export function Playbooks() {
             </Descriptions>
 
             <Timeline
-              items={runDetail.steps.map((s) => ({
-                color: stepStatusColor[s.status] ?? "gray",
-                children: (
-                  <div>
-                    <Space wrap>
-                      <Tag color={s.phase === "cleanup" ? "orange" : "blue"}>{s.phase}</Tag>
-                      <strong>{s.step_id}</strong>
-                      <Tag>{s.step_type}</Tag>
-                      {s.account_name && <Tag color="cyan">{s.account_name}</Tag>}
-                      <Tag color={stepStatusColor[s.status] ?? "default"}>{s.status}</Tag>
-                      {s.duration_ms != null && (
-                        <span style={{ fontSize: 12, color: "#888" }}>
-                          {s.duration_ms.toFixed(0)}ms
-                        </span>
+              items={runDetail.steps.map((s) => {
+                const isSkipped = s.status === "skipped";
+                const isLoopBreak = s.step_id.endsWith("/__break__");
+                return {
+                  color: stepStatusColor[s.status] ?? "gray",
+                  children: (
+                    <div>
+                      <Space wrap>
+                        <Tag color={s.phase === "cleanup" ? "orange" : "blue"}>{s.phase}</Tag>
+                        <strong style={isSkipped ? { color: "#8c8c8c" } : undefined}>
+                          {s.step_id}
+                        </strong>
+                        <Tag>{s.step_type}</Tag>
+                        {isLoopBreak && <Tag color="default">循环提前跳出</Tag>}
+                        {s.account_name && <Tag color="cyan">{s.account_name}</Tag>}
+                        <Tag color={stepStatusColor[s.status] ?? "default"}>{s.status}</Tag>
+                        {s.duration_ms != null && (
+                          <span style={{ fontSize: 12, color: "#888" }}>
+                            {s.duration_ms.toFixed(0)}ms
+                          </span>
+                        )}
+                      </Space>
+                      {s.rendered_command && (
+                        <div style={{ marginTop: 4 }}>
+                          {s.step_type === "map_var" ? "映射结果：" : "发送命令："}
+                          <code>{s.rendered_command}</code>
+                        </div>
                       )}
-                    </Space>
-                    {s.rendered_command && (
-                      <div style={{ marginTop: 4 }}>
-                        发送命令：<code>{s.rendered_command}</code>
-                      </div>
-                    )}
-                    {s.bot_reply_text && (
-                      <div style={{ marginTop: 4, color: "#333", whiteSpace: "pre-wrap" }}>
-                        Bot 回复：{s.bot_reply_text}
-                      </div>
-                    )}
-                    {s.extracted_vars && Object.keys(s.extracted_vars).length > 0 && (
-                      <div style={{ marginTop: 4 }}>
-                        提取变量：<code>{JSON.stringify(s.extracted_vars)}</code>
-                      </div>
-                    )}
-                    {s.error_message && (
-                      <div style={{ marginTop: 4, color: "#cf1322" }}>错误：{s.error_message}</div>
-                    )}
-                  </div>
-                ),
-              }))}
+                      {s.bot_reply_text && (
+                        <div style={{ marginTop: 4, color: "#333", whiteSpace: "pre-wrap" }}>
+                          {s.step_type === "map_var" ? "源文本：" : "Bot 回复："}
+                          {s.bot_reply_text}
+                        </div>
+                      )}
+                      {s.extracted_vars && Object.keys(s.extracted_vars).length > 0 && (
+                        <div style={{ marginTop: 4 }}>
+                          提取变量：<code>{JSON.stringify(s.extracted_vars)}</code>
+                        </div>
+                      )}
+                      {s.error_message &&
+                        (isSkipped ? (
+                          <div style={{ marginTop: 4 }}>
+                            <Typography.Text type="secondary">
+                              {isLoopBreak ? "跳出说明：" : "跳过原因："}
+                              {s.error_message}
+                            </Typography.Text>
+                          </div>
+                        ) : (
+                          <div style={{ marginTop: 4, color: "#cf1322" }}>
+                            错误：{s.error_message}
+                          </div>
+                        ))}
+                    </div>
+                  ),
+                };
+              })}
             />
           </Card>
         )}

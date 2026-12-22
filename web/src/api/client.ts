@@ -13,10 +13,16 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+export interface ApiBusinessError extends Error {
+  responseData?: unknown;
+}
+
 api.interceptors.response.use(
   (res) => {
     if (res.data?.success === false) {
-      return Promise.reject(new Error(res.data.message));
+      const err = new Error(res.data.message || "请求失败") as ApiBusinessError;
+      err.responseData = res.data.data;
+      return Promise.reject(err);
     }
     return res;
   },

@@ -1,0 +1,3250 @@
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import importlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.core.config import get_settings
+from app.core.security import get_current_admin_user
+from app.db.base import Base, register_models
+from app.db.session import get_db
+from app.main import app
+from app.models.account import Account, AccountStatus, AccountType
+from app.models.account_exclusive_lock import AccountExclusiveLock
+from app.models.admin_user import AdminUser
+from app.models.group import Group
+from app.models.playbook import Playbook
+from app.models.playbook_run import PlaybookRun, PlaybookRunStatus
+from app.models.playbook_run_step import PlaybookRunStep, PlaybookStepStatus
+from app.services.account_lock_service import AccountLockService
+from app.services.message_engine import InteractiveResult, MessageEngine, SendResult
+from app.services.playbook_service import PlaybookService
+from app.workers import scheduler as scheduler_module
+from app.workers.playbook_executor import (
+    PlaybookCapacityBlockedError,
+    PlaybookExecutor,
+)
+
+rl_module = importlib.import_module("app.workers.rate_limiter")
+pe_module = importlib.import_module("app.workers.playbook_executor")
+me_module = importlib.import_module("app.services.message_engine")
+
+TEMPLATE_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "docs"
+    / "command-sets"
+    / "fanren-xiuxian-template.v1.json"
+)
+
+
+def _load_template_bundle() -> dict[str, Any]:
+    return json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
+
+
+def _get_template_playbook(code: str) -> dict[str, Any]:
+    bundle = _load_template_bundle()
+    for pb in bundle["playbooks"]:
+        if pb["code"] == code:
+            return json.loads(json.dumps(pb))
+    raise KeyError(code)
+
+
+async def _make_db():
+    register_models()
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    return engine, async_sessionmaker(engine, expire_on_commit=False)
+
+
+class _TrackingSessionFactory:
+    def __init__(self, inner):
+        self._inner = inner
+        self.active_sessions = 0
+
+    def __call__(self):
+        factory = self
+
+        class _Ctx:
+            async def __aenter__(self):
+                factory.active_sessions += 1
+                self._cm = factory._inner()
+                return await self._cm.__aenter__()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                try:
+                    return await self._cm.__aexit__(exc_type, exc, tb)
+                finally:
+                    factory.active_sessions -= 1
+
+        return _Ctx()
+
+
+@asynccontextmanager
+async def _ok_send_lock(_aid, timeout_seconds=5.0):
+    yield "rlock-tok", asyncio.Event()
+
+
+class _FakeClock:
+    """可控虚拟时钟：同步驱动 PlaybookExecutor 与内存滑窗 RateLimiter。"""
+
+    def __init__(self, start_epoch: float = 1_700_000_000.0):
+        self.t = float(start_epoch)
+
+    def advance(self, seconds: float) -> None:
+        self.t += float(seconds)
+
+    def mono(self) -> float:
+        return self.t
+
+    def wall(self) -> datetime:
+        return datetime.fromtimestamp(self.t, tz=timezone.utc)
+
+
+class _SlidingWindowRedisStub:
+    """严格对齐 app/workers/rate_limiter.py:39-53 Lua 脚本语义的内存滑窗实现。"""
+
+    def __init__(self, clock: _FakeClock):
+        self.clock = clock
+        self.zsets: dict[str, list[tuple[float, str]]] = {}
+
+    async def eval(self, script, numkeys, *args):
+        keys = list(args[:numkeys])
+        argv = list(args[numkeys:])
+        now = self.clock.t
+        if numkeys == 3:
+            limits = [int(argv[0]), int(argv[1]), int(argv[2])]
+            window = float(argv[3])
+            member = str(argv[5])
+            cutoff = now - window
+            for idx, key in enumerate(keys):
+                entries = [item for item in self.zsets.get(key, []) if item[0] > cutoff]
+                self.zsets[key] = entries
+                if len(entries) >= limits[idx]:
+                    return idx + 1
+            for key in keys:
+                self.zsets.setdefault(key, []).append((now, member))
+            return 0
+        # single key
+        limit = int(argv[0])
+        window = float(argv[1])
+        member = str(argv[3])
+        cutoff = now - window
+        entries = [item for item in self.zsets.get(keys[0], []) if item[0] > cutoff]
+        self.zsets[keys[0]] = entries
+        if len(entries) >= limit:
+            return 0
+        entries.append((now, member))
+        return 1
+
+
+async def _assert_all_locks_released(session_factory) -> None:
+    async with session_factory() as db:
+        locks = list((await db.execute(select(AccountExclusiveLock))).scalars().all())
+        assert locks == [], f"预期全员互斥锁全部释放，实际残留: {locks}"
+
+
+async def _create_pb_from_dict(
+    session_factory,
+    pb_def: dict[str, Any],
+    *,
+    group_id: int = 1,
+    owner_user_id: int = 1,
+    bot_identifier: str | None = None,
+) -> int:
+    async with session_factory() as db:
+        pb = await PlaybookService.create(
+            db,
+            owner_user_id=owner_user_id,
+            sync_scheduler=False,
+            code=pb_def["code"],
+            name=pb_def["name"],
+            description=pb_def.get("description", ""),
+            group_id=group_id,
+            bot_identifier=bot_identifier or pb_def.get("bot_identifier", "@xiuxian_bot"),
+            trigger_type=pb_def.get("trigger_type", "manual"),
+            trigger_config=pb_def.get("trigger_config", "{}"),
+            is_active=pb_def.get("is_active", True),
+            exclusive_lock=pb_def.get("exclusive_lock", True),
+            max_lock_ttl_seconds=pb_def.get("max_lock_ttl_seconds", 600),
+            normalize_dot_prefix=pb_def.get("normalize_dot_prefix", True),
+            human_verify_keywords=pb_def.get(
+                "human_verify_keywords", ["自证", "验证码", "举报机器人"]
+            ),
+            vars=pb_def.get("vars", {}),
+            roles=pb_def.get("roles", {}),
+            steps=pb_def.get("steps", []),
+            on_failure_steps=pb_def.get("on_failure_steps", []),
+        )
+        await db.commit()
+        return pb.id
+
+
+# =============================================================================
+# AC01：古修秘匣（3/4人、默认/改额、动态名单、开匣分支、首发游标续接、45s截止窗）
+# =============================================================================
+@pytest.mark.asyncio
+async def test_ac01_guxiu_mixia_full_matrix(monkeypatch):
+    engine, raw_factory = await _make_db()
+    try:
+        async with raw_factory() as db:
+            db.add(AdminUser(id=1, username="admin", password_hash="x"))
+            db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群"))
+            db.add_all(
+                [
+                    Account(id=1, owner_user_id=1, name="主号", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),
+                    Account(id=2, owner_user_id=1, name="秘匣小号1", is_active=True, status=AccountStatus.ACTIVE, tags_json='["秘匣小号"]'),
+                    Account(id=3, owner_user_id=1, name="秘匣小号2", is_active=True, status=AccountStatus.ACTIVE, tags_json='["秘匣小号"]'),
+                ]
+            )
+            await db.commit()
+
+        mixia_def = _get_template_playbook("activity_guxiu_mixia")
+        # 压缩错峰以加速单测，不改变任何步骤语义
+        for st in mixia_def["steps"]:
+            if st.get("delay_between_members"):
+                st["delay_between_members"] = [0.0, 0.0]
+        pb_id = await _create_pb_from_dict(raw_factory, mixia_def)
+
+        cfg = get_settings()
+        monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 25)
+        monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 30)
+        monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 10)
+        monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+        monkeypatch.setattr(
+            pe_module.rate_limiter,
+            "check_all",
+            lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+        )
+
+        # ---- 1a: 3人局默认 20000 ----
+        executor = PlaybookExecutor()
+        sent_1a: list[tuple[int, str]] = []
+        wait_after_ids_1a: list[Any] = []
+
+        async def send_1a(account, group, content, **kwargs):
+            sent_1a.append((account.id, content))
+            if content == ".古修秘匣 20000":
+                return InteractiveResult(True, "success", sent_message_id=100, bot_reply_text="古修秘匣发起(1/4)", bot_reply_msg_id=101)
+            if content == ".共探秘匣":
+                idx = sum(1 for _, c in sent_1a if c == ".共探秘匣")
+                return InteractiveResult(True, "success", sent_message_id=101 + idx * 2, bot_reply_text=f"共探入局({idx + 1}/4)", bot_reply_msg_id=102 + idx * 2)
+            if content == ".破匣":
+                return InteractiveResult(
+                    True,
+                    "success",
+                    sent_message_id=110,
+                    bot_reply_text="破匣成功，禁制轰开！",
+                    bot_reply_msg_id=111,
+                    extracted_vars={"box_opened": "禁制轰开"},
+                )
+            return InteractiveResult(True, "success", sent_message_id=120 + account.id, bot_reply_text="分宝已响应", bot_reply_msg_id=130 + account.id)
+
+        async def wait_1a(account, group, **kwargs):
+            wait_after_ids_1a.append(kwargs.get("after_message_id"))
+            return InteractiveResult(True, "success", bot_reply_text="和平分宝结算完成", bot_reply_msg_id=150)
+
+        monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_1a)
+        monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_1a)
+
+        run_1a = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+        assert run_1a is not None and run_1a.status == PlaybookRunStatus.COMPLETED
+        assert sent_1a == [
+            (1, ".古修秘匣 20000"),
+            (2, ".共探秘匣"),
+            (3, ".共探秘匣"),
+            (1, ".破匣"),
+            (1, ".分宝"),
+            (2, ".分宝"),
+            (3, ".分宝"),
+        ]
+        assert sum(1 for _, c in sent_1a if c == ".破匣") == 1
+        assert wait_after_ids_1a == [100]  # CR-06：首次 wait(continue) 收到首发 sent_msg_id=100
+        await _assert_all_locks_released(raw_factory)
+
+        # 增加第 4 名不同主魂小号
+        async with raw_factory() as db:
+            db.add(Account(id=4, owner_user_id=1, name="秘匣小号3", is_active=True, status=AccountStatus.ACTIVE, tags_json='["秘匣小号"]'))
+            await db.commit()
+
+        # ---- 1b: 4人改额 50000 + 第4人合并禁制轰开 -> .破匣 SKIPPED + wait_box_open SKIPPED + 首次 wait_settle 实传 after_message_id=200 ----
+        sent_1b: list[tuple[int, str]] = []
+        wait_after_ids_1b: list[Any] = []
+
+        async def send_1b(account, group, content, **kwargs):
+            sent_1b.append((account.id, content))
+            if content == ".古修秘匣 50000":
+                return InteractiveResult(True, "success", sent_message_id=200, bot_reply_text="古修秘匣发起(1/4)", bot_reply_msg_id=201)
+            if content == ".共探秘匣":
+                cnt = sum(1 for _, c in sent_1b if c == ".共探秘匣")
+                if cnt == 3:
+                    return InteractiveResult(
+                        True,
+                        "success",
+                        sent_message_id=206,
+                        bot_reply_text="入局成功(4/4)，禁制轰开！",
+                        bot_reply_msg_id=207,
+                        extracted_vars={"join_count": "4", "box_opened": "禁制轰开"},
+                    )
+                return InteractiveResult(
+                    True,
+                    "success",
+                    sent_message_id=200 + cnt * 2,
+                    bot_reply_text=f"入局成功({cnt + 1}/4)",
+                    bot_reply_msg_id=201 + cnt * 2,
+                    extracted_vars={"join_count": str(cnt + 1)},
+                )
+            return InteractiveResult(True, "success", sent_message_id=220 + account.id, bot_reply_text="分宝成功", bot_reply_msg_id=230 + account.id)
+
+        async def wait_1b(account, group, **kwargs):
+            wait_after_ids_1b.append(kwargs.get("after_message_id"))
+            return InteractiveResult(True, "success", bot_reply_text="和平分宝完成", bot_reply_msg_id=250)
+
+        monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_1b)
+        monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_1b)
+
+        run_1b = await executor.trigger_run(pb_id, 1, raw_factory, override_vars={"stake": 50000}, enforce_rate_limit_check=True, wait_completion=True)
+        assert run_1b is not None and run_1b.status == PlaybookRunStatus.COMPLETED
+        assert [c for _, c in sent_1b if c == ".破匣"] == []
+        assert [aid for aid, c in sent_1b if c == ".分宝"] == [1, 2, 3, 4]
+        assert wait_after_ids_1b == [200]  # CR-06：跳过 wait_box_open 后首次 wait_settle 实传 after_message_id=200
+        async with raw_factory() as db:
+            steps_1b = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_1b.id))).scalars().all())
+            by_id = {s.step_id: s.status for s in steps_1b}
+            assert by_id["break_box"] == PlaybookStepStatus.SKIPPED
+            assert by_id["wait_box_open"] == PlaybookStepStatus.SKIPPED
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- 1c: 4人拆分2条消息（禁制轰开紧邻到达）-> wait_box_open 实传 after_message_id=300 并推进游标至 310 ----
+        sent_1c: list[tuple[int, str]] = []
+        wait_after_ids_1c: list[Any] = []
+
+        async def send_1c(account, group, content, **kwargs):
+            sent_1c.append((account.id, content))
+            if content.startswith(".古修秘匣"):
+                return InteractiveResult(True, "success", sent_message_id=300, bot_reply_text="发起(1/4)", bot_reply_msg_id=301)
+            if content == ".共探秘匣":
+                cnt = sum(1 for _, c in sent_1c if c == ".共探秘匣")
+                return InteractiveResult(
+                    True,
+                    "success",
+                    sent_message_id=300 + cnt * 2,
+                    bot_reply_text=f"入局({cnt + 1}/4)",
+                    bot_reply_msg_id=301 + cnt * 2,
+                    extracted_vars={"join_count": str(cnt + 1)},
+                )
+            return InteractiveResult(True, "success", sent_message_id=320 + account.id, bot_reply_text="分宝成功", bot_reply_msg_id=330 + account.id)
+
+        async def wait_1c(account, group, **kwargs):
+            wait_after_ids_1c.append(kwargs.get("after_message_id"))
+            if len(wait_after_ids_1c) == 1:
+                return InteractiveResult(True, "success", bot_reply_text="禁制轰开，请45秒内分宝", bot_reply_msg_id=310, extracted_vars={"box_opened": "禁制轰开"})
+            return InteractiveResult(True, "success", bot_reply_text="和平分宝", bot_reply_msg_id=360)
+
+        monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_1c)
+        monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_1c)
+
+        run_1c = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+        assert run_1c is not None and run_1c.status == PlaybookRunStatus.COMPLETED
+        assert [c for _, c in sent_1c if c == ".破匣"] == []
+        assert [aid for aid, c in sent_1c if c == ".分宝"] == [1, 2, 3, 4]
+        assert wait_after_ids_1c == [300, 310]  # 首次 wait_box_open 传 300，命中 310 后 wait_settle 传 310
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- 1d: 4人编队 m3(id=4) 入局失败降级为 3 人局 -> leader 发1次 .破匣，.分宝严禁发给 m3(id=4) ----
+        sent_1d: list[tuple[int, str]] = []
+
+        async def send_1d(account, group, content, **kwargs):
+            sent_1d.append((account.id, content))
+            if content.startswith(".古修秘匣"):
+                return InteractiveResult(True, "success", sent_message_id=400, bot_reply_text="发起(1/4)", bot_reply_msg_id=401)
+            if content == ".共探秘匣":
+                if account.id == 4:
+                    return InteractiveResult(False, "failure", sent_message_id=406, bot_reply_text="正在闭关，入局失败", bot_reply_msg_id=407, error="命中失败关键词: 正在闭关")
+                cnt = sum(1 for a, c in sent_1d if c == ".共探秘匣" and a != 4)
+                return InteractiveResult(True, "success", sent_message_id=400 + cnt * 2, bot_reply_text=f"入局({cnt + 1}/4)", bot_reply_msg_id=401 + cnt * 2, extracted_vars={"join_count": str(cnt + 1)})
+            if content == ".破匣":
+                return InteractiveResult(True, "success", sent_message_id=410, bot_reply_text="禁制轰开", bot_reply_msg_id=411, extracted_vars={"box_opened": "禁制轰开"})
+            return InteractiveResult(True, "success", sent_message_id=420 + account.id, bot_reply_text="分宝成功", bot_reply_msg_id=430 + account.id)
+
+        monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_1d)
+        monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", lambda *a, **kw: asyncio.sleep(0, result=InteractiveResult(True, "success", bot_reply_text="和平分宝", bot_reply_msg_id=450)))
+
+        run_1d = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+        assert run_1d is not None and run_1d.status == PlaybookRunStatus.COMPLETED
+        assert [aid for aid, c in sent_1d if c == ".破匣"] == [1]
+        assert [aid for aid, c in sent_1d if c == ".分宝"] == [1, 2, 3]
+        assert sum(1 for aid, c in sent_1d if aid == 4 and c == ".分宝") == 0
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- 1e: 仅 1 名队员入局成功 (< min_success=2) -> FAILED, 0 清理命令, 释放锁 ----
+        sent_1e: list[tuple[int, str]] = []
+
+        async def send_1e(account, group, content, **kwargs):
+            sent_1e.append((account.id, content))
+            if content.startswith(".古修秘匣"):
+                return InteractiveResult(True, "success", sent_message_id=500, bot_reply_text="发起", bot_reply_msg_id=501)
+            if account.id == 2:
+                return InteractiveResult(True, "success", sent_message_id=502, bot_reply_text="入局(2/4)", bot_reply_msg_id=503)
+            return InteractiveResult(False, "failure", sent_message_id=504, bot_reply_text="冷却失败", bot_reply_msg_id=505, error="冷却")
+
+        monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_1e)
+        run_1e = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+        assert run_1e is not None and run_1e.status == PlaybookRunStatus.FAILED
+        assert all(c in (".古修秘匣 20000", ".共探秘匣") for _, c in sent_1e)
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- 1f: 可控时钟 45s 分宝窗：压线 44.5s 成功 vs 迟读+慢发 45.2s 拦截第4人 ----
+        for scenario, share_step_cost, read_lag, expect_status, expect_share_ids in [
+            ("on_time", 10.0, 4.5, PlaybookRunStatus.COMPLETED, [1, 2, 3, 4]),  # 4.5 + 3*10 = 34.5 <= 45, 末条44.5s
+            ("over_deadline", 14.0, 5.0, PlaybookRunStatus.FAILED, [1, 2, 3]),  # 5 + 14*3 = 47 > 45 -> 第4人 47s 被拦截
+        ]:
+            clock = _FakeClock()
+            clk_exec = PlaybookExecutor()
+            monkeypatch.setattr(clk_exec, "_now_mono", clock.mono)
+            monkeypatch.setattr(clk_exec, "_now_wall", clock.wall)
+            sent_1f: list[tuple[int, str]] = []
+
+            async def send_1f(account, group, content, **kwargs):
+                if kwargs.get("before_send_check"):
+                    ab = await kwargs["before_send_check"]()
+                    if ab:
+                        return InteractiveResult(False, "aborted", error=ab)
+                sent_1f.append((account.id, content))
+                if content.startswith(".古修秘匣"):
+                    return InteractiveResult(True, "success", sent_message_id=600, bot_reply_text="发起(1/4)", bot_reply_msg_id=601)
+                if content == ".共探秘匣":
+                    cnt = sum(1 for _, c in sent_1f if c == ".共探秘匣")
+                    if cnt == 3:
+                        # 模拟合并回复的 msg.date 比当前挂钟早 read_lag 秒（迟读扣减！）
+                        reply_dt = clock.wall() - timedelta(seconds=read_lag)
+                        return InteractiveResult(
+                            True, "success", sent_message_id=606, bot_reply_text="入局(4/4)禁制轰开",
+                            bot_reply_msg_id=607, bot_reply_date=reply_dt,
+                            extracted_vars={"join_count": "4", "box_opened": "禁制轰开"},
+                        )
+                    return InteractiveResult(True, "success", sent_message_id=600 + cnt * 2, bot_reply_text=f"入局({cnt+1}/4)", bot_reply_msg_id=601 + cnt * 2, extracted_vars={"join_count": str(cnt+1)})
+                # .分宝：每次消耗 share_step_cost 秒
+                clock.advance(share_step_cost)
+                return InteractiveResult(True, "success", sent_message_id=620 + account.id, bot_reply_text="分宝成功", bot_reply_msg_id=630 + account.id)
+
+            monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_1f)
+            monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", lambda *a, **kw: asyncio.sleep(0, result=InteractiveResult(True, "success", bot_reply_text="和平分宝", bot_reply_msg_id=650)))
+
+            run_1f = await clk_exec.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+            assert run_1f is not None and run_1f.status == expect_status, scenario
+            assert [aid for aid, c in sent_1f if c == ".分宝"] == expect_share_ids, scenario
+            await _assert_all_locks_released(raw_factory)
+    finally:
+        await engine.dispose()
+
+
+# =============================================================================
+# AC02：出海猎妖（2/5人、登船动态名单、3日循环、首发游标续接、30s/45s截止窗、集结散船）
+# =============================================================================
+@pytest.mark.asyncio
+async def test_ac02_chuhai_lieyao_full_matrix(monkeypatch):
+    engine, raw_factory = await _make_db()
+    try:
+        async with raw_factory() as db:
+            db.add(AdminUser(id=1, username="admin", password_hash="x"))
+            db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群"))
+            db.add_all(
+                [
+                    Account(id=1, owner_user_id=1, name="船长", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),
+                    Account(id=2, owner_user_id=1, name="船员1", is_active=True, status=AccountStatus.ACTIVE, tags_json='["猎妖小号"]'),
+                    Account(id=3, owner_user_id=1, name="船员2", is_active=True, status=AccountStatus.ACTIVE, tags_json='["猎妖小号"]'),
+                    Account(id=4, owner_user_id=1, name="船员3", is_active=True, status=AccountStatus.ACTIVE, tags_json='["猎妖小号"]'),
+                    Account(id=5, owner_user_id=1, name="船员4", is_active=True, status=AccountStatus.ACTIVE, tags_json='["猎妖小号"]'),
+                ]
+            )
+            await db.commit()
+
+        lieyao_def = _get_template_playbook("activity_chuhai_lieyao")
+        def _zero_delays(steps):
+            for s in steps:
+                if s.get("delay_between_members"):
+                    s["delay_between_members"] = [0.0, 0.0]
+                if s.get("type") == "loop":
+                    _zero_delays(s.get("steps") or [])
+        _zero_delays(lieyao_def["steps"])
+        pb_id = await _create_pb_from_dict(raw_factory, lieyao_def)
+
+        cfg = get_settings()
+        monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 40)
+        monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 40)
+        monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 10)
+        monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+        monkeypatch.setattr(
+            pe_module.rate_limiter,
+            "check_all",
+            lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+        )
+
+        # ---- 2a: 5人完整 3 日航程（改参 外星海 + 特殊征兆 + 海市蜃楼/妖兽群/墨蛟翻船 + 首次 wait 实传 after_message_id）----
+        for scout_day2, expect_day2_cmd, sea_override in [
+            ("探路发现海市蜃楼，迷雾重重", ".探路", "外海"),
+            ("前方出现雾锁暗礁", ".探路", "外星海"),
+            ("遭遇同行劫修拦路", ".出手", "外海"),
+            ("发现大批妖兽群出没", ".出手", "外星海"),
+        ]:
+            executor = PlaybookExecutor()
+            sent_2a: list[tuple[int, str]] = []
+            wait_calls: list[dict[str, Any]] = []
+            msg_seq = {"id": 1000}
+
+            def _next_id() -> int:
+                msg_seq["id"] += 1
+                return msg_seq["id"]
+
+            async def send_2a(account, group, content, **kwargs):
+                sent_2a.append((account.id, content))
+                sid = _next_id()
+                rid = _next_id()
+                if content == ".探路" and account.id == 1:
+                    day_cnt = sum(1 for a, c in sent_2a if a == 1 and c == ".探路")
+                    txt = scout_day2 if day_cnt == 1 else "遭遇墨蛟翻船，巨浪滔天！"
+                    return InteractiveResult(True, "success", sent_message_id=sid, bot_reply_text=txt, bot_reply_msg_id=rid, extracted_vars={"scout_result": txt})
+                return InteractiveResult(True, "success", sent_message_id=sid, bot_reply_text=f"ok:{content}", bot_reply_msg_id=rid)
+
+            async def wait_2a(account, group, **kwargs):
+                wait_calls.append(dict(kwargs))
+                mc = kwargs.get("match_contains") or ""
+                kws = kwargs.get("keywords") or []
+                rid = _next_id()
+                if "第1日" in mc:
+                    return InteractiveResult(True, "success", bot_reply_text="第1日启航，请选择航向", bot_reply_msg_id=rid)
+                if "第2日" in mc:
+                    return InteractiveResult(True, "success", bot_reply_text="第2日启航，请选择航向", bot_reply_msg_id=rid)
+                if "第3日" in mc:
+                    return InteractiveResult(True, "success", bot_reply_text="第3日启航，请选择航向", bot_reply_msg_id=rid)
+                if "征兆" in kws:
+                    omen_idx = sum(1 for w in wait_calls if "征兆" in (w.get("keywords") or []))
+                    if omen_idx == 1:
+                        t = "海面征兆：罗盘乱转，船底传来闷响！"
+                    elif omen_idx == 2:
+                        t = "海面征兆：远方海雾弥漫"
+                    else:
+                        t = "海面征兆：暗流涌动"
+                    return InteractiveResult(True, "success", bot_reply_text=t, bot_reply_msg_id=rid, extracted_vars={"omen_text": t})
+                return InteractiveResult(True, "success", bot_reply_text="【深海航线·返航】满载而归", bot_reply_msg_id=rid)
+
+            monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_2a)
+            monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_2a)
+
+            run_2a = await executor.trigger_run(
+                pb_id, 1, raw_factory,
+                override_vars={"sea_area": sea_override},
+                enforce_rate_limit_check=True,
+                wait_completion=True,
+            )
+            assert run_2a is not None and run_2a.status == PlaybookRunStatus.COMPLETED
+            # CR-06：起锚后首次 voyage_days[1]/wait_day_start 实传首个正整数 sent_msg_id=1001
+            assert wait_calls[0]["after_message_id"] == 1001
+            # 第1日特殊征兆跳过 .探路 -> 全员5人发 .护船
+            assert sum(1 for a, c in sent_2a if c == f".航向 {sea_override}") == 15
+            assert [a for a, c in sent_2a if c == ".出海猎妖"] == [1]
+            assert [a for a, c in sent_2a if c == ".起锚"] == [1]
+            # 第2日队员发 expect_day2_cmd（4人）；第3日墨蛟翻船队员发 .护船（4人），不误判终局，共3日完成
+            day2_and_3_leader_scouts = [a for a, c in sent_2a if a == 1 and c == ".探路"]
+            assert len(day2_and_3_leader_scouts) == 2
+            if expect_day2_cmd == ".探路":
+                assert sum(1 for a, c in sent_2a if a in (2, 3, 4, 5) and c == ".探路") == 4
+            else:
+                assert [a for a, c in sent_2a if c == ".出手"] == [2, 3, 4, 5]
+            # 第1日5人护船 + 第3日4队员护船 = 9条护船
+            assert sum(1 for _, c in sent_2a if c == ".护船") == 9
+            async with raw_factory() as db:
+                st_ids = [s.step_id for s in (await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_2a.id))).scalars().all()]
+                assert any(sid.startswith("voyage_days[1]/") for sid in st_ids)
+                assert any(sid.startswith("voyage_days[2]/") for sid in st_ids)
+                assert any(sid.startswith("voyage_days[3]/") for sid in st_ids)
+            await _assert_all_locks_released(raw_factory)
+
+        # ---- 2b: 5人编队中 m4(id=5) 登船失败 -> 后续全员/队员动作均严禁发给 m4(id=5) ----
+        sent_2b: list[tuple[int, str]] = []
+        seq_2b = {"id": 2000}
+
+        async def send_2b(account, group, content, **kwargs):
+            sent_2b.append((account.id, content))
+            seq_2b["id"] += 2
+            if content == ".登船" and account.id == 5:
+                return InteractiveResult(False, "failure", sent_message_id=seq_2b["id"], bot_reply_text="冷却失败", bot_reply_msg_id=seq_2b["id"] + 1, error="冷却")
+            if content == ".探路" and account.id == 1:
+                return InteractiveResult(True, "success", sent_message_id=seq_2b["id"], bot_reply_text="妖兽群", bot_reply_msg_id=seq_2b["id"] + 1, extracted_vars={"scout_result": "妖兽群"})
+            return InteractiveResult(True, "success", sent_message_id=seq_2b["id"], bot_reply_text="ok", bot_reply_msg_id=seq_2b["id"] + 1)
+
+        async def wait_2b(account, group, **kwargs):
+            seq_2b["id"] += 1
+            if "征兆" in (kwargs.get("keywords") or []):
+                return InteractiveResult(True, "success", bot_reply_text="海面征兆：暗流", bot_reply_msg_id=seq_2b["id"], extracted_vars={"omen_text": "海面征兆：暗流"})
+            if "返航" in "".join(kwargs.get("keywords") or []):
+                return InteractiveResult(True, "success", bot_reply_text="【深海航线·返航】", bot_reply_msg_id=seq_2b["id"])
+            return InteractiveResult(True, "success", bot_reply_text="航向", bot_reply_msg_id=seq_2b["id"])
+
+        monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_2b)
+        monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_2b)
+        run_2b = await PlaybookExecutor().trigger_run(pb_id, 1, raw_factory, override_vars={"days": 1}, enforce_rate_limit_check=True, wait_completion=True)
+        assert run_2b is not None and run_2b.status == PlaybookRunStatus.COMPLETED
+        assert [a for a, c in sent_2b if c == ".航向 外海"] == [1, 2, 3, 4]
+        assert [a for a, c in sent_2b if c == ".出手"] == [2, 3, 4]
+        assert [c for a, c in sent_2b if a == 5] == [".登船"]  # m4 登船失败后零后续发信
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- 2c: 全部队员登船失败 -> 未起锚 -> 触发 on_failure_steps 发 1 次 .散船 ----
+        sent_2c_cleanup: list[tuple[int, str]] = []
+
+        async def send_2c(account, group, content, **kwargs):
+            if content == ".出海猎妖":
+                return InteractiveResult(True, "success", sent_message_id=3001, bot_reply_text="发起猎妖船", bot_reply_msg_id=3002)
+            return InteractiveResult(False, "failure", sent_message_id=3003, bot_reply_text="登船失败", bot_reply_msg_id=3004, error="失败")
+
+        async def send_raw_2c(account, group, content, **kwargs):
+            sent_2c_cleanup.append((account.id, content))
+            return SendResult(True, message_id=3099)
+
+        monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_2c)
+        monkeypatch.setattr(pe_module.message_engine, "send", send_raw_2c)
+        run_2c = await PlaybookExecutor().trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+        assert run_2c is not None and run_2c.status == PlaybookRunStatus.FAILED
+        assert sent_2c_cleanup == [(1, ".散船")]
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- 2d: 可控时钟 30s 选海域窗迟读超窗 + 45s 船长慢回复(42s)导致队员跨窗 -> 已起锚不发 .散船(SKIPPED) ----
+        for mode_2d in ("sea_30s_late_read", "omen_45s_slow_scout"):
+            clock = _FakeClock()
+            clk_exec = PlaybookExecutor()
+            monkeypatch.setattr(clk_exec, "_now_mono", clock.mono)
+            monkeypatch.setattr(clk_exec, "_now_wall", clock.wall)
+            cleanup_cmds: list[str] = []
+            member_actions_sent: list[int] = []
+
+            async def send_2d(account, group, content, **kwargs):
+                if kwargs.get("before_send_check"):
+                    ab = await kwargs["before_send_check"]()
+                    if ab:
+                        return InteractiveResult(False, "aborted", error=ab)
+                if content == ".航向 外海" and mode_2d == "sea_30s_late_read":
+                    clock.advance(8.0)  # 迟读10s -> 剩20s, 前2人发完16s, 第3人24s>20s后第4人被拦
+                if content == ".探路" and account.id == 1 and mode_2d == "omen_45s_slow_scout":
+                    clock.advance(42.0)  # 船长慢回复耗时 42s，剩余仅 3s
+                    return InteractiveResult(True, "success", sent_message_id=4050, bot_reply_text="妖兽群", bot_reply_msg_id=4051, extracted_vars={"scout_result": "妖兽群"})
+                if content == ".出手":
+                    member_actions_sent.append(account.id)
+                    clock.advance(2.0)  # 第1名队员后44s，第2名后46s -> 第3/4名被拦
+                return InteractiveResult(True, "success", sent_message_id=4000 + account.id, bot_reply_text="ok", bot_reply_msg_id=4100 + account.id)
+
+            async def wait_2d(account, group, **kwargs):
+                if "征兆" in (kwargs.get("keywords") or []):
+                    return InteractiveResult(True, "success", bot_reply_text="海面征兆：暗流", bot_reply_msg_id=4202, bot_reply_date=clock.wall(), extracted_vars={"omen_text": "海面征兆：暗流"})
+                # 选海域公告：若测迟读则 msg.date 比当前挂钟早 10s
+                lag = 10.0 if mode_2d == "sea_30s_late_read" else 0.0
+                return InteractiveResult(True, "success", bot_reply_text="第1日选择航向", bot_reply_msg_id=4201, bot_reply_date=clock.wall() - timedelta(seconds=lag))
+
+            async def raw_cleanup_2d(account, group, content, **kwargs):
+                cleanup_cmds.append(content)
+                return SendResult(True, message_id=4999)
+
+            monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_2d)
+            monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_2d)
+            monkeypatch.setattr(pe_module.message_engine, "send", raw_cleanup_2d)
+
+            run_2d = await clk_exec.trigger_run(pb_id, 1, raw_factory, override_vars={"days": 1}, enforce_rate_limit_check=True, wait_completion=True)
+            assert run_2d is not None and run_2d.status == PlaybookRunStatus.FAILED
+            assert cleanup_cmds == []  # 已起锚，绝不误发 .散船！
+            if mode_2d == "omen_45s_slow_scout":
+                assert len(member_actions_sent) < 4  # 后续队员被 45s 窗截断不补发
+            async with raw_factory() as db:
+                cl_rows = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_2d.id, PlaybookRunStep.phase == "cleanup"))).scalars().all())
+                assert len(cl_rows) == 1 and cl_rows[0].status == PlaybookStepStatus.SKIPPED
+            await _assert_all_locks_released(raw_factory)
+    finally:
+        await engine.dispose()
+
+
+# =============================================================================
+# AC03：归属隔离、本方直回自证、高流量>30条升序分页、跨轮清脏值、未知兜底、跨截止重试拦截
+# =============================================================================
+@pytest.mark.asyncio
+async def test_ac03_ownership_pagination_hv_reset_fallback_and_deadline_retry(monkeypatch):
+    class _PagedBotClient:
+        def __init__(self, msgs):
+            self.msgs = list(msgs)
+            self.connected = True
+
+        def is_connected(self):
+            return self.connected
+
+        async def disconnect(self):
+            self.connected = False
+
+        async def get_me(self):
+            return SimpleNamespace(id=1001)
+
+        async def get_entity(self, target):
+            if str(target) == "@game_bot":
+                return SimpleNamespace(id=9999, username="game_bot")
+            return SimpleNamespace(id=-1001)
+
+        async def get_messages(self, entity, limit=30, min_id=0, reverse=False):
+            matched = [m for m in self.msgs if m.id > (min_id or 0)]
+            if reverse:
+                matched.sort(key=lambda m: m.id)
+                return matched[:limit]
+            matched.sort(key=lambda m: m.id, reverse=True)
+            return matched[:limit]
+
+    me = MessageEngine()
+    acc = Account(id=1, name="船长甲", account_type=AccountType.USER, session_data="enc", is_active=True)
+    group = Group(id=1, chat_id=-1001)
+
+    # 1. CR-02：他船沉船(无青舟号) + 回复他人 -> 忽略；本船第1日公告命中；本船无轮次沉船早停；无归属共享沉船在 early_exit_require_ownership=True 下不误停
+    msgs_iso = [
+        SimpleNamespace(id=101, out=False, sender_id=9999, raw_text="【他船】白莲号遭遇风暴沉船了！", reply_to=None),
+        SimpleNamespace(id=102, out=False, sender_id=9999, raw_text="【青舟号】第1日请选择航向（回复他人888）", reply_to=SimpleNamespace(reply_to_msg_id=888)),
+        SimpleNamespace(id=103, out=False, sender_id=9999, raw_text="【青舟号】第1日启航，请选择航向", reply_to=None),
+        SimpleNamespace(id=104, out=False, sender_id=9999, raw_text="【青舟号】船体受损沉船，航程提前结束！", reply_to=None),
+    ]
+    client_iso = _PagedBotClient(msgs_iso)
+    monkeypatch.setattr(me_module.telethon_manager, "get_client", lambda _s: asyncio.sleep(0, result=client_iso))
+
+    res_day1 = await me.wait_for_bot_message(
+        acc, group,
+        bot_identifier="@game_bot",
+        after_message_id=100,
+        own_sent_msg_ids={100},
+        ignore_replies_to_others=True,
+        ownership_match="青舟号",
+        early_exit_require_ownership=True,
+        match_contains="第1日",
+        keywords=["航向"],
+        early_exit_keywords=["沉船", "航程结束"],
+        early_exit_exclude_keywords=["墨蛟翻船"],
+        duration_seconds=0.3,
+        poll_interval_seconds=0.05,
+        on_timeout="fail",
+    )
+    assert res_day1.status == "success" and res_day1.bot_reply_msg_id == 103
+
+    # 继续从 103 往后等第 2 日（带 match_contains="第2日"），应命中无轮次字样的本船沉船 104 触发 early_exit
+    res_early = await me.wait_for_bot_message(
+        acc, group,
+        bot_identifier="@game_bot",
+        after_message_id=103,
+        own_sent_msg_ids={100},
+        ignore_replies_to_others=True,
+        ownership_match="青舟号",
+        early_exit_require_ownership=True,
+        match_contains="第2日",
+        keywords=["航向"],
+        early_exit_keywords=["沉船", "航程结束"],
+        early_exit_exclude_keywords=["墨蛟翻船"],
+        duration_seconds=0.3,
+        poll_interval_seconds=0.05,
+        on_timeout="fail",
+    )
+    assert res_early.status == "early_exit" and res_early.bot_reply_msg_id == 104
+
+    # 共享无归属沉船公告在 early_exit_require_ownership=True 且 ownership_match=None 下绝不误停
+    shared_sink_client = _PagedBotClient(
+        [SimpleNamespace(id=201, out=False, sender_id=9999, raw_text="某艘猎妖船沉船了", reply_to=None)]
+    )
+    monkeypatch.setattr(me_module.telethon_manager, "get_client", lambda _s: asyncio.sleep(0, result=shared_sink_client))
+    res_shared_safe = await me.wait_for_bot_message(
+        acc, group,
+        bot_identifier="@game_bot",
+        after_message_id=200,
+        own_sent_msg_ids={200},
+        ignore_replies_to_others=True,
+        ownership_match=None,
+        early_exit_require_ownership=True,
+        keywords=["航向"],
+        early_exit_keywords=["沉船"],
+        duration_seconds=0.12,
+        poll_interval_seconds=0.05,
+        on_timeout="fail",
+    )
+    assert res_shared_safe.status == "timeout" and res_shared_safe.success is False
+
+    # 2. CR-02：本方直接回复含 .自证 绝不被 ignore_replies_to_others 或 match_contains 过滤
+    hv_direct_client = _PagedBotClient(
+        [SimpleNamespace(id=301, out=False, sender_id=9999, raw_text="检测到异常，请立即 .自证 完成验证", reply_to=SimpleNamespace(reply_to_msg_id=300))]
+    )
+    monkeypatch.setattr(me_module.telethon_manager, "get_client", lambda _s: asyncio.sleep(0, result=hv_direct_client))
+    res_hv = await me.wait_for_bot_message(
+        acc, group,
+        bot_identifier="@game_bot",
+        after_message_id=300,
+        own_sent_msg_ids={300},
+        ignore_replies_to_others=True,
+        ownership_match="青舟号",
+        match_contains="第1日",
+        keywords=["航向"],
+        human_verify_keywords=["自证", "验证码"],
+        duration_seconds=0.3,
+        poll_interval_seconds=0.05,
+    )
+    assert res_hv.status == "human_verify" and res_hv.bot_reply_msg_id == 301
+
+    # 3. R01-B：高流量 >30 条（公告后 45 条刷屏 + 公告在 45 条刷屏之后），升序分页不漏抓
+    flood_msgs_early = [
+        SimpleNamespace(id=401, out=False, sender_id=9999, raw_text="禁制轰开！", reply_to=None),
+        *[SimpleNamespace(id=402 + i, out=False, sender_id=7777, raw_text=f"路人刷屏{i}", reply_to=None) for i in range(45)],
+    ]
+    monkeypatch.setattr(me_module.telethon_manager, "get_client", lambda _s: asyncio.sleep(0, result=_PagedBotClient(flood_msgs_early)))
+    res_flood1 = await me.wait_for_bot_message(
+        acc, group, bot_identifier="@game_bot", after_message_id=400, keywords=["禁制轰开"], duration_seconds=0.3, poll_interval_seconds=0.05
+    )
+    assert res_flood1.status == "success" and res_flood1.bot_reply_msg_id == 401
+
+    flood_msgs_late = [
+        *[SimpleNamespace(id=501 + i, out=False, sender_id=7777, raw_text=f"路人刷屏{i}", reply_to=None) for i in range(45)],
+        SimpleNamespace(id=546, out=False, sender_id=9999, raw_text="禁制轰开！", reply_to=None),
+    ]
+    monkeypatch.setattr(me_module.telethon_manager, "get_client", lambda _s: asyncio.sleep(0, result=_PagedBotClient(flood_msgs_late)))
+    res_flood2 = await me.wait_for_bot_message(
+        acc, group, bot_identifier="@game_bot", after_message_id=500, keywords=["禁制轰开"], duration_seconds=0.3, poll_interval_seconds=0.05
+    )
+    assert res_flood2.status == "success" and res_flood2.bot_reply_msg_id == 546
+
+    # 4/5/6. 跨轮清脏值 + 未知征兆/未知探路结果(D1=A) + 跨截止限流重试拦截(CR-05)
+    engine, raw_factory = await _make_db()
+    try:
+        async with raw_factory() as db:
+            db.add(AdminUser(id=1, username="admin", password_hash="x"))
+            db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群"))
+            db.add_all(
+                [
+                    Account(id=1, owner_user_id=1, name="船长", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),
+                    Account(id=2, owner_user_id=1, name="船员1", is_active=True, status=AccountStatus.ACTIVE, tags_json='["猎妖小号"]'),
+                ]
+            )
+            await db.commit()
+
+        lieyao_def = _get_template_playbook("activity_chuhai_lieyao")
+        for s in lieyao_def["steps"]:
+            if s.get("delay_between_members"):
+                s["delay_between_members"] = [0.0, 0.0]
+            if s.get("type") == "loop":
+                for sub in s["steps"]:
+                    if sub.get("delay_between_members"):
+                        sub["delay_between_members"] = [0.0, 0.0]
+        pb_id = await _create_pb_from_dict(raw_factory, lieyao_def)
+
+        monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+        monkeypatch.setattr(pe_module.rate_limiter, "check_all", lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}))
+
+        # 4 & 5: 第1日未知征兆 -> 船长 .探路 -> 未知结果走 {{vars.default_action}}(.护船)；第2日征兆超时(on_timeout=fail)不沿用旧动作
+        sent_r06: list[tuple[int, str]] = []
+        omen_calls = {"n": 0}
+
+        async def send_r06(account, group, content, **kwargs):
+            sent_r06.append((account.id, content))
+            if content == ".探路":
+                return InteractiveResult(True, "success", sent_message_id=705, bot_reply_text="从未见过的奇异天象", bot_reply_msg_id=706, extracted_vars={"scout_result": "从未见过的奇异天象"})
+            return InteractiveResult(True, "success", sent_message_id=701 + len(sent_r06), bot_reply_text="ok", bot_reply_msg_id=750 + len(sent_r06))
+
+        async def wait_r06(account, group, **kwargs):
+            if "征兆" in (kwargs.get("keywords") or []):
+                omen_calls["n"] += 1
+                if omen_calls["n"] == 1:
+                    return InteractiveResult(True, "success", bot_reply_text="海面征兆：未知紫霞", bot_reply_msg_id=720, extracted_vars={"omen_text": "海面征兆：未知紫霞"})
+                return InteractiveResult(False, "timeout", error="征兆超时")
+            return InteractiveResult(True, "success", bot_reply_text="第N日航向", bot_reply_msg_id=710 + omen_calls["n"])
+
+        monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_r06)
+        monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_r06)
+        run_r06 = await PlaybookExecutor().trigger_run(pb_id, 1, raw_factory, override_vars={"days": 2}, wait_completion=True)
+        assert run_r06 is not None and run_r06.status == PlaybookRunStatus.FAILED
+        # 第1日：未知征兆走船长 .探路 + 未知结果走默认 .护船；第2日：未再次发 .护船 或 .探路
+        assert [a for a, c in sent_r06 if c == ".探路"] == [1]
+        assert [a for a, c in sent_r06 if c == ".护船"] == [2]
+        ctx_after = json.loads(run_r06.context_vars_json)
+        assert "member_action" not in ctx_after and "omen_text" not in ctx_after
+
+        # 6. CR-05：距截止剩 1s 时遇限流退避(2s) -> 立即放弃重试不跨截止补发
+        clock = _FakeClock()
+        clk_exec = PlaybookExecutor()
+        monkeypatch.setattr(clk_exec, "_now_mono", clock.mono)
+        monkeypatch.setattr(clk_exec, "_now_wall", clock.wall)
+        monkeypatch.setattr(clk_exec, "_sample_rate_limit_backoff", lambda: 2.0)
+
+        rl_calls = {"n": 0}
+        async def always_group_limited(_a, _g):
+            rl_calls["n"] += 1
+            return {"allowed": False, "reason": "Group 1 rate limit"}
+
+        monkeypatch.setattr(pe_module.rate_limiter, "check_all", always_group_limited)
+        send_called = {"n": 0}
+        monkeypatch.setattr(pe_module.message_engine, "send", lambda *a, **kw: asyncio.sleep(0, result=(send_called.__setitem__("n", send_called["n"] + 1) or SendResult(True, 1))))
+
+        short_win_pb = {
+            "code": "deadline_retry_guard",
+            "name": "跨截止重试拦截",
+            "roles": {"leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1}},
+            "steps": [
+                {
+                    "id": "s1",
+                    "type": "send_command",
+                    "target_role": "leader",
+                    "execution_mode": "single",
+                    "command": ".test",
+                    "batch_timeout_seconds": 1.0,
+                    "on_deadline_exceeded": "fail",
+                }
+            ],
+        }
+        pb_dl_id = await _create_pb_from_dict(raw_factory, short_win_pb)
+        run_dl = await clk_exec.trigger_run(pb_dl_id, 1, raw_factory, wait_completion=True)
+        assert run_dl is not None and run_dl.status == PlaybookRunStatus.FAILED
+        assert rl_calls["n"] == 1  # 未重试
+        assert send_called["n"] == 0  # 未补发
+        await _assert_all_locks_released(raw_factory)
+
+        # 7. AC03-2 端到端：在循环内 wait 与 send_command 分别命中反挂机词 -> 停号、跳过清理、HUMAN_PAUSED、零验证回复
+        for hv_stage in ("in_loop_wait", "in_loop_send"):
+            async with raw_factory() as db:
+                for aid in (1, 2):
+                    a_obj = await db.get(Account, aid)
+                    a_obj.is_active = True
+                await db.commit()
+
+            cleanup_hv_sent: list[str] = []
+            monkeypatch.setattr(pe_module.rate_limiter, "check_all", lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}))
+            monkeypatch.setattr(pe_module.message_engine, "send", lambda a, g, c, **kw: asyncio.sleep(0, result=(cleanup_hv_sent.append(c) or SendResult(True, 9999))))
+
+            async def _hv_send_and_wait(account, group, content, **kwargs):
+                if hv_stage == "in_loop_send" and content.startswith(".航向"):
+                    return InteractiveResult(False, "human_verify", sent_message_id=9101, bot_reply_text="请完成验证码自证", bot_reply_msg_id=9102, matched_keywords=["验证码"], error="命中反挂机验证关键词: 验证码")
+                return InteractiveResult(True, "success", sent_message_id=9001 + account.id, bot_reply_text="ok", bot_reply_msg_id=9050 + account.id)
+
+            async def _hv_wait(account, group, **kwargs):
+                if hv_stage == "in_loop_wait":
+                    return InteractiveResult(False, "human_verify", bot_reply_text="检测到异常请 .自证", bot_reply_msg_id=9201, matched_keywords=["自证"], error="命中反挂机验证关键词: 自证")
+                return InteractiveResult(True, "success", bot_reply_text="第1日选择航向", bot_reply_msg_id=9200)
+
+            monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", _hv_send_and_wait)
+            monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", _hv_wait)
+
+            run_hv = await PlaybookExecutor().trigger_run(pb_id, 1, raw_factory, override_vars={"days": 1}, wait_completion=True)
+            assert run_hv is not None and run_hv.status == PlaybookRunStatus.HUMAN_PAUSED
+            assert cleanup_hv_sent == []  # 严禁执行清理或发任何验证回复
+            async with raw_factory() as db:
+                acc1 = await db.get(Account, 1)
+                assert acc1.is_active is False
+            await _assert_all_locks_released(raw_factory)
+    finally:
+        await engine.dispose()
+
+
+# =============================================================================
+# AC04：旧 all / 旧 wait 兼容、模板无损往返、递归/白名单校验与列宽安全(R10)
+# =============================================================================
+@pytest.mark.asyncio
+async def test_ac04_legacy_compat_validation_template_roundtrip_and_column_widths(monkeypatch):
+    engine, raw_factory = await _make_db()
+    monkeypatch.setattr("app.services.task_service.add_task_job", lambda t: asyncio.sleep(0, result=True))
+    monkeypatch.setattr("app.services.task_service.remove_task_job", lambda tid: asyncio.sleep(0, result=True))
+    monkeypatch.setattr("app.services.playbook_service.add_playbook_job", lambda pb: asyncio.sleep(0, result=True))
+    monkeypatch.setattr("app.services.playbook_service.remove_playbook_job", lambda pid: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(
+        scheduler_module,
+        "reconcile_task_jobs",
+        lambda ids, db_factory=None: asyncio.sleep(
+            0, result=SimpleNamespace(ok=True, failed_task_ids=[], errors={})
+        ),
+    )
+    monkeypatch.setattr("app.api.playbooks.async_session_factory", raw_factory)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(pe_module.rate_limiter, "check_all", lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}))
+
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+        db.add_all(
+            [
+                Account(id=1, owner_user_id=1, name="A1", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),
+                Account(id=2, owner_user_id=1, name="A2", is_active=True, status=AccountStatus.ACTIVE, tags_json='["小号"]'),
+            ]
+        )
+        await db.commit()
+
+    async def override_get_db():
+        async with raw_factory() as db:
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(id=1, username="admin1", password_hash="x", is_active=True)
+
+    try:
+        # 1. CR-01 & CR-06：旧 roles={"all": [1], "leader": [2]} + 旧 wait（默认 latest）
+        legacy_pb_id = await _create_pb_from_dict(
+            raw_factory,
+            {
+                "code": "legacy_all_role_pb",
+                "name": "旧 all 角色与旧 wait 兼容",
+                "roles": {
+                    "all": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1},
+                    "leader": {"selector": {"mode": "explicit", "account_ids": [2]}, "min_count": 1},
+                },
+                "steps": [
+                    {
+                        "id": "send_all_literal",
+                        "type": "send_command",
+                        "target_role": "all",
+                        "execution_mode": "sequential",
+                        "command": ".旧指令",
+                    },
+                    {
+                        "id": "legacy_wait",
+                        "type": "wait",
+                        "mode": "bot_keyword_or_timeout",
+                        "observer_role": "leader",
+                        "duration_seconds": 10,
+                        "poll_interval_seconds": 1,
+                        "keywords": ["结算"],
+                    },
+                ],
+            },
+        )
+        sent_legacy: list[int] = []
+        wait_kwargs_legacy: list[dict[str, Any]] = []
+
+        monkeypatch.setattr(pe_module.message_engine, "send", lambda acc, grp, content, **kw: asyncio.sleep(0, result=(sent_legacy.append(acc.id) or SendResult(True, message_id=900))))
+        monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", lambda acc, grp, **kw: asyncio.sleep(0, result=(wait_kwargs_legacy.append(kw) or InteractiveResult(True, "success", bot_reply_text="结算", bot_reply_msg_id=905))))
+
+        run_leg = await PlaybookExecutor().trigger_run(legacy_pb_id, 1, raw_factory, wait_completion=True)
+        assert run_leg is not None and run_leg.status == PlaybookRunStatus.COMPLETED
+        assert sent_legacy == [1]  # 严禁发给 acc2！
+        assert wait_kwargs_legacy[0]["after_message_id"] is None  # CR-06：旧 wait 固定传 None
+        assert wait_kwargs_legacy[0]["ignore_replies_to_others"] is False
+
+        # 2. 真实模板 dry-run -> import -> export 无损往返
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            bundle = _load_template_bundle()
+            r_dry = await client.post("/api/command-sets/import?dry_run=true", json=bundle)
+            assert r_dry.status_code == 200 and r_dry.json()["success"] is True
+            assert r_dry.json()["data"]["playbooks_created"] == len(bundle["playbooks"])
+
+            r_imp = await client.post("/api/command-sets/import?dry_run=false", json=bundle)
+            assert r_imp.status_code == 200 and r_imp.json()["success"] is True
+
+            r_exp = await client.get("/api/command-sets/export")
+            assert r_exp.status_code == 200 and r_exp.json()["success"] is True
+            exp_pbs = {p["code"]: p for p in r_exp.json()["data"]["playbooks"]}
+            assert "activity_guxiu_mixia" in exp_pbs and "activity_chuhai_lieyao" in exp_pbs
+            assert exp_pbs["activity_chuhai_lieyao"]["steps"][3]["type"] == "loop"
+            assert exp_pbs["activity_chuhai_lieyao"]["on_failure_steps"][0]["when"] == {
+                "var": "ctx.sailed_leader_count",
+                "op": "not_exists",
+            }
+
+            # 3. 递归与白名单校验矩阵（精准报步骤路径 ID 且原配置字节级不变）
+            async with raw_factory() as db:
+                pb_row = (await db.execute(select(Playbook).where(Playbook.code == "legacy_all_role_pb"))).scalar_one()
+                orig_steps_raw = pb_row.steps_json
+                orig_cleanup_raw = pb_row.on_failure_steps_json
+
+            invalid_cases = [
+                # 深度 > 3（4层嵌套 loop）
+                (
+                    {"steps": [{"id": "l1", "type": "loop", "max_iterations": 1, "steps": [{"id": "l2", "type": "loop", "max_iterations": 1, "steps": [{"id": "l3", "type": "loop", "max_iterations": 1, "steps": [{"id": "l4", "type": "loop", "max_iterations": 1, "steps": [{"id": "s", "type": "send_command", "target_role": "leader", "command": ".a"}]}]}]}]}]},
+                    "l1/l2/l3/l4",
+                ),
+                # 轮数 > 20
+                (
+                    {"steps": [{"id": "big_loop", "type": "loop", "max_iterations": 21, "steps": [{"id": "s", "type": "send_command", "target_role": "leader", "command": ".a"}]}]},
+                    "big_loop",
+                ),
+                # 步数 > 200（20 * 11 = 220）
+                (
+                    {"steps": [{"id": "many_steps", "type": "loop", "max_iterations": 20, "steps": [{"id": f"s{i}", "type": "send_command", "target_role": "leader", "command": ".a"} for i in range(11)]}]},
+                    "many_steps/",
+                ),
+                # 清理含 loop
+                (
+                    {"on_failure_steps": [{"id": "bad_cl_loop", "type": "loop", "max_iterations": 2, "steps": [{"id": "s", "type": "send_command", "target_role": "leader", "command": ".a"}]}]},
+                    "cleanup/bad_cl_loop",
+                ),
+                # ReDoS (a+)+
+                (
+                    {"steps": [{"id": "outer", "type": "loop", "max_iterations": 2, "steps": [{"id": "w_redos", "type": "wait", "mode": "bot_keyword_or_timeout", "observer_role": "leader", "extract_vars": {"x": "(a+)+$"}}]}]},
+                    "outer/w_redos",
+                ),
+                # map_var 含带空格 {{ ctx.x }}
+                (
+                    {"steps": [{"id": "outer", "type": "loop", "max_iterations": 2, "steps": [{"id": "bad_map", "type": "map_var", "source_var": "ctx.color", "target_var": "act", "rules": [{"match_type": "contains", "patterns": ["红"], "value": "{{ ctx.x }}"}], "default_value": ".a"}]}]},
+                    "outer/bad_map",
+                ),
+                # 未声明角色
+                (
+                    {"steps": [{"id": "bad_role_step", "type": "send_command", "target_role": "ghost_role", "command": ".a"}]},
+                    "bad_role_step",
+                ),
+                # 未声明 target_group
+                (
+                    {"steps": [{"id": "bad_grp_step", "type": "send_command", "target_group": "undeclared_grp", "command": ".a"}]},
+                    "bad_grp_step",
+                ),
+                # require_all_targets 与 min_success 冲突
+                (
+                    {"steps": [{"id": "conflict_req", "type": "send_command", "target_role": "leader", "command": ".a", "require_all_targets": True, "min_success": 1}]},
+                    "conflict_req",
+                ),
+            ]
+            for patch_payload, expected_path in invalid_cases:
+                r_bad = await client.put(f"/api/playbooks/{legacy_pb_id}", json=patch_payload)
+                assert r_bad.status_code == 200 and r_bad.json()["success"] is False
+                assert expected_path in r_bad.json()["message"], f"缺少路径 {expected_path}: {r_bad.json()}"
+
+            async with raw_factory() as db:
+                pb_after = await db.get(Playbook, legacy_pb_id)
+                assert pb_after.steps_json == orig_steps_raw
+                assert pb_after.on_failure_steps_json == orig_cleanup_raw
+
+        # 4. R10 列宽安全：超长嵌套路径(>120)与超长多角色名(>80)写入后 step_id<=100 且 role_name<=60
+        long_r1 = "role_alpha_" + "x" * 35
+        long_r2 = "role_beta_" + "y" * 35
+        long_pb_id = await _create_pb_from_dict(
+            raw_factory,
+            {
+                "code": "col_width_check",
+                "name": "列宽安全校验",
+                "roles": {
+                    long_r1: {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1},
+                    long_r2: {"selector": {"mode": "explicit", "account_ids": [2]}, "min_count": 1},
+                },
+                "steps": [
+                    {
+                        "id": "outer_loop_" + "a" * 50,
+                        "type": "loop",
+                        "max_iterations": 1,
+                        "steps": [
+                            {
+                                "id": "inner_step_" + "b" * 70,
+                                "type": "send_command",
+                                "target_roles": [long_r1, long_r2],
+                                "execution_mode": "sequential",
+                                "command": ".ping",
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        run_long = await PlaybookExecutor().trigger_run(long_pb_id, 1, raw_factory, wait_completion=True)
+        assert run_long is not None and run_long.status == PlaybookRunStatus.COMPLETED
+        async with raw_factory() as db:
+            rows = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_long.id))).scalars().all())
+            assert len(rows) == 2
+            for r in rows:
+                assert len(r.step_id) <= 100
+                assert len(r.role_name or "") <= 60
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+
+# =============================================================================
+# AC05：短事务、D6 静态预检精准矩阵、真实滑窗限流（5/60s、25/60s 40s反例、>=60s两正例、40/40直通）
+# =============================================================================
+@pytest.mark.asyncio
+async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits(monkeypatch):
+    engine, raw_factory = await _make_db()
+    tracker = _TrackingSessionFactory(raw_factory)
+    cfg = get_settings()
+
+    monkeypatch.setattr("app.services.playbook_service.add_playbook_job", lambda pb: asyncio.sleep(0, result=True))
+    monkeypatch.setattr("app.services.playbook_service.remove_playbook_job", lambda pid: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(
+        scheduler_module,
+        "reconcile_task_jobs",
+        lambda ids, db_factory=None: asyncio.sleep(
+            0, result=SimpleNamespace(ok=True, failed_task_ids=[], errors={})
+        ),
+    )
+    monkeypatch.setattr("app.api.playbooks.async_session_factory", raw_factory)
+    monkeypatch.setattr(scheduler_module, "async_session_factory", raw_factory)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+        db.add_all(
+            [
+                Account(id=1, owner_user_id=1, name="大号", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),
+                Account(id=2, owner_user_id=1, name="号2", is_active=True, status=AccountStatus.ACTIVE, tags_json='["秘匣小号","猎妖小号","池"]'),
+                Account(id=3, owner_user_id=1, name="号3", is_active=True, status=AccountStatus.ACTIVE, tags_json='["秘匣小号","猎妖小号","池"]'),
+                Account(id=4, owner_user_id=1, name="号4", is_active=True, status=AccountStatus.ACTIVE, tags_json='["秘匣小号","猎妖小号","池"]'),
+                Account(id=5, owner_user_id=1, name="号5", is_active=True, status=AccountStatus.ACTIVE, tags_json='["猎妖小号","池"]'),
+                Account(id=6, owner_user_id=1, name="号6", is_active=True, status=AccountStatus.ACTIVE, tags_json='["池"]'),
+            ]
+        )
+        await db.commit()
+
+    async def override_get_db():
+        async with raw_factory() as db:
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(id=1, username="admin1", password_hash="x", is_active=True)
+
+    try:
+        # ---- 3a: 2人×3轮无间隔（6条 > 5）-> 手动 run-now 与 定时 scheduler 均被拦截 ----
+        monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 5)
+        monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 30)
+        monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 10)
+        monkeypatch.setattr(cfg, "RATE_WINDOW_SECONDS", 60)
+
+        loop3_pb_id = await _create_pb_from_dict(
+            raw_factory,
+            {
+                "code": "two_by_three_loop",
+                "name": "2人3轮无间隔",
+                "roles": {"team": {"selector": {"mode": "explicit", "account_ids": [1, 2]}, "min_count": 2}},
+                "steps": [
+                    {
+                        "id": "r3",
+                        "type": "loop",
+                        "max_iterations": 3,
+                        "steps": [{"id": "s", "type": "send_command", "target_role": "team", "execution_mode": "sequential", "command": ".ping"}],
+                    }
+                ],
+            },
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_blk = await client.post(f"/api/playbooks/{loop3_pb_id}/run-now", json={})
+            assert r_blk.json()["success"] is False
+            assert r_blk.json()["data"]["rate_limit_blocked"] is True
+            assert r_blk.json()["data"]["capacity_check"]["estimated_peak_group_messages"] == 6
+
+        # 定时调度器也拦截（零建 PlaybookRun）
+        await scheduler_module._execute_playbook(loop3_pb_id)
+        async with raw_factory() as db:
+            runs_after_sched = list((await db.execute(select(PlaybookRun).where(PlaybookRun.playbook_id == loop3_pb_id))).scalars().all())
+            assert runs_after_sched == []
+
+        # ---- 3b: 无 limit 标签池 -> 静态预览 is_sufficient=False，运行触发按 DB 实查 5 人(5*2=10 > 5)阻断 ----
+        unbounded_pb_id = await _create_pb_from_dict(
+            raw_factory,
+            {
+                "code": "unbounded_tag_pool",
+                "name": "无上限标签池",
+                "roles": {"pool": {"selector": {"mode": "by_tags", "required_tags": ["池"], "limit": None}, "min_count": 1}},
+                "steps": [
+                    {"id": "s1", "type": "send_command", "target_role": "pool", "execution_mode": "sequential", "command": ".a"},
+                    {"id": "s2", "type": "send_command", "target_role": "pool", "execution_mode": "sequential", "command": ".b"},
+                ],
+            },
+        )
+        async with raw_factory() as db:
+            pb_u = await db.get(Playbook, unbounded_pb_id)
+            out_u = PlaybookService.build_playbook_out(pb_u)
+            assert out_u.capacity_check is not None
+            assert out_u.capacity_check.is_sufficient is False
+            assert out_u.capacity_check.count_unknown_roles == ["pool"]
+
+        with pytest.raises(PlaybookCapacityBlockedError) as exc_u:
+            await PlaybookExecutor().trigger_run(unbounded_pb_id, 1, raw_factory, enforce_rate_limit_check=True)
+        assert exc_u.value.capacity_check.estimated_peak_group_messages == 10  # DB 实查 5 人 × 2 步 = 10 > 5
+
+        # ---- 3c: 5人3日出海猎妖（互斥去重峰值 36）在 GROUP=25, GLOBAL=30 下静态如实阻断 ----
+        lieyao_def = _get_template_playbook("activity_chuhai_lieyao")
+        for s in lieyao_def["steps"]:
+            if s.get("delay_between_members"):
+                s["delay_between_members"] = [0.0, 0.0]
+            if s.get("type") == "loop":
+                for sub in s["steps"]:
+                    if sub.get("delay_between_members"):
+                        sub["delay_between_members"] = [0.0, 0.0]
+        lieyao_pb_id = await _create_pb_from_dict(raw_factory, lieyao_def)
+        cap_25 = PlaybookService.estimate_rate_capacity(
+            lieyao_def["roles"], lieyao_def["steps"], vars_map=lieyao_def["vars"],
+            group_rate_limit=25, global_rate_limit=30, account_rate_limit=10, rate_window_seconds=60,
+        )
+        assert cap_25.estimated_peak_group_messages == 36
+        assert cap_25.estimated_peak_account_messages == 8
+        assert cap_25.is_sufficient is False
+
+        # ---- 4a: 真实滑窗 5/60s：4人秘匣先拦截 -> ignore_rate_limit_check=True 放行但不绕真实限流 -> 5/5 撞限 -> require_all_targets 判 FAILED ----
+        mixia_def = _get_template_playbook("activity_guxiu_mixia")
+        for s in mixia_def["steps"]:
+            if s.get("delay_between_members"):
+                s["delay_between_members"] = [0.0, 0.0]
+        mixia_pb_id = await _create_pb_from_dict(raw_factory, mixia_def)
+
+        clock_4a = _FakeClock()
+        redis_4a = _SlidingWindowRedisStub(clock_4a)
+        monkeypatch.setattr(rl_module, "redis", redis_4a)
+        monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 5)
+        monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 30)
+        monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 10)
+
+        exec_4a = PlaybookExecutor()
+        monkeypatch.setattr(exec_4a, "_now_mono", clock_4a.mono)
+        monkeypatch.setattr(exec_4a, "_now_wall", clock_4a.wall)
+        monkeypatch.setattr(exec_4a, "_sample_rate_limit_backoff", lambda: 0.01)
+
+        with pytest.raises(PlaybookCapacityBlockedError):
+            await exec_4a.trigger_run(mixia_pb_id, 1, raw_factory, enforce_rate_limit_check=True)
+
+        sent_4a: list[tuple[int, str]] = []
+        observed_sessions_4a: list[int] = []
+
+        async def send_mixia_common(account, group, content, **kwargs):
+            observed_sessions_4a.append(tracker.active_sessions)
+            sent_4a.append((account.id, content))
+            if content.startswith(".古修秘匣"):
+                return InteractiveResult(True, "success", sent_message_id=10, bot_reply_text="发起(1/4)", bot_reply_msg_id=11)
+            if content == ".共探秘匣":
+                cnt = sum(1 for _, c in sent_4a if c == ".共探秘匣")
+                if cnt == 3:
+                    return InteractiveResult(True, "success", sent_message_id=16, bot_reply_text="入局(4/4)禁制轰开", bot_reply_msg_id=17, extracted_vars={"join_count": "4", "box_opened": "禁制轰开"})
+                return InteractiveResult(True, "success", sent_message_id=10 + cnt * 2, bot_reply_text=f"入局({cnt+1}/4)", bot_reply_msg_id=11 + cnt * 2, extracted_vars={"join_count": str(cnt+1)})
+            return InteractiveResult(True, "success", sent_message_id=20 + account.id, bot_reply_text="分宝成功", bot_reply_msg_id=30 + account.id)
+
+        monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_mixia_common)
+        monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", lambda *a, **kw: asyncio.sleep(0, result=InteractiveResult(True, "success", bot_reply_text="和平分宝", bot_reply_msg_id=99)))
+
+        run_4a = await exec_4a.trigger_run(
+            mixia_pb_id, 1, tracker,
+            enforce_rate_limit_check=True,
+            ignore_rate_limit_check=True,
+            wait_completion=True,
+        )
+        assert run_4a is not None and run_4a.status == PlaybookRunStatus.FAILED
+        assert len(sent_4a) == 5  # 1 open + 3 join + 1 share 用满 5/5，其余3人撞真实限流
+        assert [a for a, c in sent_4a if c == ".分宝"] == [1]
+        assert observed_sessions_4a and all(s == 0 for s in observed_sessions_4a)  # 短事务校验
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- 4b-①: 4人秘匣在 GROUP=25, GLOBAL=30 下不传强制标记直通 + 真实滑窗跑通 ----
+        clock_m25 = _FakeClock()
+        monkeypatch.setattr(rl_module, "redis", _SlidingWindowRedisStub(clock_m25))
+        monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 25)
+        monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 30)
+        sent_4a.clear()
+        exec_m25 = PlaybookExecutor()
+        monkeypatch.setattr(exec_m25, "_now_mono", clock_m25.mono)
+        monkeypatch.setattr(exec_m25, "_now_wall", clock_m25.wall)
+        run_m25 = await exec_m25.trigger_run(mixia_pb_id, 1, tracker, enforce_rate_limit_check=True, wait_completion=True)
+        assert run_m25 is not None and run_m25.status == PlaybookRunStatus.COMPLETED
+        assert len(sent_4a) == 8
+        await _assert_all_locks_released(raw_factory)
+
+        # 通用猎妖执行辅助（走真实滑窗 + 可控时钟）
+        async def _run_lieyao_with_real_window(
+            *,
+            grp_lim: int,
+            glb_lim: int,
+            ignore_check: bool,
+            inter_day_gap: float,
+            backoff_advance: float,
+        ):
+            clock = _FakeClock()
+            monkeypatch.setattr(rl_module, "redis", _SlidingWindowRedisStub(clock))
+            monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", grp_lim)
+            monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", glb_lim)
+            monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 10)
+            ex = PlaybookExecutor()
+            monkeypatch.setattr(ex, "_now_mono", clock.mono)
+            monkeypatch.setattr(ex, "_now_wall", clock.wall)
+            monkeypatch.setattr(ex, "_sample_rate_limit_backoff", lambda: 0.001)
+
+            orig_sleep = ex._interruptible_sleep
+            async def fast_advance_sleep(secs, *events):
+                # 仅在限流重试（0.001s 标记）时推进虚拟时钟 backoff_advance 秒（如 2.0s），绝不加速心跳协程
+                if abs(secs - 0.001) < 1e-6:
+                    clock.advance(backoff_advance)
+                    return await orig_sleep(0.0, *events)
+                return await orig_sleep(secs, *events)
+            monkeypatch.setattr(ex, "_interruptible_sleep", fast_advance_sleep)
+
+            sent_log: list[tuple[float, int, str]] = []
+            day_wait_count = {"n": 0}
+            seq = {"id": 5000}
+
+            async def _send(account, group, content, **kwargs):
+                seq["id"] += 2
+                clock.advance(0.25)  # 批内每条发信推进 0.25s（16条=4s，10条=2.5s，批内远小于30s/45s）
+                sent_log.append((clock.t, account.id, content))
+                if content == ".探路" and account.id == 1:
+                    return InteractiveResult(True, "success", sent_message_id=seq["id"], bot_reply_text="妖兽群", bot_reply_msg_id=seq["id"] + 1, extracted_vars={"scout_result": "妖兽群"})
+                return InteractiveResult(True, "success", sent_message_id=seq["id"], bot_reply_text="ok", bot_reply_msg_id=seq["id"] + 1)
+
+            async def _wait(account, group, **kwargs):
+                seq["id"] += 1
+                mc = kwargs.get("match_contains") or ""
+                if "第2日" in mc or "第3日" in mc:
+                    day_wait_count["n"] += 1
+                    clock.advance(inter_day_gap)
+                if "征兆" in (kwargs.get("keywords") or []):
+                    return InteractiveResult(True, "success", bot_reply_text="海面征兆：暗流", bot_reply_msg_id=seq["id"], bot_reply_date=clock.wall(), extracted_vars={"omen_text": "海面征兆：暗流"})
+                if "返航" in "".join(kwargs.get("keywords") or []):
+                    return InteractiveResult(True, "success", bot_reply_text="【深海航线·返航】", bot_reply_msg_id=seq["id"], bot_reply_date=clock.wall())
+                return InteractiveResult(True, "success", bot_reply_text=f"{mc}航向", bot_reply_msg_id=seq["id"], bot_reply_date=clock.wall())
+
+            monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", _send)
+            monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", _wait)
+
+            run = await ex.trigger_run(
+                lieyao_pb_id, 1, raw_factory,
+                enforce_rate_limit_check=True,
+                ignore_rate_limit_check=ignore_check,
+                wait_completion=True,
+            )
+            await _assert_all_locks_released(raw_factory)
+            return run, sent_log
+
+        # ---- 4b-②: 5人3日无间隔猎妖在 GROUP=40, GLOBAL=40 下不传强制标记直通并跑通 ----
+        run_40, sent_40 = await _run_lieyao_with_real_window(
+            grp_lim=40, glb_lim=40, ignore_check=False, inter_day_gap=0.0, backoff_advance=2.0
+        )
+        assert run_40 is not None and run_40.status == PlaybookRunStatus.COMPLETED
+        assert len(sent_40) == 36
+
+        # ---- 4b-③: 25/60s 40s 反例（CR-03）：先预检阻断 -> 强制放行但不绕真实限流 -> 16+10=26 > 25 第26条撞限 FAILED ----
+        monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 25)
+        monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 30)
+        with pytest.raises(PlaybookCapacityBlockedError):
+            await PlaybookExecutor().trigger_run(lieyao_pb_id, 1, raw_factory, enforce_rate_limit_check=True)
+
+        run_40s_counter, sent_40s = await _run_lieyao_with_real_window(
+            grp_lim=25, glb_lim=30, ignore_check=True, inter_day_gap=40.0, backoff_advance=2.0
+        )
+        assert run_40s_counter is not None and run_40s_counter.status == PlaybookRunStatus.FAILED
+        assert len(sent_40s) == 25  # 前 16 + 次日前 9 = 25 成功，第 26 条撞限且 2 次 2s 退避后仍在 <60s 内失败收口！
+
+        # ---- 4b-④: 25/60s 模拟 Bot 延迟 >=60s 正例（非配置下界）：先预检阻断 -> 强制放行走真实滑窗 -> 峰值16<=25 COMPLETED ----
+        run_60s_sim, sent_60s = await _run_lieyao_with_real_window(
+            grp_lim=25, glb_lim=30, ignore_check=True, inter_day_gap=60.5, backoff_advance=2.0
+        )
+        assert run_60s_sim is not None and run_60s_sim.status == PlaybookRunStatus.COMPLETED
+        assert len(sent_60s) == 36
+
+        # ---- 4b-⑤: 25/60s 配置级静态下界正例（独立通用剧本轮尾 wait(fixed, 60)，不传 ignore_rate_limit_check 直通！）----
+        spaced_generic_pb = {
+            "code": "generic_5p_3r_fixed60",
+            "name": "通用5人3轮带60秒轮尾冷却",
+            "roles": {
+                "leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1},
+                "members": {"selector": {"mode": "explicit", "account_ids": [2, 3, 4, 5]}, "min_count": 4},
+            },
+            "steps": [
+                {"id": "init1", "type": "send_command", "target_role": "leader", "execution_mode": "single", "command": ".开局"},
+                {"id": "init2", "type": "send_command", "target_role": "members", "execution_mode": "sequential", "command": ".入队"},
+                {"id": "init3", "type": "send_command", "target_role": "leader", "execution_mode": "single", "command": ".出发"},
+                {
+                    "id": "rounds",
+                    "type": "loop",
+                    "max_iterations": 3,
+                    "steps": [
+                        {"id": "all_act1", "type": "send_command", "target_scope": "all_roles", "execution_mode": "sequential", "command": ".阶段一"},
+                        {"id": "all_act2", "type": "send_command", "target_scope": "all_roles", "execution_mode": "sequential", "command": ".阶段二"},
+                        {"id": "cooldown", "type": "wait", "mode": "fixed", "duration_seconds": 60},
+                    ],
+                },
+            ],
+        }
+        spaced_pb_id = await _create_pb_from_dict(raw_factory, spaced_generic_pb)
+        cap_spaced = PlaybookService.estimate_rate_capacity(
+            spaced_generic_pb["roles"], spaced_generic_pb["steps"],
+            group_rate_limit=25, global_rate_limit=30, account_rate_limit=10, rate_window_seconds=60,
+        )
+        assert cap_spaced.estimated_peak_group_messages == 16
+        assert cap_spaced.is_sufficient is True
+
+        clock_sp = _FakeClock()
+        monkeypatch.setattr(rl_module, "redis", _SlidingWindowRedisStub(clock_sp))
+        monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 25)
+        monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 30)
+        ex_sp = PlaybookExecutor()
+        monkeypatch.setattr(ex_sp, "_now_mono", clock_sp.mono)
+        monkeypatch.setattr(ex_sp, "_now_wall", clock_sp.wall)
+
+        orig_sp_sleep = ex_sp._interruptible_sleep
+        async def fast_fixed_sleep(secs, *events):
+            # 仅加速 60s 固定冷却 wait，不加速心跳协程
+            if abs(secs - 60.0) < 1e-6:
+                clock_sp.advance(secs)
+                return await orig_sp_sleep(0.0, *events)
+            return await orig_sp_sleep(secs, *events)
+
+        monkeypatch.setattr(ex_sp, "_interruptible_sleep", fast_fixed_sleep)
+        sent_sp: list[int] = []
+        monkeypatch.setattr(pe_module.message_engine, "send", lambda acc, grp, content, **kw: asyncio.sleep(0, result=(sent_sp.append(acc.id) or SendResult(True, message_id=7000 + len(sent_sp)))))
+
+        # 不传 ignore_rate_limit_check，静态预检直通 + 真实滑窗跑通！
+        run_sp = await ex_sp.trigger_run(spaced_pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+        assert run_sp is not None and run_sp.status == PlaybookRunStatus.COMPLETED
+        assert len(sent_sp) == 36
+        await _assert_all_locks_released(raw_factory)
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+
+# =============================================================================
+# AC06：后台零代码空白新建第三活动「协同签到」（无模板/无改代码/快照与互斥分离/早停/权限与校验隔离）
+# =============================================================================
+@pytest.mark.asyncio
+async def test_ac06_zero_code_third_activity_checkin_snapshot_early_exit_and_isolation(monkeypatch):
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 25)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 30)
+    monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 10)
+    monkeypatch.setattr("app.services.playbook_service.add_playbook_job", lambda pb: asyncio.sleep(0, result=True))
+    monkeypatch.setattr("app.services.playbook_service.remove_playbook_job", lambda pid: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(
+        scheduler_module,
+        "reconcile_task_jobs",
+        lambda ids, db_factory=None: asyncio.sleep(
+            0, result=SimpleNamespace(ok=True, failed_task_ids=[], errors={})
+        ),
+    )
+    monkeypatch.setattr("app.api.playbooks.async_session_factory", raw_factory)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(pe_module.rate_limiter, "check_all", lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}))
+
+    async with raw_factory() as db:
+        db.add_all(
+            [
+                AdminUser(id=1, username="adminA", password_hash="x", is_active=True),
+                AdminUser(id=2, username="adminB", password_hash="x", is_active=True),
+            ]
+        )
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="签到群", is_active=True))
+        db.add_all(
+            [
+                Account(id=1, owner_user_id=1, name="队长", is_active=True, status=AccountStatus.ACTIVE),
+                Account(id=2, owner_user_id=1, name="队员1", is_active=True, status=AccountStatus.ACTIVE),
+                Account(id=3, owner_user_id=1, name="队员2", is_active=True, status=AccountStatus.ACTIVE),
+            ]
+        )
+        await db.commit()
+
+    user_holder = {"user": AdminUser(id=1, username="adminA", password_hash="x", is_active=True)}
+
+    async def override_get_db():
+        async with raw_factory() as db:
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_admin_user] = lambda: user_holder["user"]
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. 不导模板、不改代码，空白新建“协同签到”
+            checkin_payload = {
+                "code": "custom_team_checkin",
+                "name": "协同签到",
+                "description": "后台空白新建的第三通用活动",
+                "group_id": 1,
+                "bot_identifier": "@checkin_bot",
+                "trigger_type": "manual",
+                "exclusive_lock": True,
+                "max_lock_ttl_seconds": 300,
+                "vars": {"red_cmd": "收到甲", "blue_cmd": "收到乙"},
+                "roles": {
+                    "leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1},
+                    "members": {"selector": {"mode": "explicit", "account_ids": [2, 3]}, "min_count": 2},
+                },
+                "steps": [
+                    {
+                        "id": "checkin_rounds",
+                        "type": "loop",
+                        "max_iterations": 2,
+                        "index_var": "round",
+                        "start_index": 1,
+                        "reset_vars": ["color", "reply_cmd"],
+                        "break_when": {"var": "ctx.ended_early_reason", "op": "exists"},
+                        "steps": [
+                            {
+                                "id": "wait_color",
+                                "type": "wait",
+                                "mode": "bot_keyword_or_timeout",
+                                "observer_role": "leader",
+                                "duration_seconds": 30,
+                                "poll_interval_seconds": 0.1,
+                                "cursor_mode": "continue",
+                                "ignore_replies_to_others": True,
+                                "keywords": ["颜色"],
+                                "extract_vars": {"color": "颜色[：:]\\s*(红|蓝)"},
+                                "required_vars": ["color"],
+                                "early_exit_keywords": ["活动结束"],
+                                "early_exit_var": "ended_early_reason",
+                                "on_timeout": "fail",
+                            },
+                            {
+                                "id": "map_action",
+                                "type": "map_var",
+                                "when": {"var": "ctx.ended_early_reason", "op": "not_exists"},
+                                "source_var": "ctx.color",
+                                "target_var": "reply_cmd",
+                                "rules": [
+                                    {"match_type": "equals", "patterns": ["红"], "value": "{{vars.red_cmd}}"},
+                                    {"match_type": "equals", "patterns": ["蓝"], "value": "{{vars.blue_cmd}}"},
+                                ],
+                                "default_value": "收到默认",
+                                "on_unmatched": "use_default",
+                            },
+                            {
+                                "id": "members_reply",
+                                "type": "send_command",
+                                "when": {"var": "ctx.ended_early_reason", "op": "not_exists"},
+                                "target_role": "members",
+                                "execution_mode": "sequential",
+                                "command": "{{ctx.reply_cmd}}",
+                                "require_all_targets": True,
+                            },
+                        ],
+                    }
+                ],
+                "on_failure_steps": [],
+            }
+            r_create = await client.post("/api/playbooks", json=checkin_payload)
+            assert r_create.status_code == 200 and r_create.json()["success"] is True
+            pb_id = r_create.json()["data"]["id"]
+
+            # 刷新重读无损校验
+            r_get = await client.get(f"/api/playbooks/{pb_id}")
+            got = r_get.json()["data"]
+            assert got["steps"][0]["id"] == "checkin_rounds"
+            assert got["steps"][0]["steps"][0]["cursor_mode"] == "continue"
+            assert got["steps"][0]["steps"][0]["ignore_replies_to_others"] is True
+            assert got["steps"][0]["steps"][2]["require_all_targets"] is True
+
+            # 2 & 3. 运行中修改配置与快照隔离（与并发互斥分开测）
+            executor = PlaybookExecutor()
+            round2_entered = asyncio.Event()
+            round2_release = asyncio.Event()
+            sent_run1: list[tuple[int, str]] = []
+            wait_idx_r1 = {"n": 0}
+
+            async def wait_r1(account, group, **kwargs):
+                wait_idx_r1["n"] += 1
+                if wait_idx_r1["n"] == 1:
+                    return InteractiveResult(True, "success", bot_reply_text="第1轮 颜色：红", bot_reply_msg_id=801, extracted_vars={"color": "红"})
+                round2_entered.set()
+                await round2_release.wait()
+                return InteractiveResult(True, "success", bot_reply_text="第2轮 颜色：蓝", bot_reply_msg_id=802, extracted_vars={"color": "蓝"})
+
+            async def send_r1(account, group, content, **kwargs):
+                sent_run1.append((account.id, content))
+                return SendResult(True, message_id=810 + len(sent_run1))
+
+            monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_r1)
+            monkeypatch.setattr(pe_module.message_engine, "send", send_r1)
+
+            run1_start = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=False)
+            await asyncio.wait_for(round2_entered.wait(), timeout=3.0)
+
+            # 独立验证并发互斥：Run #1 持锁运行中，同账号并发启动被拒绝
+            run_conflict = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+            assert run_conflict is not None and run_conflict.status == PlaybookRunStatus.FAILED
+            assert "互斥锁" in (run_conflict.error_message or "") or "占用" in (run_conflict.error_message or "") or "锁" in (run_conflict.error_message or "")
+
+            # Run #1 暂停等待第2轮期间，管理员在后台把蓝映射改为 "收到丙"
+            r_upd_blue = await client.put(f"/api/playbooks/{pb_id}", json={"vars": {"red_cmd": "收到甲", "blue_cmd": "收到丙"}})
+            assert r_upd_blue.status_code == 200 and r_upd_blue.json()["success"] is True
+
+            # 放行 Run #1 第 2 轮 -> 必须仍按旧快照发 "收到乙" 并释放锁
+            round2_release.set()
+            bg1 = executor._running_tasks.get(run1_start.id)
+            if bg1:
+                await bg1
+            async with raw_factory() as db:
+                r1_final = await db.get(PlaybookRun, run1_start.id)
+                assert r1_final.status == PlaybookRunStatus.COMPLETED
+                r1_steps = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run1_start.id))).scalars().all())
+                assert any(s.step_id == "checkin_rounds[1]/members_reply" for s in r1_steps)
+                assert any(s.step_id == "checkin_rounds[2]/members_reply" for s in r1_steps)
+            assert sent_run1 == [(2, "收到甲"), (3, "收到甲"), (2, "收到乙"), (3, "收到乙")]
+            await _assert_all_locks_released(raw_factory)
+
+            # Run #2 用同账号启动 -> 必须按新配置发 "收到丙"
+            sent_run2: list[tuple[int, str]] = []
+            wait_idx_r2 = {"n": 0}
+            async def wait_r2(account, group, **kwargs):
+                wait_idx_r2["n"] += 1
+                if wait_idx_r2["n"] == 1:
+                    return InteractiveResult(True, "success", bot_reply_text="颜色：红", bot_reply_msg_id=851, extracted_vars={"color": "红"})
+                return InteractiveResult(True, "success", bot_reply_text="颜色：蓝", bot_reply_msg_id=852, extracted_vars={"color": "蓝"})
+            monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_r2)
+            monkeypatch.setattr(pe_module.message_engine, "send", lambda acc, grp, content, **kw: asyncio.sleep(0, result=(sent_run2.append((acc.id, content)) or SendResult(True, message_id=860))))
+            run2 = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+            assert run2 is not None and run2.status == PlaybookRunStatus.COMPLETED
+            assert sent_run2 == [(2, "收到甲"), (3, "收到甲"), (2, "收到丙"), (3, "收到丙")]
+            await _assert_all_locks_released(raw_factory)
+
+            # 4. 第 1 轮注入无轮次字样的 "活动结束" -> early_exit、map/send SKIPPED、__break__ 跳出不跑第2轮、COMPLETED
+            sent_early: list[tuple[int, str]] = []
+            wait_early_calls = {"n": 0}
+            async def wait_early(account, group, **kwargs):
+                wait_early_calls["n"] += 1
+                return InteractiveResult(True, "early_exit", bot_reply_text="活动结束，感谢参与", bot_reply_msg_id=890, matched_keywords=["活动结束"])
+            monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_early)
+            monkeypatch.setattr(pe_module.message_engine, "send", lambda acc, grp, content, **kw: asyncio.sleep(0, result=(sent_early.append((acc.id, content)) or SendResult(True, 891))))
+
+            run_early = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+            assert run_early is not None and run_early.status == PlaybookRunStatus.COMPLETED
+            assert wait_early_calls["n"] == 1
+            assert sent_early == []
+            async with raw_factory() as db:
+                st_early = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_early.id).order_by(PlaybookRunStep.id.asc()))).scalars().all())
+                status_by_id = {s.step_id: s.status for s in st_early}
+                assert status_by_id["checkin_rounds[1]/wait_color"] == PlaybookStepStatus.SUCCESS
+                assert status_by_id["checkin_rounds[1]/map_action"] == PlaybookStepStatus.SKIPPED
+                assert status_by_id["checkin_rounds[1]/members_reply"] == PlaybookStepStatus.SKIPPED
+                assert status_by_id["checkin_rounds[1]/__break__"] == PlaybookStepStatus.SKIPPED
+                assert not any(sid.startswith("checkin_rounds[2]/") for sid in status_by_id)
+            await _assert_all_locks_released(raw_factory)
+
+            # 5. 跨管理员隔离与非法配置原库零污染
+            async with raw_factory() as db:
+                pb_before = await db.get(Playbook, pb_id)
+                orig_steps_snapshot = pb_before.steps_json
+                orig_vars_snapshot = pb_before.vars_json
+
+            user_holder["user"] = AdminUser(id=2, username="adminB", password_hash="x", is_active=True)
+            r_cross = await client.put(f"/api/playbooks/{pb_id}", json={"name": "越权修改"})
+            assert r_cross.json()["success"] is False
+            assert r_cross.json()["message"] == "Playbook not found"
+
+            user_holder["user"] = AdminUser(id=1, username="adminA", password_hash="x", is_active=True)
+            for bad_body, expect_path in [
+                (
+                    {"steps": [{"id": "checkin_rounds", "type": "loop", "max_iterations": 2, "steps": [{"id": "wait_color", "type": "wait", "mode": "bot_keyword_or_timeout", "observer_role": "leader", "extract_vars": {"color": "(a+)+"}}]}]},
+                    "checkin_rounds/wait_color",
+                ),
+                (
+                    {"steps": [{"id": "checkin_rounds", "type": "loop", "max_iterations": 2, "steps": [{"id": "members_reply", "type": "send_command", "target_role": "missing_role", "command": ".hi"}]}]},
+                    "checkin_rounds/members_reply",
+                ),
+                (
+                    {"steps": [{"id": "checkin_rounds", "type": "loop", "max_iterations": 2, "steps": [{"id": "map_action", "type": "map_var", "source_var": "ctx.color", "target_var": "reply_cmd", "rules": [{"match_type": "equals", "patterns": ["红"], "value": "{{ ctx.color }}"}], "default_value": "默认"}]}]},
+                    "checkin_rounds/map_action",
+                ),
+            ]:
+                r_err = await client.put(f"/api/playbooks/{pb_id}", json=bad_body)
+                assert r_err.json()["success"] is False
+                assert expect_path in r_err.json()["message"]
+
+            async with raw_factory() as db:
+                pb_after = await db.get(Playbook, pb_id)
+                assert pb_after.steps_json == orig_steps_snapshot
+                assert pb_after.vars_json == orig_vars_snapshot
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+
+# =============================================================================
+# CR-CODE-01：真实模板 + 真实 MessageEngine（仅模拟 Telegram 客户端，无双桩）
+# =============================================================================
+class _FakeTelegramGroupBus:
+    """仅模拟 Telegram 群消息总线与 Telethon 客户端，直连真实 PlaybookExecutor + MessageEngine。"""
+
+    def __init__(
+        self,
+        *,
+        bot_user_id: int = 99999,
+        bot_username: str = "xiuxian_bot",
+        clock: _FakeClock | None = None,
+    ):
+        self.bot_user_id = bot_user_id
+        self.bot_username = bot_username
+        self.clock = clock
+        self.next_id = 100
+        self.messages: list[dict[str, Any]] = []
+        self.sent_log: list[tuple[int, int, str]] = []  # (account_id, msg_id, text)
+        self.on_send = None  # optional callback(bus, account_id, msg_id, text)
+        self.on_get_messages = None  # optional callback(bus, viewer_account_id, min_id)
+        self.user_profiles: dict[int, tuple[int, str, str]] = {}  # account_id -> (tg_uid, username, first_name)
+
+    def _now_dt(self) -> datetime:
+        return self.clock.wall() if self.clock is not None else datetime.now(timezone.utc)
+
+    def register_account(self, account_id: int, tg_uid: int, username: str, first_name: str = "") -> None:
+        self.user_profiles[account_id] = (tg_uid, username, first_name)
+
+    def post_bot_message(
+        self,
+        text: str,
+        *,
+        reply_to_msg_id: int | None = None,
+        entities: list[Any] | None = None,
+        msg_date: datetime | None = None,
+    ) -> int:
+        self.next_id += 1
+        mid = self.next_id
+        self.messages.append(
+            {
+                "id": mid,
+                "sender_id": self.bot_user_id,
+                "sender_username": self.bot_username,
+                "text": text,
+                "reply_to_msg_id": reply_to_msg_id,
+                "entities": list(entities or []),
+                "date": msg_date or self._now_dt(),
+            }
+        )
+        return mid
+
+    def post_user_message(self, account_id: int, text: str) -> int:
+        self.next_id += 1
+        mid = self.next_id
+        tg_uid, username, _ = self.user_profiles.get(
+            account_id, (10000 + account_id, f"acc{account_id}", f"Acc{account_id}")
+        )
+        self.messages.append(
+            {
+                "id": mid,
+                "sender_id": tg_uid,
+                "sender_username": username,
+                "text": text,
+                "reply_to_msg_id": None,
+                "entities": [],
+                "date": self._now_dt(),
+            }
+        )
+        self.sent_log.append((account_id, mid, text))
+        if self.on_send is not None:
+            self.on_send(self, account_id, mid, text)
+        return mid
+
+    def make_client(self, account_id: int):
+        bus = self
+        tg_uid, username, first_name = bus.user_profiles.get(
+            account_id, (10000 + account_id, f"acc{account_id}", f"Acc{account_id}")
+        )
+
+        class _Client:
+            def __init__(self):
+                self.connected = True
+
+            def is_connected(self):
+                return self.connected
+
+            async def disconnect(self):
+                self.connected = False
+
+            async def get_me(self):
+                return SimpleNamespace(id=tg_uid, username=username, first_name=first_name)
+
+            async def get_entity(self, target):
+                t = str(target or "").lstrip("@").lower()
+                if t == bus.bot_username.lower():
+                    return SimpleNamespace(id=bus.bot_user_id, username=bus.bot_username)
+                return SimpleNamespace(id=-1001)
+
+            async def send_message(self, entity, content):
+                mid = bus.post_user_message(account_id, content)
+                return SimpleNamespace(id=mid)
+
+            async def get_messages(self, entity, limit=25, min_id=0, reverse=False):
+                if bus.on_get_messages is not None:
+                    bus.on_get_messages(bus, account_id, min_id)
+                rows = [m for m in bus.messages if m["id"] > (min_id or 0)]
+                if reverse:
+                    rows = sorted(rows, key=lambda r: r["id"])[:limit]
+                else:
+                    rows = sorted(rows, key=lambda r: r["id"], reverse=True)[:limit]
+                out = []
+                for m in rows:
+                    reply_to = (
+                        SimpleNamespace(reply_to_msg_id=m["reply_to_msg_id"], reply_to_top_id=None)
+                        if m["reply_to_msg_id"] is not None
+                        else None
+                    )
+                    out.append(
+                        SimpleNamespace(
+                            id=m["id"],
+                            out=(m["sender_id"] == tg_uid),
+                            sender_id=m["sender_id"],
+                            sender_username=m["sender_username"],
+                            raw_text=m["text"],
+                            date=m["date"],
+                            reply_to=reply_to,
+                            entities=m["entities"],
+                        )
+                    )
+                return out
+
+        return _Client()
+
+
+@pytest.mark.asyncio
+async def test_cr_code_01_real_templates_through_real_message_engine(monkeypatch):
+    """CR-CODE-01：真实两模板 + 真实两层消息逻辑（仅模拟 Telegram），验紧邻/合并公告、末次分宝广播、起锚合并首日与船长探路防串船。"""
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 20)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(
+        pe_module.rate_limiter,
+        "check_all",
+        lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+    )
+
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+        db.add_all(
+            [
+                Account(id=1, owner_user_id=1, name="大号", session_data="sess_1", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),
+                Account(id=2, owner_user_id=1, name="小号1", session_data="sess_2", is_active=True, status=AccountStatus.ACTIVE, tags_json='["秘匣小号","猎妖小号"]'),
+                Account(id=3, owner_user_id=1, name="小号2", session_data="sess_3", is_active=True, status=AccountStatus.ACTIVE, tags_json='["秘匣小号","猎妖小号"]'),
+                Account(id=4, owner_user_id=1, name="小号3", session_data="sess_4", is_active=True, status=AccountStatus.ACTIVE, tags_json='["猎妖小号"]'),
+                Account(id=5, owner_user_id=1, name="小号4", session_data="sess_5", is_active=True, status=AccountStatus.ACTIVE, tags_json='["猎妖小号"]'),
+            ]
+        )
+        await db.commit()
+
+    def _speed_up_template(tpl: dict[str, Any]) -> dict[str, Any]:
+        for s in tpl["steps"]:
+            if s.get("delay_between_members"):
+                s["delay_between_members"] = [0.0, 0.0]
+            if s.get("wait_reply"):
+                s["wait_reply"]["poll_interval_seconds"] = 0.05
+            if s.get("type") == "wait":
+                s["poll_interval_seconds"] = 0.05
+                s["duration_seconds"] = min(float(s.get("duration_seconds") or 5), 5.0)
+            if s.get("type") == "loop":
+                for sub in s["steps"]:
+                    if sub.get("delay_between_members"):
+                        sub["delay_between_members"] = [0.0, 0.0]
+                    if sub.get("wait_reply"):
+                        sub["wait_reply"]["poll_interval_seconds"] = 0.05
+                    if sub.get("type") == "wait":
+                        sub["poll_interval_seconds"] = 0.05
+                        sub["duration_seconds"] = min(float(sub.get("duration_seconds") or 5), 5.0)
+        return tpl
+
+    try:
+        # ---- 1A：真实古修秘匣 3 人局：无关噪声广播被过滤 + 末次 .分宝 仅收到「和平分宝」广播公告 -> share_loot 与 wait_settle 均成功消费一次 ----
+        mixia_tpl = _speed_up_template(_get_template_playbook("activity_guxiu_mixia"))
+        mixia_pb_id = await _create_pb_from_dict(raw_factory, mixia_tpl, bot_identifier="@xiuxian_bot")
+
+        bus_1a = _FakeTelegramGroupBus()
+        for i in range(1, 6):
+            bus_1a.register_account(i, 10000 + i, f"player{i}", f"Player{i}")
+
+        session_to_acc = {f"sess_{i}": i for i in range(1, 6)}
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus_1a.make_client(session_to_acc[sess])),
+        )
+
+        join_cnt_1a = {"n": 0}
+        loot_cnt_1a = {"n": 0}
+        settle_msg_id_1a = {"id": None}
+
+        def on_send_1a(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            if text.startswith(".古修秘匣"):
+                bus.post_bot_message("古修秘匣发起成功(1/4)", reply_to_msg_id=mid)
+            elif text == ".共探秘匣":
+                join_cnt_1a["n"] += 1
+                bus.post_bot_message(f"入局成功({join_cnt_1a['n'] + 1}/4)", reply_to_msg_id=mid)
+            elif text == ".破匣":
+                # 拆分：先直回确认，再发紧邻禁制轰开广播
+                bus.post_bot_message("施法破匣中...", reply_to_msg_id=mid)
+                bus.post_bot_message("【古修秘匣】禁制轰开，请45秒内.分宝！")
+            elif text == ".分宝":
+                loot_cnt_1a["n"] += 1
+                if loot_cnt_1a["n"] == 1:
+                    # 夹杂一条无关群广播，必须被 direct_or_mention 过滤而非误判成功！
+                    bus.post_bot_message("【世界广播】东海妖王刷新")
+                    bus.post_bot_message("你已参与分宝", reply_to_msg_id=mid)
+                elif loot_cnt_1a["n"] == 2:
+                    bus.post_bot_message("@player2 你已参与分宝")
+                else:
+                    # 末次分宝：Bot 仅发一条和平分宝结算广播，无单独直回！
+                    settle_msg_id_1a["id"] = bus.post_bot_message("【古修秘匣】全员完成，和平分宝结算完成！")
+
+        bus_1a.on_send = on_send_1a
+        run_1a = await PlaybookExecutor().trigger_run(mixia_pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+        assert run_1a is not None and run_1a.status == PlaybookRunStatus.COMPLETED
+        assert [(a, t) for a, _, t in bus_1a.sent_log] == [
+            (1, ".古修秘匣 20000"),
+            (2, ".共探秘匣"),
+            (3, ".共探秘匣"),
+            (1, ".破匣"),
+            (1, ".分宝"),
+            (2, ".分宝"),
+            (3, ".分宝"),
+        ]
+        async with raw_factory() as db:
+            steps_1a = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_1a.id))).scalars().all())
+            ws_rows = [s for s in steps_1a if s.step_id == "wait_settle"]
+            assert len(ws_rows) == 1 and ws_rows[0].status == PlaybookStepStatus.SUCCESS
+            assert ws_rows[0].bot_reply_msg_id == settle_msg_id_1a["id"]
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- 1A-2：真实古修秘匣 4 人局改额 50000：第 4 人 .共探秘匣 合并「禁制轰开」+ 末次 .分宝 合并直回「和平分宝」-> 跳过破匣/wait_box_open 且 wait_settle 消费合并直回一次 ----
+        async with raw_factory() as db:
+            acc4 = await db.get(Account, 4)
+            acc4.tags_json = '["秘匣小号","猎妖小号"]'
+            await db.commit()
+
+        bus_1a2 = _FakeTelegramGroupBus()
+        for i in range(1, 6):
+            bus_1a2.register_account(i, 15000 + i, f"p4_{i}", f"P4_{i}")
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus_1a2.make_client(session_to_acc[sess])),
+        )
+        join_cnt_1a2 = {"n": 0}
+        loot_cnt_1a2 = {"n": 0}
+        merged_settle_id = {"id": None}
+
+        def on_send_1a2(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            if text.startswith(".古修秘匣"):
+                bus.post_bot_message("古修秘匣发起成功(1/4)", reply_to_msg_id=mid)
+            elif text == ".共探秘匣":
+                join_cnt_1a2["n"] += 1
+                if join_cnt_1a2["n"] == 3:
+                    bus.post_bot_message("入局成功(4/4)，禁制轰开，请45秒内.分宝！", reply_to_msg_id=mid)
+                else:
+                    bus.post_bot_message(f"入局成功({join_cnt_1a2['n'] + 1}/4)", reply_to_msg_id=mid)
+            elif text == ".分宝":
+                loot_cnt_1a2["n"] += 1
+                if loot_cnt_1a2["n"] < 4:
+                    bus.post_bot_message("你已参与分宝", reply_to_msg_id=mid)
+                else:
+                    merged_settle_id["id"] = bus.post_bot_message(
+                        "你已参与分宝！全员完成，和平分宝结算完成！", reply_to_msg_id=mid
+                    )
+
+        bus_1a2.on_send = on_send_1a2
+        run_1a2 = await PlaybookExecutor().trigger_run(
+            mixia_pb_id, 1, raw_factory, override_vars={"stake": 50000}, enforce_rate_limit_check=True, wait_completion=True
+        )
+        assert run_1a2 is not None and run_1a2.status == PlaybookRunStatus.COMPLETED
+        assert not any(t == ".破匣" for _, _, t in bus_1a2.sent_log)
+        assert [a for a, _, t in bus_1a2.sent_log if t == ".分宝"] == [1, 2, 3, 4]
+        async with raw_factory() as db:
+            steps_1a2 = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_1a2.id))).scalars().all())
+            by_sid = {s.step_id: s for s in steps_1a2}
+            assert by_sid["break_box"].status == PlaybookStepStatus.SKIPPED
+            assert by_sid["wait_box_open"].status == PlaybookStepStatus.SKIPPED
+            assert by_sid["wait_settle"].status == PlaybookStepStatus.SUCCESS
+            assert by_sid["wait_settle"].bot_reply_msg_id == merged_settle_id["id"]
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- 1B：真实出海猎妖 5 人 3 日 + vars.boat_marker="玄武号"：起锚与第1日合并同消息 + 他船 @他人 探路先到防误驱动 + 他船沉船防早停 ----
+        lieyao_tpl = _speed_up_template(_get_template_playbook("activity_chuhai_lieyao"))
+        lieyao_pb_id = await _create_pb_from_dict(raw_factory, lieyao_tpl, bot_identifier="@xiuxian_bot")
+
+        bus_1b = _FakeTelegramGroupBus()
+        for i in range(1, 6):
+            bus_1b.register_account(i, 20000 + i, f"captain{i}" if i == 1 else f"crew{i}", f"U{i}")
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus_1b.make_client(session_to_acc[sess])),
+        )
+
+        day_state = {"day": 1, "sea_cnt": 0, "act_cnt": 0, "merged_sail_day1_id": None}
+
+        def on_send_1b(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            if text == ".出海猎妖":
+                bus.post_bot_message("【玄武号】出海猎妖发起，请登船", reply_to_msg_id=mid)
+            elif text == ".登船":
+                bus.post_bot_message("【玄武号】登船成功", reply_to_msg_id=mid)
+            elif text == ".起锚":
+                # 合并消息：一条消息同时包含起锚回执与第1日启航公告！
+                day_state["merged_sail_day1_id"] = bus.post_bot_message(
+                    "【玄武号】起锚启航！第1日选择海域（30秒内发.航向）", reply_to_msg_id=mid
+                )
+            elif text.startswith(".航向 "):
+                bus.post_bot_message(f"【玄武号】已选择航向", reply_to_msg_id=mid)
+                day_state["sea_cnt"] += 1
+                if day_state["sea_cnt"] == 5:
+                    day_state["sea_cnt"] = 0
+                    if day_state["day"] == 1:
+                        # 夹杂他船沉船终局公告（必须忽略），随后发本船特殊征兆
+                        bus.post_bot_message("【白虎号】沉船！航程结束")
+                        bus.post_bot_message("【玄武号】海面征兆：罗盘乱转，船底传来闷响！")
+                    elif day_state["day"] == 2:
+                        bus.post_bot_message("【玄武号】海面征兆：远方海雾弥漫")
+                    else:
+                        bus.post_bot_message("【玄武号】海面征兆：暗流涌动")
+            elif text == ".探路" and acc_id == 1:
+                if day_state["day"] == 2:
+                    # 关键 CR-CODE-01 反例：他船 @other_captain 的非 Reply 探路结果先到达，必须被忽略！
+                    bus.post_bot_message("@other_captain 探路发现：雾锁暗礁")
+                    # 随后本船 @captain1 的非 Reply 探路结果到达 -> 必须驱动全员 .出手！
+                    bus.post_bot_message("@captain1 探路发现：前方出现妖兽群！")
+                else:
+                    # 第3日：墨蛟翻船 -> 绝不能误判早停，队员发 .护船
+                    bus.post_bot_message("探路发现：遭遇墨蛟翻船！", reply_to_msg_id=mid)
+            elif text in (".护船", ".出手", ".探路"):
+                bus.post_bot_message("行动已执行", reply_to_msg_id=mid)
+                day_state["act_cnt"] += 1
+                need = 5 if day_state["day"] == 1 else 4
+                if day_state["act_cnt"] == need:
+                    day_state["act_cnt"] = 0
+                    day_state["day"] += 1
+                    if day_state["day"] <= 3:
+                        bus.post_bot_message(f"【玄武号】第{day_state['day']}日启航，请选择航向")
+                    else:
+                        bus.post_bot_message("【玄武号】【深海航线·返航】满载而归")
+
+        bus_1b.on_send = on_send_1b
+        run_1b = await PlaybookExecutor().trigger_run(
+            lieyao_pb_id,
+            1,
+            raw_factory,
+            override_vars={"boat_marker": "玄武号", "sea_area": "深海"},
+            enforce_rate_limit_check=True,
+            wait_completion=True,
+        )
+        assert run_1b is not None and run_1b.status == PlaybookRunStatus.COMPLETED
+        # 校验第2日队员发的是 .出手（4人），绝未被先到的 @other_captain 雾锁暗礁带偏成 .探路！
+        assert [a for a, _, t in bus_1b.sent_log if t == ".出手"] == [2, 3, 4, 5]
+        assert sum(1 for a, _, t in bus_1b.sent_log if a in (2, 3, 4, 5) and t == ".探路") == 0
+        # 第1日5人护船 + 第3日4队员护船 = 9 条 .护船
+        assert sum(1 for _, _, t in bus_1b.sent_log if t == ".护船") == 9
+        async with raw_factory() as db:
+            steps_1b = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_1b.id))).scalars().all())
+            day1_wait = [s for s in steps_1b if s.step_id == "voyage_days[1]/wait_day_start"]
+            assert len(day1_wait) == 1 and day1_wait[0].status == PlaybookStepStatus.SUCCESS
+            # 确认起锚与第1日合并消息被 voyage_days[1]/wait_day_start 准确消费了一次
+            assert day1_wait[0].bot_reply_msg_id == day_state["merged_sail_day1_id"]
+        await _assert_all_locks_released(raw_factory)
+    finally:
+        await engine.dispose()
+
+
+# =============================================================================
+# CR-CODE-02：队员指令迟到直回 .自证 被队长 wait 捕获 -> 停真实队员号（非观察者）且无清理；P2 早停隔离 reply_to_other
+# =============================================================================
+@pytest.mark.asyncio
+async def test_cr_code_02_delayed_member_hv_attribution_and_p2_reply_to_other(monkeypatch):
+    from app.models.task import Task, TaskStatus
+
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 60)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(
+        pe_module.rate_limiter,
+        "check_all",
+        lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+    )
+    monkeypatch.setattr(scheduler_module, "reconcile_task_jobs", lambda ids, db_factory=None: asyncio.sleep(0))
+
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="测试群", is_active=True))
+        db.add_all(
+            [
+                Account(id=1, owner_user_id=1, name="队长A", session_data="s1", is_active=True, status=AccountStatus.ACTIVE),
+                Account(id=2, owner_user_id=1, name="队员B", session_data="s2", is_active=True, status=AccountStatus.ACTIVE),
+            ]
+        )
+        db.add(
+            Task(
+                id=10,
+                owner_user_id=1,
+                name="队员B日常任务",
+                account_id=2,
+                group_id=1,
+                trigger_type="interval",
+                trigger_config='{"minutes": 30}',
+                status=TaskStatus.ACTIVE,
+                is_active=True,
+            )
+        )
+        await db.commit()
+
+    try:
+        # ---- Part A：队员发 .登船 -> 队长进入 wait 时收到直回队员指令的迟到 .自证 ----
+        pb_id = await _create_pb_from_dict(
+            raw_factory,
+            {
+                "code": "cr02_delayed_hv",
+                "name": "迟到直回自证归属验证",
+                "roles": {
+                    "leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1},
+                    "member": {"selector": {"mode": "explicit", "account_ids": [2]}, "min_count": 1},
+                },
+                "steps": [
+                    {
+                        "id": "leader_open",
+                        "type": "send_command",
+                        "target_role": "leader",
+                        "execution_mode": "single",
+                        "command": ".开局",
+                    },
+                    {
+                        "id": "member_join",
+                        "type": "send_command",
+                        "target_role": "member",
+                        "execution_mode": "single",
+                        "command": ".入局",
+                    },
+                    {
+                        "id": "leader_wait",
+                        "type": "wait",
+                        "mode": "bot_keyword_or_timeout",
+                        "observer_role": "leader",
+                        "duration_seconds": 3,
+                        "poll_interval_seconds": 0.05,
+                        "cursor_mode": "continue",
+                        "ignore_replies_to_others": True,
+                        "keywords": ["开战"],
+                        "on_timeout": "fail",
+                    },
+                ],
+                "on_failure_steps": [
+                    {
+                        "id": "cleanup_cmd",
+                        "type": "send_command",
+                        "target_role": "leader",
+                        "execution_mode": "single",
+                        "command": ".散队",
+                    }
+                ],
+            },
+            bot_identifier="@xiuxian_bot",
+        )
+
+        bus = _FakeTelegramGroupBus()
+        bus.register_account(1, 30001, "leader_a", "队长A")
+        bus.register_account(2, 30002, "member_b", "队员B")
+        member_msg_id = {"id": None}
+        hv_posted = {"done": False}
+
+        def on_send(b: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            if acc_id == 2 and text == ".入局":
+                member_msg_id["id"] = mid
+
+        def on_get(b: _FakeTelegramGroupBus, viewer_id: int, min_id: int):
+            if viewer_id == 1 and member_msg_id["id"] is not None and not hv_posted["done"]:
+                hv_posted["done"] = True
+                # 迟到直回队员发出的 .入局 消息触发 .自证！
+                b.post_bot_message("请完成反挂机验证：.自证 7788", reply_to_msg_id=member_msg_id["id"])
+
+        bus.on_send = on_send
+        bus.on_get_messages = on_get
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus.make_client(1 if sess == "s1" else 2)),
+        )
+
+        run_hv = await PlaybookExecutor().trigger_run(pb_id, 1, raw_factory, wait_completion=True)
+        assert run_hv is not None and run_hv.status == PlaybookRunStatus.HUMAN_PAUSED
+        # 绝不执行清理指令 .散队
+        assert not any(t == ".散队" for _, _, t in bus.sent_log)
+
+        async with raw_factory() as db:
+            acc_leader = await db.get(Account, 1)
+            acc_member = await db.get(Account, 2)
+            task_member = await db.get(Task, 10)
+            # 停用的是实际触发自证的队员B(id=2)，而不是观察者队长A(id=1)！
+            assert acc_member.is_active is False
+            assert task_member.status == TaskStatus.PAUSED and task_member.is_active is False
+            assert acc_leader.is_active is True
+            # 队员B此时任何直接发信均被拦截
+            res_blocked = await MessageEngine().send(acc_member, Group(id=1, chat_id=-1001), ".试探")
+            assert res_blocked.success is False
+            assert "inactive" in (res_blocked.error or "").lower()
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- Part B：P2 早停权限与普通匹配分离——ignore_replies_to_others=False & early_exit_require_ownership=False 时，reply_to_other 绝不可触发早停 ----
+        bus_p2 = _FakeTelegramGroupBus()
+        bus_p2.register_account(1, 30001, "leader_a", "队长A")
+        bus_p2.post_bot_message("沉船！活动结束", reply_to_msg_id=99999)  # 明确回复他人消息
+        win_id = bus_p2.post_bot_message("第1日启航，请选择航向")
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda _s: asyncio.sleep(0, result=bus_p2.make_client(1)),
+        )
+        res_p2 = await MessageEngine().wait_for_bot_message(
+            Account(id=1, owner_user_id=1, name="队长A", session_data="s1", is_active=True, account_type=AccountType.USER),
+            Group(id=1, owner_user_id=1, chat_id=-1001, name="测试群"),
+            bot_identifier="@xiuxian_bot",
+            keywords=["第1日"],
+            early_exit_keywords=["沉船", "活动结束"],
+            ignore_replies_to_others=False,
+            early_exit_require_ownership=False,
+            after_message_id=90,
+            own_sent_msg_ids={100},
+            duration_seconds=2.0,
+            poll_interval_seconds=0.05,
+        )
+        assert res_p2.status == "success"
+        assert res_p2.bot_reply_msg_id == win_id
+    finally:
+        await engine.dispose()
+
+
+# =============================================================================
+# CR-CODE-03：禁止同步自引用、缺窗禁止发、临发异步查库跨窗拦截、最后成员慢回复共享绝对截止窗拒收
+# =============================================================================
+@pytest.mark.asyncio
+async def test_cr_code_03_window_self_ref_unopened_post_db_and_slow_reply(monkeypatch):
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 60)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(
+        pe_module.rate_limiter,
+        "check_all",
+        lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+    )
+
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="时间窗群", is_active=True))
+        db.add_all(
+            [
+                Account(id=1, owner_user_id=1, name="号1", session_data="w1", is_active=True, status=AccountStatus.ACTIVE),
+                Account(id=2, owner_user_id=1, name="号2", session_data="w2", is_active=True, status=AccountStatus.ACTIVE),
+            ]
+        )
+        await db.commit()
+
+    try:
+        # ---- 3A：同一步同时 start_window_name 与 deadline_window 自引用 -> 静态校验必须拒绝 ----
+        with pytest.raises(ValueError, match="self_win_step"):
+            PlaybookService.validate_playbook_config(
+                code="self_ref_win",
+                trigger_type="manual",
+                trigger_config="{}",
+                roles={"leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1}},
+                steps=[
+                    {
+                        "id": "self_win_step",
+                        "type": "send_command",
+                        "target_role": "leader",
+                        "execution_mode": "single",
+                        "command": ".测试",
+                        "start_window_name": "w_self",
+                        "start_window_seconds": 30,
+                        "deadline_window": "w_self",
+                    }
+                ],
+                on_failure_steps=[],
+            )
+
+        # ---- 3B：前序 wait 超时 continue 或 when 跳过导致窗口未开启 -> 绑定 deadline_window 严格禁止发信 ----
+        for case_code, opener_step in [
+            (
+                "unopened_by_timeout",
+                {
+                    "id": "open_win",
+                    "type": "wait",
+                    "mode": "bot_keyword_or_timeout",
+                    "observer_role": "leader",
+                    "duration_seconds": 0.1,
+                    "poll_interval_seconds": 0.05,
+                    "keywords": ["永不出现"],
+                    "start_window_name": "w_miss",
+                    "start_window_seconds": 30,
+                    "on_timeout": "continue",
+                },
+            ),
+            (
+                "unopened_by_when_skip",
+                {
+                    "id": "open_win",
+                    "type": "wait",
+                    "when": {"var": "ctx.never_set", "op": "exists"},
+                    "mode": "bot_keyword_or_timeout",
+                    "observer_role": "leader",
+                    "duration_seconds": 0.1,
+                    "poll_interval_seconds": 0.05,
+                    "keywords": ["公告"],
+                    "start_window_name": "w_miss",
+                    "start_window_seconds": 30,
+                    "on_timeout": "fail",
+                },
+            ),
+        ]:
+            pb_miss = await _create_pb_from_dict(
+                raw_factory,
+                {
+                    "code": case_code,
+                    "name": case_code,
+                    "roles": {"leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1}},
+                    "steps": [
+                        opener_step,
+                        {
+                            "id": "must_block_send",
+                            "type": "send_command",
+                            "target_role": "leader",
+                            "execution_mode": "single",
+                            "command": ".不应发出",
+                            "deadline_window": "w_miss",
+                            "batch_timeout_seconds": 30,
+                        },
+                    ],
+                },
+                bot_identifier="@xiuxian_bot",
+            )
+            bus_miss = _FakeTelegramGroupBus()
+            monkeypatch.setattr(
+                me_module.telethon_manager,
+                "get_client",
+                lambda _s, b=bus_miss: asyncio.sleep(0, result=b.make_client(1)),
+            )
+            run_miss = await PlaybookExecutor().trigger_run(pb_miss, 1, raw_factory, wait_completion=True)
+            assert run_miss is not None and run_miss.status == PlaybookRunStatus.FAILED
+            assert "未开启" in (run_miss.error_message or "")
+            assert bus_miss.sent_log == []  # 零发信！
+            await _assert_all_locks_released(raw_factory)
+
+        # ---- 3C：临发最后一次异步 DB preflight 查库耗时跨过截止窗 -> 放弃发送（零发信）----
+        pb_post_db = await _create_pb_from_dict(
+            raw_factory,
+            {
+                "code": "post_db_cross_deadline",
+                "name": "临发查库跨窗拦截",
+                "roles": {"leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1}},
+                "steps": [
+                    {
+                        "id": "open_win",
+                        "type": "wait",
+                        "mode": "bot_keyword_or_timeout",
+                        "observer_role": "leader",
+                        "duration_seconds": 2,
+                        "poll_interval_seconds": 0.05,
+                        "cursor_mode": "continue",
+                        "keywords": ["开始"],
+                        "start_window_name": "w_db",
+                        "start_window_seconds": 10,
+                        "on_timeout": "fail",
+                    },
+                    {
+                        "id": "send_in_win",
+                        "type": "send_command",
+                        "target_role": "leader",
+                        "execution_mode": "single",
+                        "command": ".压哨",
+                        "deadline_window": "w_db",
+                        "on_deadline_exceeded": "fail",
+                    },
+                ],
+            },
+            bot_identifier="@xiuxian_bot",
+        )
+        clock_db = _FakeClock()
+        bus_db = _FakeTelegramGroupBus(clock=clock_db)
+        db_start_posted = {"done": False}
+
+        def on_get_db(b: _FakeTelegramGroupBus, viewer_id: int, min_id: int):
+            if not db_start_posted["done"] and min_id is not None:
+                # 首次 limit=1 探测之后，真实开始轮询时发公告（锚定 t=0）
+                if db_start_posted.get("init_seen"):
+                    db_start_posted["done"] = True
+                    b.post_bot_message("活动开始！", msg_date=clock_db.wall())
+                else:
+                    db_start_posted["init_seen"] = True
+
+        bus_db.on_get_messages = on_get_db
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda _s: asyncio.sleep(0, result=bus_db.make_client(1)),
+        )
+        ex_db = PlaybookExecutor()
+        monkeypatch.setattr(ex_db, "_now_mono", clock_db.mono)
+        monkeypatch.setattr(ex_db, "_now_wall", clock_db.wall)
+        orig_preflight = ex_db._preflight_verify_before_send
+        preflight_calls = {"n": 0}
+
+        async def slow_preflight(*args, **kwargs):
+            preflight_calls["n"] += 1
+            res = await orig_preflight(*args, **kwargs)
+            # 第 1 次在 wait，第 2 次在 send_command 初次预检，第 3 次在 _before_actual_send -> 模拟该次查库跨过 10s 截止窗！
+            if preflight_calls["n"] >= 3:
+                clock_db.advance(10.5)
+            return res
+
+        monkeypatch.setattr(ex_db, "_preflight_verify_before_send", slow_preflight)
+        run_db = await ex_db.trigger_run(pb_post_db, 1, raw_factory, wait_completion=True)
+        assert run_db is not None and run_db.status == PlaybookRunStatus.FAILED
+        assert preflight_calls["n"] >= 3
+        assert bus_db.sent_log == []  # 查库后二次核时立即拦截，零发信！
+        async with raw_factory() as db:
+            st_db = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_db.id))).scalars().all())
+            assert any(s.step_id == "open_win" and s.status == PlaybookStepStatus.SUCCESS for s in st_db)
+            assert any(s.step_id == "send_in_win" and s.status == PlaybookStepStatus.TIMEOUT and "截止时间窗" in (s.error_message or "") for s in st_db)
+        await _assert_all_locks_released(raw_factory)
+
+        # ---- 3D：最后一名成员窗内发信，但 Bot 慢回复在绝对截止窗之后才到达 -> 真实 send_and_wait_reply 拒收为 timeout 且步骤失败 ----
+        pb_slow = await _create_pb_from_dict(
+            raw_factory,
+            {
+                "code": "last_member_slow_reply",
+                "name": "最后成员慢回复超窗",
+                "roles": {"team": {"selector": {"mode": "explicit", "account_ids": [1, 2]}, "min_count": 2}},
+                "steps": [
+                    {
+                        "id": "open_win",
+                        "type": "wait",
+                        "mode": "bot_keyword_or_timeout",
+                        "observer_role": "team",
+                        "duration_seconds": 2,
+                        "poll_interval_seconds": 0.05,
+                        "cursor_mode": "continue",
+                        "keywords": ["开始"],
+                        "start_window_name": "w_slow",
+                        "start_window_seconds": 10,
+                        "on_timeout": "fail",
+                    },
+                    {
+                        "id": "batch_act",
+                        "type": "send_command",
+                        "target_role": "team",
+                        "execution_mode": "sequential",
+                        "command": ".动作",
+                        "require_all_targets": True,
+                        "deadline_window": "w_slow",
+                        "on_deadline_exceeded": "fail",
+                        "wait_reply": {
+                            "timeout_seconds": 15,
+                            "poll_interval_seconds": 0.05,
+                            "reply_match_mode": "direct_only",
+                            "success_keywords": ["成功"],
+                        },
+                    },
+                ],
+            },
+            bot_identifier="@xiuxian_bot",
+        )
+        clock_slow = _FakeClock()
+        bus_slow = _FakeTelegramGroupBus(clock=clock_slow)
+        slow_start_posted = {"init_seen": False, "done": False}
+
+        def on_send_slow(b: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            if acc_id == 1:
+                clock_slow.advance(2.0)  # t=2s，窗内快速回复
+                b.post_bot_message("操作成功", reply_to_msg_id=mid, msg_date=clock_slow.wall())
+            else:
+                # 账号 2 在 t=9s 压哨发信，Bot 慢回复在 t=11.5s（超过 deadline=10s）才落入群聊！
+                clock_slow.advance(7.0)  # t=9s（发信完成时仍在窗内）
+                b.post_bot_message("操作成功", reply_to_msg_id=mid, msg_date=clock_slow.wall() + timedelta(seconds=2.5))
+
+        def on_get_slow(b: _FakeTelegramGroupBus, viewer_id: int, min_id: int):
+            if not slow_start_posted["done"]:
+                if slow_start_posted["init_seen"]:
+                    slow_start_posted["done"] = True
+                    b.post_bot_message("活动开始！", msg_date=clock_slow.wall())
+                else:
+                    slow_start_posted["init_seen"] = True
+                return
+            # 账号 2 轮询回复时时钟走过 10s 截止窗到达 11.5s
+            if viewer_id == 2 and any(a == 2 for a, _, _ in b.sent_log):
+                if clock_slow.mono() < 1_700_000_011.0:
+                    clock_slow.advance(2.5)
+
+        bus_slow.on_send = on_send_slow
+        bus_slow.on_get_messages = on_get_slow
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus_slow.make_client(1 if sess == "w1" else 2)),
+        )
+
+        ex_slow = PlaybookExecutor()
+        monkeypatch.setattr(ex_slow, "_now_mono", clock_slow.mono)
+        monkeypatch.setattr(ex_slow, "_now_wall", clock_slow.wall)
+        run_slow = await ex_slow.trigger_run(pb_slow, 1, raw_factory, wait_completion=True)
+        assert run_slow is not None and run_slow.status == PlaybookRunStatus.FAILED
+        async with raw_factory() as db:
+            st_slow = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_slow.id).order_by(PlaybookRunStep.id.asc()))).scalars().all())
+            assert any(s.step_id == "open_win" and s.status == PlaybookStepStatus.SUCCESS for s in st_slow)
+            acc1_steps = [s for s in st_slow if s.step_id == "batch_act" and s.account_id == 1]
+            acc2_steps = [s for s in st_slow if s.step_id == "batch_act" and s.account_id == 2]
+            assert len(acc1_steps) == 1 and acc1_steps[0].status == PlaybookStepStatus.SUCCESS
+            assert len(acc2_steps) == 1 and acc2_steps[0].status == PlaybookStepStatus.TIMEOUT
+            assert "截止时间窗" in (acc2_steps[0].error_message or "")
+        await _assert_all_locks_released(raw_factory)
+    finally:
+        await engine.dispose()
+
+
+# =============================================================================
+# CR-CODE-04：容量预检——可跳过 fixed 不计入、单账号峰值与后缀跨路径覆盖、3 与 "3" 求值对齐、手动/定时双阻断
+# =============================================================================
+@pytest.mark.asyncio
+async def test_cr_code_04_capacity_precheck_soundness_counterexamples_and_positives(monkeypatch):
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 5)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 30)
+    monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 10)
+    monkeypatch.setattr(cfg, "RATE_WINDOW_SECONDS", 60)
+    monkeypatch.setattr("app.services.playbook_service.add_playbook_job", lambda pb: asyncio.sleep(0, result=True))
+    monkeypatch.setattr("app.services.playbook_service.remove_playbook_job", lambda pid: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(
+        scheduler_module,
+        "reconcile_task_jobs",
+        lambda ids, db_factory=None: asyncio.sleep(
+            0, result=SimpleNamespace(ok=True, failed_task_ids=[], errors={})
+        ),
+    )
+    monkeypatch.setattr("app.api.playbooks.async_session_factory", raw_factory)
+    monkeypatch.setattr(scheduler_module, "async_session_factory", raw_factory)
+
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="限流群", is_active=True))
+        db.add_all(
+            [
+                Account(id=i, owner_user_id=1, name=f"号{i}", is_active=True, status=AccountStatus.ACTIVE)
+                for i in range(1, 5)
+            ]
+        )
+        await db.commit()
+
+    async def override_get_db():
+        async with raw_factory() as db:
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(id=1, username="admin1", password_hash="x", is_active=True)
+
+    try:
+        roles_3 = {"team3": {"selector": {"mode": "explicit", "account_ids": [1, 2, 3]}, "min_count": 3}}
+        roles_4 = {
+            "one": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1},
+            "four": {"selector": {"mode": "explicit", "account_ids": [1, 2, 3, 4]}, "min_count": 4},
+            "three": {"selector": {"mode": "explicit", "account_ids": [2, 3, 4]}, "min_count": 3},
+        }
+
+        # 4A：3条 -> 带 when 的可跳过 fixed 60 -> 3条：预估峰值必须为 6（默认 5 阻断，手动 & 定时双拦截）
+        cond_wait_pb = {
+            "code": "cr04_cond_fixed_wait",
+            "name": "可跳过fixed反例",
+            "roles": roles_3,
+            "steps": [
+                {"id": "s1", "type": "send_command", "target_role": "team3", "execution_mode": "sequential", "command": ".a"},
+                {"id": "w_cond", "type": "wait", "when": {"var": "ctx.need_wait", "op": "exists"}, "mode": "fixed", "duration_seconds": 60},
+                {"id": "s2", "type": "send_command", "target_role": "team3", "execution_mode": "sequential", "command": ".b"},
+            ],
+        }
+        cap_4a = PlaybookService.estimate_rate_capacity(roles_3, cond_wait_pb["steps"], group_rate_limit=5, global_rate_limit=30, account_rate_limit=10, rate_window_seconds=60)
+        assert cap_4a.estimated_peak_group_messages == 6
+        assert cap_4a.is_sufficient is False
+
+        pb_4a_id = await _create_pb_from_dict(raw_factory, cond_wait_pb)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_man = await client.post(f"/api/playbooks/{pb_4a_id}/run-now", json={})
+            assert r_man.json()["success"] is False
+            assert r_man.json()["data"]["rate_limit_blocked"] is True
+            assert r_man.json()["data"]["capacity_check"]["estimated_peak_group_messages"] == 6
+        await scheduler_module._execute_playbook(pb_4a_id)
+        async with raw_factory() as db:
+            assert list((await db.execute(select(PlaybookRun).where(PlaybookRun.playbook_id == pb_4a_id))).scalars().all()) == []
+
+        # 4B：分支 1 群峰值大(4)但单号峰值小(1)，分支 2 群峰值小(3)但单号峰值大(3) -> 必须同时覆得 pk_g=4 & pk_a=3
+        steps_4b = [
+            {"id": "b1", "type": "send_command", "when": {"var": "ctx.m", "op": "eq", "value": "spread"}, "target_role": "four", "execution_mode": "sequential", "command": ".a"},
+            {"id": "b2_1", "type": "send_command", "when": {"var": "ctx.m", "op": "eq", "value": "burst"}, "target_role": "one", "execution_mode": "single", "command": ".x"},
+            {"id": "b2_2", "type": "send_command", "when": {"var": "ctx.m", "op": "eq", "value": "burst"}, "target_role": "one", "execution_mode": "single", "command": ".y"},
+            {"id": "b2_3", "type": "send_command", "when": {"var": "ctx.m", "op": "eq", "value": "burst"}, "target_role": "one", "execution_mode": "single", "command": ".z"},
+        ]
+        cap_4b = PlaybookService.estimate_rate_capacity(roles_4, steps_4b, group_rate_limit=10, global_rate_limit=10, account_rate_limit=2, rate_window_seconds=60)
+        assert cap_4b.estimated_peak_group_messages == 4
+        assert cap_4b.estimated_peak_account_messages == 3
+        assert cap_4b.is_sufficient is False
+
+        # 4C：分支 1(4条 + fixed 60) vs 分支 2(3条 + 0s) + 后缀(4条) -> 分支 2+后缀 峰值必须为 7（而非贪心选分支 1 算成 4）
+        steps_4c = [
+            {"id": "br1_s", "type": "send_command", "when": {"var": "ctx.p", "op": "eq", "value": "long"}, "target_role": "four", "execution_mode": "sequential", "command": ".a"},
+            {"id": "br1_w", "type": "wait", "when": {"var": "ctx.p", "op": "eq", "value": "long"}, "mode": "fixed", "duration_seconds": 60},
+            {"id": "br2_s", "type": "send_command", "when": {"var": "ctx.p", "op": "eq", "value": "short"}, "target_role": "three", "execution_mode": "sequential", "command": ".b"},
+            {"id": "suffix", "type": "send_command", "target_role": "four", "execution_mode": "sequential", "command": ".c"},
+        ]
+        cap_4c = PlaybookService.estimate_rate_capacity(roles_4, steps_4c, group_rate_limit=5, global_rate_limit=30, account_rate_limit=10, rate_window_seconds=60)
+        assert cap_4c.estimated_peak_group_messages == 7
+        assert cap_4c.is_sufficient is False
+
+        # 4D：eq 3 与 eq "3" 在运行期均可命中（_values_equal(3, "3") == True），严禁误判互斥 -> 峰值必须为 6（手动 & 定时双阻断）
+        coercion_pb = {
+            "code": "cr04_eq_3_str3",
+            "name": "数字与字符串3求值对齐",
+            "roles": roles_3,
+            "steps": [
+                {"id": "eq_int", "type": "send_command", "when": {"var": "ctx.cnt", "op": "eq", "value": 3}, "target_role": "team3", "execution_mode": "sequential", "command": ".a"},
+                {"id": "eq_str", "type": "send_command", "when": {"var": "ctx.cnt", "op": "eq", "value": "3"}, "target_role": "team3", "execution_mode": "sequential", "command": ".b"},
+            ],
+        }
+        cap_4d = PlaybookService.estimate_rate_capacity(roles_3, coercion_pb["steps"], group_rate_limit=5, global_rate_limit=30, account_rate_limit=10, rate_window_seconds=60)
+        assert cap_4d.estimated_peak_group_messages == 6
+        assert cap_4d.is_sufficient is False
+
+        pb_4d_id = await _create_pb_from_dict(raw_factory, coercion_pb)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_4d = await client.post(f"/api/playbooks/{pb_4d_id}/run-now", json={})
+            assert r_4d.json()["success"] is False and r_4d.json()["data"]["rate_limit_blocked"] is True
+        await scheduler_module._execute_playbook(pb_4d_id)
+        async with raw_factory() as db:
+            assert list((await db.execute(select(PlaybookRun).where(PlaybookRun.playbook_id == pb_4d_id))).scalars().all()) == []
+
+        # 4E：保留 36（默认无间隔5人3日猎妖）与 16（轮尾无条件 fixed 60）正例不退化
+        lieyao = _get_template_playbook("activity_chuhai_lieyao")
+        cap_36 = PlaybookService.estimate_rate_capacity(
+            lieyao["roles"], lieyao["steps"], vars_map=lieyao["vars"],
+            group_rate_limit=40, global_rate_limit=40, account_rate_limit=10, rate_window_seconds=60,
+        )
+        assert cap_36.estimated_peak_group_messages == 36 and cap_36.is_sufficient is True
+
+        cap_16 = PlaybookService.estimate_rate_capacity(
+            {
+                "leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1},
+                "members": {"selector": {"mode": "explicit", "account_ids": [2, 3, 4, 5]}, "min_count": 4},
+            },
+            [
+                {"id": "a1", "type": "send_command", "target_role": "leader", "execution_mode": "single", "command": ".1"},
+                {"id": "a2", "type": "send_command", "target_role": "members", "execution_mode": "sequential", "command": ".2"},
+                {"id": "a3", "type": "send_command", "target_role": "leader", "execution_mode": "single", "command": ".3"},
+                {
+                    "id": "lp",
+                    "type": "loop",
+                    "max_iterations": 3,
+                    "steps": [
+                        {"id": "r1", "type": "send_command", "target_scope": "all_roles", "execution_mode": "sequential", "command": ".r1"},
+                        {"id": "r2", "type": "send_command", "target_scope": "all_roles", "execution_mode": "sequential", "command": ".r2"},
+                        {"id": "w60", "type": "wait", "mode": "fixed", "duration_seconds": 60},
+                    ],
+                },
+            ],
+            group_rate_limit=25, global_rate_limit=30, account_rate_limit=10, rate_window_seconds=60,
+        )
+        assert cap_16.estimated_peak_group_messages == 16 and cap_16.is_sufficient is True
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+
+# =============================================================================
+# CR-CODE-05：先校验原始结构再规范化——创建/更新/导入均拒绝混合 all+any 与空 when={} 且原文不变
+# =============================================================================
+@pytest.mark.asyncio
+async def test_cr_code_05_raw_validation_before_cleaning_create_update_import(monkeypatch):
+    engine, raw_factory = await _make_db()
+    monkeypatch.setattr("app.services.playbook_service.add_playbook_job", lambda pb: asyncio.sleep(0, result=True))
+    monkeypatch.setattr("app.services.playbook_service.remove_playbook_job", lambda pid: asyncio.sleep(0, result=True))
+
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="主群", is_active=True))
+        db.add(Account(id=1, owner_user_id=1, name="大号", is_active=True, status=AccountStatus.ACTIVE))
+        await db.commit()
+
+    async def override_get_db():
+        async with raw_factory() as db:
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(id=1, username="admin1", password_hash="x", is_active=True)
+
+    try:
+        base_pb_id = await _create_pb_from_dict(
+            raw_factory,
+            {
+                "code": "cr05_origin",
+                "name": "原配置",
+                "roles": {"leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1}},
+                "steps": [
+                    {
+                        "id": "good_step",
+                        "type": "send_command",
+                        "when": {"var": "ctx.ok", "op": "exists"},
+                        "target_role": "leader",
+                        "execution_mode": "single",
+                        "command": ".ok",
+                    }
+                ],
+            },
+        )
+        async with raw_factory() as db:
+            orig_row = await db.get(Playbook, base_pb_id)
+            orig_steps_json = orig_row.steps_json
+            orig_cleanup_json = orig_row.on_failure_steps_json
+
+        bad_step_variants = [
+            # 1. 混合 all + any
+            [
+                {
+                    "id": "mix_all_any",
+                    "type": "send_command",
+                    "when": {
+                        "all": [{"var": "ctx.a", "op": "exists"}],
+                        "any": [{"var": "ctx.b", "op": "exists"}],
+                    },
+                    "target_role": "leader",
+                    "execution_mode": "single",
+                    "command": ".x",
+                }
+            ],
+            # 2. 空 when={}（严禁被清洗静默删除变成无条件！）
+            [
+                {
+                    "id": "empty_when_obj",
+                    "type": "send_command",
+                    "when": {},
+                    "target_role": "leader",
+                    "execution_mode": "single",
+                    "command": ".x",
+                }
+            ],
+            # 3. 混合单条件 var/op 与 all
+            [
+                {
+                    "id": "mix_leaf_all",
+                    "type": "send_command",
+                    "when": {
+                        "var": "ctx.a",
+                        "op": "exists",
+                        "all": [{"var": "ctx.b", "op": "exists"}],
+                    },
+                    "target_role": "leader",
+                    "execution_mode": "single",
+                    "command": ".x",
+                }
+            ],
+            # 4. loop 空 break_when={}
+            [
+                {
+                    "id": "empty_break",
+                    "type": "loop",
+                    "max_iterations": 2,
+                    "break_when": {},
+                    "steps": [
+                        {"id": "inner", "type": "send_command", "target_role": "leader", "execution_mode": "single", "command": ".x"}
+                    ],
+                }
+            ],
+            # 5. 嵌套空子条件 all: [{}]
+            [
+                {
+                    "id": "nested_empty",
+                    "type": "send_command",
+                    "when": {"all": [{}]},
+                    "target_role": "leader",
+                    "execution_mode": "single",
+                    "command": ".x",
+                }
+            ],
+        ]
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            for idx, bad_steps in enumerate(bad_step_variants):
+                # Create 拒绝
+                r_create = await client.post(
+                    "/api/playbooks",
+                    json={
+                        "code": f"cr05_bad_{idx}",
+                        "name": f"非法{idx}",
+                        "group_id": 1,
+                        "roles": {"leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1}},
+                        "steps": bad_steps,
+                    },
+                )
+                assert r_create.status_code == 200 and r_create.json()["success"] is False
+
+                # Update 拒绝且原配置字节级不变
+                r_upd = await client.put(f"/api/playbooks/{base_pb_id}", json={"steps": bad_steps})
+                assert r_upd.status_code == 200 and r_upd.json()["success"] is False
+
+                # Import (dry_run & apply) 均拒绝
+                bundle = {
+                    "schema_version": "1.0",
+                    "pack_name": "bad_pack",
+                    "defaults": {"group_id": 1},
+                    "tasks": [],
+                    "playbooks": [
+                        {
+                            "code": "cr05_origin",
+                            "name": "非法导入",
+                            "roles": {"leader": {"selector": {"mode": "explicit", "account_ids": [1]}, "min_count": 1}},
+                            "steps": bad_steps,
+                        }
+                    ],
+                }
+                for dry in ("true", "false"):
+                    r_imp = await client.post(f"/api/command-sets/import?dry_run={dry}", json=bundle)
+                    assert r_imp.status_code == 200 and r_imp.json()["success"] is False
+
+        async with raw_factory() as db:
+            after_row = await db.get(Playbook, base_pb_id)
+            assert after_row.steps_json == orig_steps_json
+            assert after_row.on_failure_steps_json == orig_cleanup_json
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+
+# =============================================================================
+# CR-CODE-06：真实两模板全字段编辑/保存/重开/导出无损往返 + 带类型变量与部分覆盖运行请求对照
+# =============================================================================
+@pytest.mark.asyncio
+async def test_cr_code_06_real_templates_full_roundtrip_and_typed_run_vars(monkeypatch):
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 60)
+    monkeypatch.setattr("app.services.playbook_service.add_playbook_job", lambda pb: asyncio.sleep(0, result=True))
+    monkeypatch.setattr("app.services.playbook_service.remove_playbook_job", lambda pid: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(
+        scheduler_module,
+        "reconcile_task_jobs",
+        lambda ids, db_factory=None: asyncio.sleep(
+            0, result=SimpleNamespace(ok=True, failed_task_ids=[], errors={})
+        ),
+    )
+    monkeypatch.setattr("app.api.playbooks.async_session_factory", raw_factory)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(
+        pe_module.rate_limiter,
+        "check_all",
+        lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+    )
+
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+        db.add_all(
+            [
+                Account(id=1, owner_user_id=1, name="大号", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),
+                Account(id=2, owner_user_id=1, name="小号1", is_active=True, status=AccountStatus.ACTIVE, tags_json='["秘匣小号","猎妖小号"]'),
+                Account(id=3, owner_user_id=1, name="小号2", is_active=True, status=AccountStatus.ACTIVE, tags_json='["秘匣小号","猎妖小号"]'),
+            ]
+        )
+        await db.commit()
+
+    async def override_get_db():
+        async with raw_factory() as db:
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_admin_user] = lambda: AdminUser(id=1, username="admin1", password_hash="x", is_active=True)
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            bundle = _load_template_bundle()
+            r_imp = await client.post("/api/command-sets/import?dry_run=false", json=bundle)
+            assert r_imp.status_code == 200 and r_imp.json()["success"] is True
+
+            # 1. 拉取真实两模板详情，模拟前端表单编辑（含保真类型变量 "001"/null/bool/int/嵌套对象）-> PUT 保存 -> GET 重开 -> Export 导出全结构比对
+            r_list = await client.get("/api/playbooks")
+            pbs_by_code = {p["code"]: p for p in r_list.json()["data"]["items"]}
+            typed_vars_mixia = {
+                "stake": 20000,
+                "room_code": "001",
+                "optional_note": None,
+                "enabled_flag": True,
+                "nested_meta": {"tier": 2, "tags": ["alpha", "001"]},
+            }
+
+            for code, extra_vars in [
+                ("activity_guxiu_mixia", typed_vars_mixia),
+                ("activity_chuhai_lieyao", {**pbs_by_code["activity_chuhai_lieyao"]["vars"], "boat_code": "007", "extra_null": None}),
+            ]:
+                pb_before = pbs_by_code[code]
+                put_payload = {
+                    "code": pb_before["code"],
+                    "name": pb_before["name"],
+                    "description": pb_before["description"],
+                    "group_id": pb_before["group_id"],
+                    "bot_identifier": pb_before["bot_identifier"],
+                    "trigger_type": pb_before["trigger_type"],
+                    "trigger_config": pb_before["trigger_config"],
+                    "is_active": pb_before["is_active"],
+                    "exclusive_lock": pb_before["exclusive_lock"],
+                    "max_lock_ttl_seconds": pb_before["max_lock_ttl_seconds"],
+                    "normalize_dot_prefix": pb_before["normalize_dot_prefix"],
+                    "human_verify_keywords": pb_before["human_verify_keywords"],
+                    "vars": extra_vars,
+                    "roles": pb_before["roles"],
+                    "steps": pb_before["steps"],
+                    "on_failure_steps": pb_before["on_failure_steps"],
+                }
+                r_put = await client.put(f"/api/playbooks/{pb_before['id']}", json=put_payload)
+                assert r_put.status_code == 200 and r_put.json()["success"] is True
+
+                # 重开 GET 与原提交逐字段全量一致
+                r_reopen = await client.get(f"/api/playbooks/{pb_before['id']}")
+                reopened = r_reopen.json()["data"]
+                assert reopened["vars"] == extra_vars
+                assert reopened["steps"] == pb_before["steps"]
+                assert reopened["on_failure_steps"] == pb_before["on_failure_steps"]
+                # 严格类型断言
+                if code == "activity_guxiu_mixia":
+                    assert type(reopened["vars"]["room_code"]) is str and reopened["vars"]["room_code"] == "001"
+                    assert reopened["vars"]["optional_note"] is None
+                    assert reopened["vars"]["enabled_flag"] is True
+                    assert type(reopened["vars"]["stake"]) is int and reopened["vars"]["stake"] == 20000
+                    assert reopened["vars"]["nested_meta"] == {"tier": 2, "tags": ["alpha", "001"]}
+
+            # 导出全量比对两模板所有步骤与类型化变量完全无损
+            r_exp = await client.get("/api/command-sets/export")
+            exp_by_code = {p["code"]: p for p in r_exp.json()["data"]["playbooks"]}
+            assert exp_by_code["activity_guxiu_mixia"]["steps"] == pbs_by_code["activity_guxiu_mixia"]["steps"]
+            assert exp_by_code["activity_guxiu_mixia"]["vars"] == typed_vars_mixia
+            assert exp_by_code["activity_chuhai_lieyao"]["steps"] == pbs_by_code["activity_chuhai_lieyao"]["steps"]
+            assert exp_by_code["activity_chuhai_lieyao"]["on_failure_steps"] == pbs_by_code["activity_chuhai_lieyao"]["on_failure_steps"]
+            assert exp_by_code["activity_chuhai_lieyao"]["vars"]["boat_code"] == "007"
+            assert exp_by_code["activity_chuhai_lieyao"]["vars"]["extra_null"] is None
+
+            # 2. 模拟前端仅提交明确改值 {stake: 50000} -> 运行快照中未改的 "001"/null/nested_meta 原类型完整保留！
+            mixia_id = pbs_by_code["activity_guxiu_mixia"]["id"]
+            captured_run_vars: dict[str, Any] = {}
+
+            async def fake_execute_run(
+                self_exec,
+                run_id,
+                execution_token,
+                db_factory,
+                cancel_event,
+                *,
+                admission_handle=None,
+            ):
+                try:
+                    async with db_factory() as db:
+                        r_obj = await db.get(PlaybookRun, run_id)
+                        snap = json.loads(r_obj.snapshot_json)
+                        captured_run_vars.update(snap["vars"])
+                        r_obj.status = PlaybookRunStatus.COMPLETED
+                        await db.commit()
+                finally:
+                    if admission_handle is not None:
+                        await admission_handle.release()
+
+            monkeypatch.setattr(PlaybookExecutor, "_execute_run", fake_execute_run)
+            r_run = await client.post(
+                f"/api/playbooks/{mixia_id}/run-now",
+                json={"vars": {"stake": 50000}, "ignore_rate_limit_check": True},
+            )
+            assert r_run.status_code == 200 and r_run.json()["success"] is True
+            # 等待后台协程落盘
+            for task in list(pe_module.playbook_executor._running_tasks.values()):
+                await task
+            assert type(captured_run_vars["stake"]) is int and captured_run_vars["stake"] == 50000
+            assert type(captured_run_vars["room_code"]) is str and captured_run_vars["room_code"] == "001"
+            assert captured_run_vars["optional_note"] is None
+            assert captured_run_vars["enabled_flag"] is True
+            assert captured_run_vars["nested_meta"] == {"tier": 2, "tags": ["alpha", "001"]}
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+
+# =============================================================================
+# CR-CODE-07：严格回执模式下纯文本非 Reply 无 @ 本方/共享反挂机广播必检出，不放宽成功匹配且保留他船隔离
+# =============================================================================
+@pytest.mark.asyncio
+async def test_cr_code_07_plain_text_hv_broadcast_isolation_and_no_success_relaxation(monkeypatch):
+    from app.models.task import Task, TaskStatus
+
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 20)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(
+        pe_module.rate_limiter,
+        "check_all",
+        lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+    )
+    monkeypatch.setattr(
+        scheduler_module,
+        "reconcile_task_jobs",
+        lambda ids, db_factory=None: asyncio.sleep(
+            0, result=SimpleNamespace(ok=True, failed_task_ids=[], errors={})
+        ),
+    )
+
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+        db.add_all(
+            [
+                Account(id=1, owner_user_id=1, name="大号", session_data="c7_1", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),
+                Account(id=2, owner_user_id=1, name="小号1", session_data="c7_2", is_active=True, status=AccountStatus.ACTIVE, tags_json='["猎妖小号"]'),
+            ]
+        )
+        db.add(
+            Task(
+                id=70,
+                owner_user_id=1,
+                name="队长日常任务",
+                account_id=1,
+                group_id=1,
+                trigger_type="interval",
+                trigger_config='{"minutes": 30}',
+                status=TaskStatus.ACTIVE,
+                is_active=True,
+            )
+        )
+        await db.commit()
+
+    try:
+        # 使用真实 activity_chuhai_lieyao 模板（默认 boat_marker=""，open_boat 为 reply_match_mode="direct_or_mention"）
+        lieyao_tpl = _get_template_playbook("activity_chuhai_lieyao")
+        for s in lieyao_tpl["steps"]:
+            if s.get("delay_between_members"):
+                s["delay_between_members"] = [0.0, 0.0]
+            if s.get("wait_reply"):
+                s["wait_reply"]["poll_interval_seconds"] = 0.05
+                s["wait_reply"]["timeout_seconds"] = 1.0
+        lieyao_pb_id = await _create_pb_from_dict(raw_factory, lieyao_tpl, bot_identifier="@xiuxian_bot")
+
+        # ---- 7A（CR-CODE-07 原反例）：默认空 boat_marker，队长发 .出海猎妖 后 Bot 发纯文本非 Reply 无 @ 广播「大号 请发送 .自证」----
+        bus_7a = _FakeTelegramGroupBus()
+        bus_7a.register_account(1, 70001, "cap_user", "大号")
+        bus_7a.register_account(2, 70002, "mem_user", "小号1")
+
+        def on_send_7a(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            if acc_id == 1 and text == ".出海猎妖":
+                # 纯文本、非 Reply、无 @ 的同 Bot 同主题验证广播，无其他回执！
+                bus.post_bot_message("大号 请发送 .自证 6688")
+
+        bus_7a.on_send = on_send_7a
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus_7a.make_client(1 if sess == "c7_1" else 2)),
+        )
+
+        run_7a = await PlaybookExecutor().trigger_run(
+            lieyao_pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True
+        )
+        assert run_7a is not None and run_7a.status == PlaybookRunStatus.HUMAN_PAUSED
+        # 仅发出 .出海猎妖：绝不进入清理发 .散船，也绝不发任何 .自证 回复！
+        assert [(a, t) for a, _, t in bus_7a.sent_log] == [(1, ".出海猎妖")]
+        async with raw_factory() as db:
+            acc1 = await db.get(Account, 1)
+            acc2 = await db.get(Account, 2)
+            t70 = await db.get(Task, 70)
+            assert acc1.is_active is False
+            assert t70.status == TaskStatus.PAUSED and t70.is_active is False
+            assert acc2.is_active is True
+        await _assert_all_locks_released(raw_factory)
+
+        # 恢复队长账号以便继续验证 7B 与 7C
+        async with raw_factory() as db:
+            acc1 = await db.get(Account, 1)
+            acc1.is_active = True
+            await db.commit()
+
+        # ---- 7B（绝不放宽普通成功匹配）：空 boat_marker + direct_or_mention 下，纯文本非 Reply 无 @ 普通广播「【路人船】出海猎妖发起成功」不得误判成功 ----
+        bus_7b = _FakeTelegramGroupBus()
+        bus_7b.register_account(1, 70001, "cap_user", "大号")
+
+        def on_send_7b(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            bus.post_bot_message("【路人船】出海猎妖发起成功，快来登船！")
+
+        bus_7b.on_send = on_send_7b
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda _s: asyncio.sleep(0, result=bus_7b.make_client(1)),
+        )
+        res_7b = await MessageEngine().send_and_wait_reply(
+            Account(id=1, owner_user_id=1, name="大号", session_data="c7_1", is_active=True, account_type=AccountType.USER),
+            Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群"),
+            ".出海猎妖",
+            bot_identifier="@xiuxian_bot",
+            timeout_seconds=0.2,
+            poll_interval_seconds=0.05,
+            reply_match_mode="direct_or_mention",
+            success_keywords=["出海猎妖", "发起"],
+            human_verify_keywords=["自证", "验证码"],
+        )
+        assert res_7b.status == "timeout" and res_7b.success is False
+
+        # ---- 7C（保留他船与 @他人 隔离）：配置 boat_marker="玄武号" 时，他船纯文本验证广播与 @他人 验证广播均不误停本方，随后本船直回正常成功 ----
+        bus_7c = _FakeTelegramGroupBus()
+        bus_7c.register_account(1, 70001, "cap_user", "大号")
+
+        def on_send_7c(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            # 先到两条他船/他人验证广播
+            bus.post_bot_message("【白虎号】白虎道友 请发送 .自证 9999")
+            bus.post_bot_message("@other_player 请发送 .自证 1111")
+            # 随后到达本方直回成功
+            bus.post_bot_message("【玄武号】出海猎妖发起成功，请登船", reply_to_msg_id=mid)
+
+        bus_7c.on_send = on_send_7c
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda _s: asyncio.sleep(0, result=bus_7c.make_client(1)),
+        )
+        res_7c = await MessageEngine().send_and_wait_reply(
+            Account(id=1, owner_user_id=1, name="大号", session_data="c7_1", is_active=True, account_type=AccountType.USER),
+            Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群"),
+            ".出海猎妖",
+            bot_identifier="@xiuxian_bot",
+            timeout_seconds=1.0,
+            poll_interval_seconds=0.05,
+            reply_match_mode="direct_or_mention",
+            ownership_match="玄武号",
+            success_keywords=["出海猎妖", "发起"],
+            human_verify_keywords=["自证", "验证码"],
+        )
+        assert res_7c.success is True and res_7c.status == "success"
+        assert "玄武号" in (res_7c.bot_reply_text or "")
+    finally:
+        await engine.dispose()

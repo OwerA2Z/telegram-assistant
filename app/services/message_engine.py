@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import re
 import time as time_module
 from typing import Any, Awaitable, Callable, Optional, Union
@@ -39,15 +40,18 @@ class SendResult:
 @dataclass
 class InteractiveResult:
     success: bool
-    status: str  # success | failure | timeout | extract_failed | human_verify | send_failed | no_match
+    status: str  # success | failure | timeout | extract_failed | human_verify | send_failed | no_match | early_exit | aborted
     sent_message_id: Optional[int] = None
     bot_reply_text: Optional[str] = None
     bot_reply_msg_id: Optional[int] = None
+    bot_reply_date: Optional[datetime] = None
     extracted_vars: dict[str, str] = field(default_factory=dict)
     matched_keywords: list[str] = field(default_factory=list)
     error: Optional[str] = None
     flood_wait_seconds: float = 0.0
     execution_time_ms: float = 0.0
+    human_verify_account_id: Optional[int] = None
+    matched_via_broadcast: bool = False
 
 
 @dataclass
@@ -59,6 +63,8 @@ class TelethonSendSession:
     resolved_targets: dict[int, tuple[Any, Optional[int]]] = field(default_factory=dict)
     resolved_bots: dict[str, int] = field(default_factory=dict)
     self_user_id: Optional[int] = None
+    self_username: Optional[str] = None
+    self_first_name: Optional[str] = None
 
     async def ensure_client(self):
         if self.client is not None:
@@ -76,6 +82,13 @@ class TelethonSendSession:
                 me = await client.get_me()
                 if me is not None and getattr(me, "id", None) is not None:
                     self.self_user_id = int(me.id)
+                if me is not None:
+                    uname = getattr(me, "username", None)
+                    fname = getattr(me, "first_name", None)
+                    if isinstance(uname, str) and uname.strip():
+                        self.self_username = uname.strip().lstrip("@")
+                    if isinstance(fname, str) and fname.strip():
+                        self.self_first_name = fname.strip()
             except Exception:
                 pass
         return self.self_user_id
@@ -107,6 +120,8 @@ class TelethonSendSession:
         self.resolved_targets.clear()
         self.resolved_bots.clear()
         self.self_user_id = None
+        self.self_username = None
+        self.self_first_name = None
 
     async def close(self) -> None:
         if self.client is not None:
@@ -185,6 +200,7 @@ class MessageEngine:
         msg: Any,
         topic_id: Optional[int],
         sent_message_id: Optional[int] = None,
+        own_sent_msg_ids: Optional[set[int]] = None,
     ) -> bool:
         if not topic_id:
             return True
@@ -199,7 +215,18 @@ class MessageEngine:
             return True
         if sent_message_id is not None and reply_msg_id is not None and int(reply_msg_id) == int(sent_message_id):
             return True
+        if own_sent_msg_ids and reply_msg_id is not None and int(reply_msg_id) in own_sent_msg_ids:
+            return True
         return False
+
+    @staticmethod
+    def _extract_message_date(msg: Any) -> Optional[datetime]:
+        dt = getattr(msg, "date", None)
+        if not isinstance(dt, datetime):
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
 
     @staticmethod
     def _is_direct_reply(msg: Any, sent_message_id: Optional[int]) -> bool:
@@ -243,6 +270,90 @@ class MessageEngine:
         if text is None:
             text = getattr(msg, "text", None)
         return str(text or "")
+
+    @staticmethod
+    def _classify_sender_mention(
+        msg: Any,
+        text: str,
+        *,
+        self_user_id: Optional[int] = None,
+        self_username: Optional[str] = None,
+        self_first_name: Optional[str] = None,
+        account_name: Optional[str] = None,
+    ) -> tuple[bool, bool]:
+        """
+        识别非 Reply 消息中的 @mention / Telegram MentionName 归属：
+        返回 (is_self_mention, mentions_other_only)。
+        """
+        self_handles: set[str] = set()
+        for raw in (self_username, account_name, self_first_name):
+            if isinstance(raw, str) and raw.strip():
+                self_handles.add(raw.strip().lstrip("@").lower())
+
+        is_self = False
+        mentions_other = False
+
+        entities = getattr(msg, "entities", None) or []
+        for ent in entities:
+            ent_uid = getattr(ent, "user_id", None)
+            if ent_uid is not None:
+                if self_user_id is not None and int(ent_uid) == int(self_user_id):
+                    is_self = True
+                else:
+                    mentions_other = True
+                continue
+            cls_name = type(ent).__name__
+            if "Mention" in cls_name:
+                offset = getattr(ent, "offset", None)
+                length = getattr(ent, "length", None)
+                if isinstance(offset, int) and isinstance(length, int) and length > 0:
+                    token = text[offset : offset + length].strip().lstrip("@").lower()
+                    if token:
+                        if token in self_handles:
+                            is_self = True
+                        else:
+                            mentions_other = True
+
+        for match in re.finditer(r"(?<![A-Za-z0-9_])@([^\s@,:：，。!！?？()（）\[\]【】]+)", text):
+            token = match.group(1).strip().lower()
+            if not token:
+                continue
+            if token in self_handles:
+                is_self = True
+            else:
+                mentions_other = True
+
+        return is_self, (mentions_other and not is_self)
+
+    @staticmethod
+    def _find_mentioned_account_id(
+        text: str,
+        own_account_names: Optional[dict[int, str]],
+    ) -> Optional[int]:
+        """在广播文本中按 @名称 或唯一名称匹配命中归属的己方参与账号 ID。"""
+        if not own_account_names or not text:
+            return None
+        at_tokens = {
+            m.group(1).strip().lower()
+            for m in re.finditer(r"(?<![A-Za-z0-9_])@([^\s@,:：，。!！?？()（）\[\]【】]+)", text)
+            if m.group(1).strip()
+        }
+        if at_tokens:
+            at_hits = [
+                int(aid)
+                for aid, name in own_account_names.items()
+                if isinstance(name, str) and name.strip() and name.strip().lstrip("@").lower() in at_tokens
+            ]
+            if len(at_hits) == 1:
+                return at_hits[0]
+        name_hits = [
+            int(aid)
+            for aid, name in own_account_names.items()
+            if isinstance(name, str) and name.strip() and name.strip() in text
+        ]
+        if len(name_hits) == 1:
+            return name_hits[0]
+        return None
 
     @staticmethod
     async def _interruptible_sleep(seconds: float, stop_event: Optional[asyncio.Event]) -> bool:
@@ -318,6 +429,11 @@ class MessageEngine:
         failure_keywords: Optional[list[str]] = None,
         human_verify_keywords: Optional[list[str]] = None,
         match_contains: Optional[str] = None,
+        reply_match_mode: str = "any",
+        ownership_match: Optional[str] = None,
+        allow_broadcast_keywords: Optional[list[str]] = None,
+        absolute_deadline: Optional[float] = None,
+        clock: Optional[Callable[[], float]] = None,
         normalize_dot_prefix: bool = False,
         ctx: Optional[dict[str, Any]] = None,
         vars_map: Optional[dict[str, Any]] = None,
@@ -461,9 +577,29 @@ class MessageEngine:
 
             self_user_id = await active_session.ensure_self_user_id(client)
             bot_user_id = await active_session.resolve_bot_user_id(client, bot_identifier)
+            account_name = (getattr(account, "name", None) or "").strip()
+            ownership_token = (
+                ownership_match.strip()
+                if isinstance(ownership_match, str) and ownership_match.strip()
+                else None
+            )
+            match_token = (
+                match_contains.strip()
+                if isinstance(match_contains, str) and match_contains.strip()
+                else None
+            )
+            allow_bcast_kws = [
+                str(k).strip() for k in (allow_broadcast_keywords or []) if str(k).strip()
+            ]
+            effective_reply_mode = str(reply_match_mode or "any")
 
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + max(timeout_seconds, 0.1)
+            now_fn = clock or loop.time
+            poll_deadline = now_fn() + max(timeout_seconds, 0.1)
+            if absolute_deadline is not None:
+                deadline = min(poll_deadline, float(absolute_deadline))
+            else:
+                deadline = poll_deadline
             seen_ids: set[int] = set()
             last_extract_failed: Optional[InteractiveResult] = None
 
@@ -477,7 +613,21 @@ class MessageEngine:
                         execution_time_ms=(time_module.time() - start) * 1000,
                     )
 
+                if absolute_deadline is not None and now_fn() > float(absolute_deadline):
+                    return InteractiveResult(
+                        success=False,
+                        status="timeout",
+                        sent_message_id=sent_msg_id,
+                        error=f"等待 Bot 回复已超过批次截止时间窗",
+                        execution_time_ms=(time_module.time() - start) * 1000,
+                    )
+
                 messages = await self._fetch_recent_messages(client, entity, min_id=min_id, limit=25)
+                poll_now = now_fn()
+                deadline_expired = (
+                    absolute_deadline is not None and poll_now > float(absolute_deadline)
+                )
+
                 filtered: list[Any] = []
                 for msg in messages:
                     msg_id = getattr(msg, "id", None)
@@ -501,24 +651,84 @@ class MessageEngine:
                         continue
                     filtered.append(msg)
 
-                # 直接回复优先，其次非直接回复（且排除明确回复群内他人的消息）
-                direct_replies = [m for m in filtered if self._is_direct_reply(m, sent_msg_id)]
-                fallback_replies = [
-                    m
-                    for m in filtered
-                    if not self._is_direct_reply(m, sent_msg_id)
-                    and not self._is_reply_to_other_message(m, sent_msg_id, topic_id)
-                ]
-                ordered_candidates = direct_replies + fallback_replies
+                # CR-CODE-01 / CR-CODE-07：
+                # 1) 业务回执候选（direct / mention / owned / allow_broadcast_keywords）严格按 reply_match_mode 约束，绝不放宽普通成功匹配；
+                # 2) 反挂机红线候选（P1）在 Bot/主题及归属校验后独立收集，不依赖业务回执模式或允许广播词，覆盖纯文本非 Reply 无 @ 的本方/共享验证广播，同时保留他船与 @他人 隔离。
+                direct_candidates: list[tuple[Any, str]] = []
+                mention_candidates: list[tuple[Any, str]] = []
+                broadcast_candidates: list[tuple[Any, str]] = []
+                hv_direct_candidates: list[Any] = []
+                hv_broadcast_candidates: list[Any] = []
 
-                for msg in ordered_candidates:
-                    msg_id = getattr(msg, "id", None)
-                    is_direct = self._is_direct_reply(msg, sent_msg_id)
+                for msg in filtered:
+                    if self._is_direct_reply(msg, sent_msg_id):
+                        direct_candidates.append((msg, "direct"))
+                        hv_direct_candidates.append(msg)
+                        continue
+                    if self._is_reply_to_other_message(msg, sent_msg_id, topic_id):
+                        continue
+
                     text = self._get_message_text(msg)
-                    stored_text = text[:MAX_STORED_BOT_REPLY_LENGTH]
+                    is_self_mention, mentions_other_only = self._classify_sender_mention(
+                        msg,
+                        text,
+                        self_user_id=self_user_id,
+                        self_username=active_session.self_username,
+                        self_first_name=active_session.self_first_name,
+                        account_name=account_name,
+                    )
+                    mentions_self_name = (
+                        (bool(account_name) and account_name in text)
+                        or (
+                            bool(active_session.self_first_name)
+                            and active_session.self_first_name in text
+                        )
+                    )
 
-                    # CR-C03：先判反挂机验证关键词，严禁被 match_contains 提前滤掉
-                    if human_verify_keywords:
+                    # P1 反挂机独立归属判定（与 wait_for_bot_message:P1 对齐）：
+                    # 排除明确 @他人；本方 @/纯文本本号名、命中 ownership_token 的本方广播、或未配置 ownership_token 时的共享广播均纳入 P1 检查
+                    if not mentions_other_only and (
+                        is_self_mention
+                        or mentions_self_name
+                        or (ownership_token is not None and ownership_token in text)
+                        or ownership_token is None
+                    ):
+                        hv_broadcast_candidates.append(msg)
+
+                    if effective_reply_mode == "direct_only":
+                        continue
+
+                    if effective_reply_mode == "direct_or_mention":
+                        if mentions_other_only:
+                            continue
+                        if is_self_mention:
+                            mention_candidates.append((msg, "mention"))
+                        elif ownership_token and ownership_token in text:
+                            mention_candidates.append((msg, "owned_broadcast"))
+                        elif match_token and match_token in text and not ownership_token:
+                            mention_candidates.append((msg, "matched"))
+                        elif (
+                            allow_bcast_kws
+                            and (not ownership_token or ownership_token in text)
+                            and any(kw in text for kw in allow_bcast_kws)
+                        ):
+                            broadcast_candidates.append((msg, "broadcast"))
+                        continue
+
+                    # effective_reply_mode == "any"（严格保留旧默认语义）
+                    if ownership_token and not is_self_mention and ownership_token not in text:
+                        continue
+                    mention_candidates.append((msg, "fallback"))
+
+                ordered_candidates = direct_candidates + mention_candidates + broadcast_candidates
+
+                # CR-C03 / CR-CODE-07：无论是否已超批次截止窗或处于何种业务回执模式，均先独立检本方/共享反挂机验证红线
+                if human_verify_keywords:
+                    for msg in hv_direct_candidates + hv_broadcast_candidates:
+                        msg_id = getattr(msg, "id", None)
+                        msg_date = self._extract_message_date(msg)
+                        text = self._get_message_text(msg)
+                        stored_text = text[:MAX_STORED_BOT_REPLY_LENGTH]
                         hv_eval = evaluate_reply_text(
                             text,
                             human_verify_keywords=human_verify_keywords,
@@ -531,10 +741,29 @@ class MessageEngine:
                                 sent_message_id=sent_msg_id,
                                 bot_reply_text=stored_text,
                                 bot_reply_msg_id=msg_id,
+                                bot_reply_date=msg_date,
                                 matched_keywords=hv_eval["matched_keywords"],
                                 error=f"命中反挂机验证关键词: {', '.join(hv_eval['matched_keywords'])}",
                                 execution_time_ms=(time_module.time() - start) * 1000,
+                                human_verify_account_id=getattr(account, "id", None),
                             )
+
+                # CR-CODE-03：慢回复跨过绝对截止时间窗后严禁判定为窗内成功
+                if deadline_expired:
+                    return InteractiveResult(
+                        success=False,
+                        status="timeout",
+                        sent_message_id=sent_msg_id,
+                        error="等待 Bot 回复已超过批次截止时间窗",
+                        execution_time_ms=(time_module.time() - start) * 1000,
+                    )
+
+                for msg, cand_kind in ordered_candidates:
+                    msg_id = getattr(msg, "id", None)
+                    msg_date = self._extract_message_date(msg)
+                    is_direct = cand_kind == "direct"
+                    text = self._get_message_text(msg)
+                    stored_text = text[:MAX_STORED_BOT_REPLY_LENGTH]
 
                     if not is_direct and match_contains and match_contains not in text:
                         continue
@@ -557,9 +786,11 @@ class MessageEngine:
                             sent_message_id=sent_msg_id,
                             bot_reply_text=stored_text,
                             bot_reply_msg_id=msg_id,
+                            bot_reply_date=msg_date,
                             matched_keywords=eval_res["matched_keywords"],
                             error=f"命中反挂机验证关键词: {', '.join(eval_res['matched_keywords'])}",
                             execution_time_ms=(time_module.time() - start) * 1000,
+                            human_verify_account_id=getattr(account, "id", None),
                         )
                     if matched_status == "failure":
                         return InteractiveResult(
@@ -568,6 +799,7 @@ class MessageEngine:
                             sent_message_id=sent_msg_id,
                             bot_reply_text=stored_text,
                             bot_reply_msg_id=msg_id,
+                            bot_reply_date=msg_date,
                             matched_keywords=eval_res["matched_keywords"],
                             error=f"命中失败关键词: {', '.join(eval_res['matched_keywords'])}",
                             execution_time_ms=(time_module.time() - start) * 1000,
@@ -579,9 +811,11 @@ class MessageEngine:
                             sent_message_id=sent_msg_id,
                             bot_reply_text=stored_text,
                             bot_reply_msg_id=msg_id,
+                            bot_reply_date=msg_date,
                             extracted_vars=eval_res["extracted_vars"],
                             matched_keywords=eval_res["matched_keywords"],
                             execution_time_ms=(time_module.time() - start) * 1000,
+                            matched_via_broadcast=(cand_kind in ("broadcast", "owned_broadcast")),
                         )
                     if matched_status == "extract_failed":
                         res_obj = InteractiveResult(
@@ -590,6 +824,7 @@ class MessageEngine:
                             sent_message_id=sent_msg_id,
                             bot_reply_text=stored_text,
                             bot_reply_msg_id=msg_id,
+                            bot_reply_date=msg_date,
                             extracted_vars=eval_res["extracted_vars"],
                             error=f"缺少必填提取变量: {', '.join(eval_res['missing_required_vars'])}",
                             execution_time_ms=(time_module.time() - start) * 1000,
@@ -604,11 +839,12 @@ class MessageEngine:
                             sent_message_id=sent_msg_id,
                             bot_reply_text=stored_text,
                             bot_reply_msg_id=msg_id,
+                            bot_reply_date=msg_date,
                             error="; ".join(eval_res["errors"]),
                             execution_time_ms=(time_module.time() - start) * 1000,
                         )
 
-                if loop.time() >= deadline:
+                if now_fn() >= deadline:
                     if last_extract_failed is not None:
                         last_extract_failed.execution_time_ms = (time_module.time() - start) * 1000
                         return last_extract_failed
@@ -620,9 +856,9 @@ class MessageEngine:
                         execution_time_ms=(time_module.time() - start) * 1000,
                     )
 
-                remaining = deadline - loop.time()
+                remaining = deadline - now_fn()
                 await self._interruptible_sleep(
-                    min(max(poll_interval_seconds, 0.05), remaining), stop_event
+                    min(max(poll_interval_seconds, 0.05), max(remaining, 0.0)), stop_event
                 )
         except asyncio.CancelledError:
             raise
@@ -652,12 +888,31 @@ class MessageEngine:
         poll_interval_seconds: float = 15.0,
         session: Optional[TelethonSendSession] = None,
         stop_event: Optional[asyncio.Event] = None,
+        after_message_id: Optional[int] = None,
+        exclude_message_ids: Optional[set[int]] = None,
+        own_sent_msg_ids: Optional[set[int]] = None,
+        own_sent_msg_accounts: Optional[dict[int, int]] = None,
+        own_account_names: Optional[dict[int, str]] = None,
+        ignore_replies_to_others: bool = False,
+        ownership_match: Optional[str] = None,
+        early_exit_require_ownership: bool = False,
+        match_contains: Optional[str] = None,
+        extract_vars: Optional[dict[str, str]] = None,
+        required_vars: Optional[list[str]] = None,
+        failure_keywords: Optional[list[str]] = None,
+        early_exit_keywords: Optional[list[str]] = None,
+        early_exit_exclude_keywords: Optional[list[str]] = None,
+        on_timeout: str = "continue",
     ) -> InteractiveResult:
         """
-        不发送消息，仅按低频轮询监听目标群/主题的新 Bot 消息：
-        - 优先检测 human_verify_keywords -> 返回 human_verify（CR-01）；
-        - 命中 keywords -> 提前返回 success；
-        - 超时未命中 -> 返回 timeout。
+        不发送消息，仅按低频轮询监听目标群/主题的新 Bot 消息（CR-01/CR-02/R01-B）：
+        - 默认参数 100% 保持旧语义（after_message_id=None 初始化为当前最新 ID、ignore_replies_to_others=False、on_timeout="continue"）；
+        - 显式传入 after_message_id 时从给定游标升序分页扫描（单轮最多 10 页 = 300 条）；
+        - 拆分「消息归属」与「当前轮内容匹配」：
+          1) P1 反挂机红线（human_verify_keywords）：本方直回与归属/共享广播优先检出，绝不被 ignore_replies_to_others 或 match_contains 屏蔽；
+          2) P2 业务早停（early_exit_keywords 且未命中 early_exit_exclude_keywords）：先验归属，不要求匹配当前轮 match_contains/keywords；
+          3) P3 当前轮内容匹配（match_contains + failure_keywords + extract_vars/required_vars + keywords）；
+          4) P4 超时按 on_timeout（continue -> success=True / fail -> success=False）返回。
         """
         start = time_module.time()
 
@@ -694,13 +949,36 @@ class MessageEngine:
             self_user_id = await active_session.ensure_self_user_id(client)
             bot_user_id = await active_session.resolve_bot_user_id(client, bot_identifier)
 
-            # 记录开始等待时的最新消息 ID，仅关注之后的新消息
-            latest = await self._fetch_recent_messages(client, entity, min_id=0, limit=1)
-            min_id = getattr(latest[0], "id", 0) if latest else 0
+            if after_message_id is not None and int(after_message_id) > 0:
+                min_id = int(after_message_id)
+            else:
+                # 严格保持旧逻辑：after_message_id=None 时仅关注开始等待之后的新消息
+                latest = await self._fetch_recent_messages(client, entity, min_id=0, limit=1)
+                min_id = getattr(latest[0], "id", 0) if latest else 0
+
+            exclude_set = {int(mid) for mid in (exclude_message_ids or set()) if mid is not None}
+            own_msg_acc_map = {
+                int(mid): int(aid)
+                for mid, aid in (own_sent_msg_accounts or {}).items()
+                if mid is not None and aid is not None
+            }
+            own_ids = {int(mid) for mid in (own_sent_msg_ids or set()) if mid is not None} | set(
+                own_msg_acc_map.keys()
+            )
+            ownership_token = ownership_match.strip() if isinstance(ownership_match, str) and ownership_match.strip() else None
+            match_token = match_contains.strip() if isinstance(match_contains, str) and match_contains.strip() else None
+            early_kws = [str(k).strip() for k in (early_exit_keywords or []) if str(k).strip()]
+            early_excl_kws = [str(k).strip() for k in (early_exit_exclude_keywords or []) if str(k).strip()]
+            has_success_matcher = bool(keywords or extract_vars or match_token)
+            account_name = (getattr(account, "name", None) or "").strip()
+            observer_acc_id = getattr(account, "id", None)
 
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + max(duration_seconds, 0.1)
+            deadline = loop.time() + max(duration_seconds, 0.05)
             seen_ids: set[int] = set()
+            scan_cursor = min_id
+            page_limit = 30
+            max_pages_per_poll = 10
 
             while True:
                 if stop_event is not None and stop_event.is_set():
@@ -711,50 +989,209 @@ class MessageEngine:
                         execution_time_ms=(time_module.time() - start) * 1000,
                     )
 
-                messages = await self._fetch_recent_messages(client, entity, min_id=min_id, limit=30)
-                for msg in messages:
-                    msg_id = getattr(msg, "id", None)
-                    if msg_id is None or msg_id <= min_id or msg_id in seen_ids:
-                        continue
-                    if getattr(msg, "out", False):
-                        continue
-                    msg_sender_id = getattr(msg, "sender_id", None)
-                    if self_user_id is not None and msg_sender_id is not None and int(msg_sender_id) == int(self_user_id):
-                        continue
-                    if not self._message_matches_bot(msg, bot_identifier, bot_user_id):
-                        continue
-                    if not self._message_matches_topic(msg, topic_id, None):
-                        continue
-
-                    seen_ids.add(msg_id)
-                    text = self._get_message_text(msg)
-                    stored_text = text[:MAX_STORED_BOT_REPLY_LENGTH]
-                    eval_res = evaluate_reply_text(
-                        text,
-                        success_keywords=keywords or [],
-                        human_verify_keywords=human_verify_keywords or [],
-                    )
-                    if eval_res["matched_status"] == "human_verify":
+                for _page in range(max_pages_per_poll):
+                    if stop_event is not None and stop_event.is_set():
                         return InteractiveResult(
                             success=False,
-                            status="human_verify",
-                            bot_reply_text=stored_text,
-                            bot_reply_msg_id=msg_id,
-                            matched_keywords=eval_res["matched_keywords"],
-                            error=f"等待观察期间命中反挂机验证关键词: {', '.join(eval_res['matched_keywords'])}",
-                            execution_time_ms=(time_module.time() - start) * 1000,
-                        )
-                    if keywords and eval_res["matched_status"] == "success":
-                        return InteractiveResult(
-                            success=True,
-                            status="success",
-                            bot_reply_text=stored_text,
-                            bot_reply_msg_id=msg_id,
-                            matched_keywords=eval_res["matched_keywords"],
+                            status="timeout",
+                            error="等待观察被中止",
                             execution_time_ms=(time_module.time() - start) * 1000,
                         )
 
+                    batch = await self._fetch_messages_after(
+                        client, entity, min_id=scan_cursor, limit=page_limit
+                    )
+                    if not batch:
+                        break
+
+                    max_batch_id = scan_cursor
+                    for msg in batch:
+                        msg_id = getattr(msg, "id", None)
+                        if msg_id is None:
+                            continue
+                        msg_id_int = int(msg_id)
+                        if msg_id_int > max_batch_id:
+                            max_batch_id = msg_id_int
+                        if msg_id_int <= min_id or msg_id_int in seen_ids or msg_id_int in exclude_set:
+                            continue
+                        seen_ids.add(msg_id_int)
+
+                        if getattr(msg, "out", False):
+                            continue
+                        msg_sender_id = getattr(msg, "sender_id", None)
+                        if self_user_id is not None and msg_sender_id is not None and int(msg_sender_id) == int(self_user_id):
+                            continue
+                        if not self._message_matches_bot(msg, bot_identifier, bot_user_id):
+                            continue
+                        if not self._message_matches_topic(
+                            msg, topic_id, None, own_sent_msg_ids=own_ids
+                        ):
+                            continue
+
+                        text = self._get_message_text(msg)
+                        stored_text = text[:MAX_STORED_BOT_REPLY_LENGTH]
+                        msg_date = self._extract_message_date(msg)
+
+                        # 归属分类（CR-02）：本方直接回复永不被 ignore_replies_to_others 排除
+                        reply_to = getattr(msg, "reply_to", None)
+                        reply_msg_id = getattr(reply_to, "reply_to_msg_id", None) if reply_to else None
+                        reply_msg_int = int(reply_msg_id) if reply_msg_id is not None else None
+
+                        if reply_msg_int is not None and reply_msg_int in own_ids:
+                            ownership = "direct_own_reply"
+                        elif reply_msg_int is not None and (topic_id is None or reply_msg_int != int(topic_id)):
+                            ownership = "reply_to_other"
+                        else:
+                            if ownership_token:
+                                ownership = (
+                                    "owned_broadcast"
+                                    if ownership_token in text
+                                    else "unowned_broadcast"
+                                )
+                            else:
+                                ownership = "shared_broadcast"
+
+                        if ownership == "reply_to_other" and ignore_replies_to_others:
+                            continue
+
+                        # CR-CODE-02：解析反挂机归属账号（本方直回按 sent_msg_id->account_id 精确落到实际发信账号）
+                        mentioned_participant_id = self._find_mentioned_account_id(
+                            text, own_account_names
+                        )
+                        if ownership == "direct_own_reply" and reply_msg_int in own_msg_acc_map:
+                            hv_target_acc_id: Optional[int] = own_msg_acc_map[reply_msg_int]
+                        elif mentioned_participant_id is not None:
+                            hv_target_acc_id = mentioned_participant_id
+                        else:
+                            hv_target_acc_id = observer_acc_id
+
+                        # P1：反挂机红线最高优先级（本方直回、归属/共享广播、含任一己方参与账号名的广播或旧兼容模式均检出）
+                        check_hv = ownership in (
+                            "direct_own_reply",
+                            "owned_broadcast",
+                            "shared_broadcast",
+                        ) or (
+                            ownership == "reply_to_other" and not ignore_replies_to_others
+                        ) or (
+                            ownership == "unowned_broadcast"
+                            and (
+                                (bool(account_name) and account_name in text)
+                                or mentioned_participant_id is not None
+                            )
+                        )
+                        if check_hv and human_verify_keywords:
+                            hv_eval = evaluate_reply_text(
+                                text,
+                                human_verify_keywords=human_verify_keywords,
+                            )
+                            if hv_eval["matched_status"] == "human_verify":
+                                return InteractiveResult(
+                                    success=False,
+                                    status="human_verify",
+                                    bot_reply_text=stored_text,
+                                    bot_reply_msg_id=msg_id_int,
+                                    bot_reply_date=msg_date,
+                                    matched_keywords=hv_eval["matched_keywords"],
+                                    error=f"等待观察期间命中反挂机验证关键词: {', '.join(hv_eval['matched_keywords'])}",
+                                    execution_time_ms=(time_module.time() - start) * 1000,
+                                    human_verify_account_id=hv_target_acc_id,
+                                )
+
+                        # P2：业务早停（严格遵循 design §3.3 P2：reply_to_other 绝不可触发早停，与普通匹配分离）
+                        if early_kws:
+                            allow_early_exit = ownership in ("direct_own_reply", "owned_broadcast") or (
+                                not early_exit_require_ownership
+                                and ownership == "shared_broadcast"
+                            )
+                            if allow_early_exit:
+                                excluded_early = any(ek in text for ek in early_excl_kws)
+                                if not excluded_early:
+                                    hit_early = [kw for kw in early_kws if kw in text]
+                                    if hit_early:
+                                        return InteractiveResult(
+                                            success=True,
+                                            status="early_exit",
+                                            bot_reply_text=stored_text,
+                                            bot_reply_msg_id=msg_id_int,
+                                            bot_reply_date=msg_date,
+                                            matched_keywords=hit_early,
+                                            execution_time_ms=(time_module.time() - start) * 1000,
+                                        )
+
+                        # P3：当前轮内容匹配（忽略明确属于他人的广播）
+                        if ownership == "unowned_broadcast":
+                            continue
+                        if match_token and match_token not in text:
+                            continue
+
+                        eval_res = evaluate_reply_text(
+                            text,
+                            extract_vars=extract_vars,
+                            required_vars=required_vars,
+                            success_keywords=keywords or [],
+                            failure_keywords=failure_keywords or [],
+                            human_verify_keywords=human_verify_keywords or [],
+                        )
+                        m_status = eval_res["matched_status"]
+                        if m_status == "human_verify":
+                            return InteractiveResult(
+                                success=False,
+                                status="human_verify",
+                                bot_reply_text=stored_text,
+                                bot_reply_msg_id=msg_id_int,
+                                bot_reply_date=msg_date,
+                                matched_keywords=eval_res["matched_keywords"],
+                                error=f"等待观察期间命中反挂机验证关键词: {', '.join(eval_res['matched_keywords'])}",
+                                execution_time_ms=(time_module.time() - start) * 1000,
+                                human_verify_account_id=hv_target_acc_id,
+                            )
+                        if m_status == "failure":
+                            return InteractiveResult(
+                                success=False,
+                                status="failure",
+                                bot_reply_text=stored_text,
+                                bot_reply_msg_id=msg_id_int,
+                                bot_reply_date=msg_date,
+                                matched_keywords=eval_res["matched_keywords"],
+                                error=f"命中失败关键词: {', '.join(eval_res['matched_keywords'])}",
+                                execution_time_ms=(time_module.time() - start) * 1000,
+                            )
+                        if m_status == "error":
+                            return InteractiveResult(
+                                success=False,
+                                status="failure",
+                                bot_reply_text=stored_text,
+                                bot_reply_msg_id=msg_id_int,
+                                bot_reply_date=msg_date,
+                                error="; ".join(eval_res["errors"]),
+                                execution_time_ms=(time_module.time() - start) * 1000,
+                            )
+                        if has_success_matcher and m_status == "success":
+                            return InteractiveResult(
+                                success=True,
+                                status="success",
+                                bot_reply_text=stored_text,
+                                bot_reply_msg_id=msg_id_int,
+                                bot_reply_date=msg_date,
+                                extracted_vars=eval_res["extracted_vars"],
+                                matched_keywords=eval_res["matched_keywords"],
+                                execution_time_ms=(time_module.time() - start) * 1000,
+                            )
+
+                    if max_batch_id <= scan_cursor:
+                        break
+                    scan_cursor = max_batch_id
+                    if len(batch) < page_limit:
+                        break
+
                 if loop.time() >= deadline:
+                    if on_timeout == "fail":
+                        return InteractiveResult(
+                            success=False,
+                            status="timeout",
+                            error=f"等待 Bot 消息超时（>{duration_seconds}s）",
+                            execution_time_ms=(time_module.time() - start) * 1000,
+                        )
                     return InteractiveResult(
                         success=True,
                         status="timeout",
@@ -780,6 +1217,44 @@ class MessageEngine:
         finally:
             if owns_session:
                 await active_session.close()
+
+    @staticmethod
+    async def _fetch_messages_after(
+        client,
+        entity,
+        *,
+        min_id: int = 0,
+        limit: int = 30,
+    ) -> list[Any]:
+        """按 ID 严格升序拉取 min_id 之后的消息（R01-B），旧 Mock 不支持 reverse 时自动降级。"""
+        try:
+            if min_id and min_id > 0:
+                res = await client.get_messages(
+                    entity, limit=limit, min_id=min_id, reverse=True
+                )
+            else:
+                res = await client.get_messages(entity, limit=limit)
+        except TypeError:
+            res = await MessageEngine._fetch_recent_messages(
+                client, entity, min_id=min_id, limit=limit
+            )
+        if res is None:
+            items: list[Any] = []
+        elif isinstance(res, list):
+            items = list(res)
+        else:
+            try:
+                items = list(res)
+            except TypeError:
+                items = [res]
+
+        filtered = [
+            m
+            for m in items
+            if getattr(m, "id", None) is not None and int(getattr(m, "id")) > int(min_id or 0)
+        ]
+        filtered.sort(key=lambda m: int(getattr(m, "id")))
+        return filtered
 
     @staticmethod
     async def _fetch_recent_messages(client, entity, *, min_id: int = 0, limit: int = 25) -> list[Any]:

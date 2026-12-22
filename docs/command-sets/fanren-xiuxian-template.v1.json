@@ -805,6 +805,515 @@
         }
       ],
       "on_failure_steps": []
+    },
+    {
+      "code": "activity_guxiu_mixia",
+      "name": "古修秘匣（3-4人协作分宝）",
+      "description": "通用可编辑示例模板：3-4名不同主魂账号依次 .古修秘匣 -> .共探秘匣 -> 3人局仅发一次 .破匣 / 4人局自动秒开 -> 45秒内全员依次 .分宝 -> 等待和平分宝结算。请确保 leader 与 members 标签池归属不同主魂；建议生产 .env 配置 GROUP_RATE_LIMIT>=25、GLOBAL_RATE_LIMIT>=30。",
+      "trigger_type": "manual",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 300,
+      "vars": {
+        "stake": 20000
+      },
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["大号"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["秘匣小号"],
+            "exclude_tags": ["休眠"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 3
+          },
+          "min_count": 2
+        }
+      },
+      "steps": [
+        {
+          "id": "open_box",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".古修秘匣 {{vars.stake}}",
+          "save_success_accounts_to": "active_players",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "success_keywords": ["古修秘匣", "共探秘匣", "发起", "押注", "入局", "1/4"],
+            "failure_keywords": ["冷却", "不足", "已在", "正在闭关", "失败", "同一主魂"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "command": ".共探秘匣",
+          "delay_between_members": [1.0, 2.0],
+          "min_success": 2,
+          "append_success_accounts_to": "active_players",
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "allow_broadcast_keywords": ["禁制轰开", "秘匣已开", "开启分宝"],
+            "keep_reply_for_wait": true,
+            "extract_vars": {
+              "join_count": "\\((\\d+)/4\\)",
+              "box_opened": "(禁制轰开|秘匣已开|开启分宝)"
+            },
+            "success_keywords": ["入局", "共探", "加入", "/4", "禁制轰开"],
+            "failure_keywords": ["已满", "没有", "不足", "同一主魂", "正在闭关", "失败", "冷却"]
+          },
+          "start_window_name": "share_loot_window",
+          "start_window_seconds": 45,
+          "start_window_when": {
+            "var": "ctx.box_opened",
+            "op": "exists"
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "break_box",
+          "type": "send_command",
+          "when": {
+            "all": [
+              { "var": "ctx.box_opened", "op": "not_exists" },
+              { "var": "ctx.active_players_count", "op": "eq", "value": 3 },
+              { "var": "ctx.join_count", "op": "ne", "value": "4" }
+            ]
+          },
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".破匣",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "allow_broadcast_keywords": ["禁制轰开", "秘匣已开", "开启分宝"],
+            "keep_reply_for_wait": true,
+            "extract_vars": {
+              "box_opened": "(禁制轰开|秘匣已开|开启分宝)"
+            },
+            "failure_keywords": ["人数不足", "失败", "无需破匣"]
+          },
+          "start_window_name": "share_loot_window",
+          "start_window_seconds": 45,
+          "start_window_when": {
+            "var": "ctx.box_opened",
+            "op": "exists"
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_box_open",
+          "type": "wait",
+          "when": {
+            "var": "ctx.box_opened",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 30,
+          "poll_interval_seconds": 1.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": ["禁制轰开", "秘匣已开", "开启分宝"],
+          "extract_vars": {
+            "box_opened": "(禁制轰开|秘匣已开|开启分宝)"
+          },
+          "start_window_name": "share_loot_window",
+          "start_window_seconds": 45,
+          "on_timeout": "fail",
+          "on_error": "abort"
+        },
+        {
+          "id": "share_loot",
+          "type": "send_command",
+          "target_group": "active_players",
+          "execution_mode": "sequential",
+          "command": ".分宝",
+          "delay_between_members": [0.5, 1.0],
+          "require_all_targets": true,
+          "deadline_window": "share_loot_window",
+          "batch_timeout_seconds": 45,
+          "on_deadline_exceeded": "fail",
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "allow_broadcast_keywords": ["和平分宝", "秘匣结算", "古修秘匣结算", "分宝结束", "平分宝物"],
+            "keep_reply_for_wait": true,
+            "failure_keywords": ["已结束", "未开启", "不在", "失败"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_settle",
+          "type": "wait",
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 60,
+          "poll_interval_seconds": 2.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": ["和平分宝", "秘匣结算", "古修秘匣结算", "分宝结束", "平分宝物"],
+          "on_timeout": "fail",
+          "on_error": "abort"
+        }
+      ],
+      "on_failure_steps": []
+    },
+    {
+      "code": "activity_chuhai_lieyao",
+      "name": "出海猎妖（2-5人3日猎妖船）",
+      "description": "通用可编辑示例模板：2-5人 .出海猎妖 -> .登船 -> .起锚（集结失败 .散船）-> 3日循环（30秒内全员 .航向，45秒内特殊征兆全员 .护船，常规征兆船长 .探路并按结果映射队员发 .探路/.出手/.护船）-> 等待返航。可配置 vars.boat_marker 做本船归属防串船；无间隔5人3日峰值36条，建议生产 .env 配置 GROUP_RATE_LIMIT>=40、GLOBAL_RATE_LIMIT>=40（若用25/60s须确认真实批间间隔>=60s）。",
+      "trigger_type": "manual",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 900,
+      "vars": {
+        "sea_area": "外海",
+        "days": 3,
+        "default_action": ".护船",
+        "boat_marker": ""
+      },
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["大号"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["猎妖小号"],
+            "exclude_tags": ["休眠"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 4
+          },
+          "min_count": 1
+        }
+      },
+      "steps": [
+        {
+          "id": "open_boat",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".出海猎妖",
+          "save_success_accounts_to": "crew_all",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "ownership_match": "{{vars.boat_marker}}",
+            "success_keywords": ["出海猎妖", "登船", "集结", "发起", "猎妖船"],
+            "failure_keywords": ["冷却", "不足", "已有", "正在闭关", "失败"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_board",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "command": ".登船",
+          "delay_between_members": [0.5, 1.0],
+          "min_success": 1,
+          "save_success_accounts_to": "crew_members",
+          "append_success_accounts_to": "crew_all",
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "ownership_match": "{{vars.boat_marker}}",
+            "success_keywords": ["登船", "上船", "加入"],
+            "failure_keywords": ["已满", "没有", "同一主魂", "正在闭关", "失败", "冷却"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "set_sail",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".起锚",
+          "save_success_accounts_to": "sailed_leader",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "ownership_match": "{{vars.boat_marker}}",
+            "allow_broadcast_keywords": ["起锚", "启航", "第1日", "航向", "选择海域"],
+            "keep_reply_for_wait": true,
+            "success_keywords": ["起锚", "启航", "出海", "航程"],
+            "failure_keywords": ["人数不足", "无法起锚", "失败"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "voyage_days",
+          "type": "loop",
+          "max_iterations": 3,
+          "iterations_var": "vars.days",
+          "index_var": "day",
+          "start_index": 1,
+          "reset_vars": ["omen_text", "scout_result", "member_action"],
+          "reset_windows": ["sea_window", "omen_window"],
+          "break_when": {
+            "var": "ctx.ended_early_reason",
+            "op": "exists"
+          },
+          "steps": [
+            {
+              "id": "wait_day_start",
+              "type": "wait",
+              "mode": "bot_keyword_or_timeout",
+              "observer_role": "leader",
+              "duration_seconds": 90,
+              "poll_interval_seconds": 1.0,
+              "cursor_mode": "continue",
+              "ignore_replies_to_others": true,
+              "ownership_match": "{{vars.boat_marker}}",
+              "early_exit_require_ownership": true,
+              "match_contains": "第{{ctx.day}}日",
+              "keywords": ["航向", "选择海域", "海域", "起航"],
+              "early_exit_keywords": ["沉船", "船毁", "返航", "航程结束", "提前结束", "散船"],
+              "early_exit_exclude_keywords": ["墨蛟翻船"],
+              "early_exit_var": "ended_early_reason",
+              "start_window_name": "sea_window",
+              "start_window_seconds": 30,
+              "on_timeout": "fail",
+              "on_error": "abort"
+            },
+            {
+              "id": "choose_sea",
+              "type": "send_command",
+              "when": {
+                "var": "ctx.ended_early_reason",
+                "op": "not_exists"
+              },
+              "target_group": "crew_all",
+              "execution_mode": "sequential",
+              "command": ".航向 {{vars.sea_area}}",
+              "delay_between_members": [0.3, 0.6],
+              "require_all_targets": true,
+              "deadline_window": "sea_window",
+              "batch_timeout_seconds": 30,
+              "on_deadline_exceeded": "fail",
+              "wait_reply": {
+                "timeout_seconds": 10,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "ownership_match": "{{vars.boat_marker}}",
+                "allow_broadcast_keywords": ["征兆", "罗盘乱转", "海面", "异象"],
+                "keep_reply_for_wait": true,
+                "failure_keywords": ["不在船上", "已结束", "失败"]
+              },
+              "on_error": "abort"
+            },
+            {
+              "id": "wait_omen",
+              "type": "wait",
+              "when": {
+                "var": "ctx.ended_early_reason",
+                "op": "not_exists"
+              },
+              "mode": "bot_keyword_or_timeout",
+              "observer_role": "leader",
+              "duration_seconds": 90,
+              "poll_interval_seconds": 1.0,
+              "cursor_mode": "continue",
+              "ignore_replies_to_others": true,
+              "ownership_match": "{{vars.boat_marker}}",
+              "early_exit_require_ownership": true,
+              "keywords": ["征兆", "罗盘乱转", "海面", "雾气", "暗流", "异象"],
+              "extract_vars": {
+                "omen_text": "([\\s\\S]+)"
+              },
+              "required_vars": ["omen_text"],
+              "early_exit_keywords": ["沉船", "船毁", "返航", "航程结束", "提前结束", "散船"],
+              "early_exit_exclude_keywords": ["墨蛟翻船"],
+              "early_exit_var": "ended_early_reason",
+              "start_window_name": "omen_window",
+              "start_window_seconds": 45,
+              "on_timeout": "fail",
+              "on_error": "abort"
+            },
+            {
+              "id": "special_guard",
+              "type": "send_command",
+              "when": {
+                "all": [
+                  { "var": "ctx.ended_early_reason", "op": "not_exists" },
+                  { "var": "ctx.omen_text", "op": "contains", "value": "罗盘乱转，船底传来闷响" }
+                ]
+              },
+              "target_group": "crew_all",
+              "execution_mode": "sequential",
+              "command": ".护船",
+              "delay_between_members": [0.3, 0.6],
+              "require_all_targets": true,
+              "deadline_window": "omen_window",
+              "batch_timeout_seconds": 45,
+              "on_deadline_exceeded": "fail",
+              "wait_reply": {
+                "timeout_seconds": 10,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "ownership_match": "{{vars.boat_marker}}",
+                "allow_broadcast_keywords": ["选择海域", "返航", "航程结束"],
+                "keep_reply_for_wait": true,
+                "failure_keywords": ["已结束", "失败"]
+              },
+              "on_error": "abort"
+            },
+            {
+              "id": "captain_scout",
+              "type": "send_command",
+              "when": {
+                "all": [
+                  { "var": "ctx.ended_early_reason", "op": "not_exists" },
+                  { "var": "ctx.omen_text", "op": "not_contains", "value": "罗盘乱转，船底传来闷响" }
+                ]
+              },
+              "target_role": "leader",
+              "execution_mode": "single",
+              "command": ".探路",
+              "deadline_window": "omen_window",
+              "batch_timeout_seconds": 45,
+              "on_deadline_exceeded": "fail",
+              "wait_reply": {
+                "timeout_seconds": 15,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "ownership_match": "{{vars.boat_marker}}",
+                "extract_vars": {
+                  "scout_result": "([\\s\\S]+)"
+                },
+                "required_vars": ["scout_result"],
+                "failure_keywords": ["已结束", "失败"]
+              },
+              "on_error": "abort"
+            },
+            {
+              "id": "map_scout_action",
+              "type": "map_var",
+              "when": {
+                "all": [
+                  { "var": "ctx.ended_early_reason", "op": "not_exists" },
+                  { "var": "ctx.omen_text", "op": "not_contains", "value": "罗盘乱转，船底传来闷响" }
+                ]
+              },
+              "source_var": "ctx.scout_result",
+              "target_var": "member_action",
+              "rules": [
+                {
+                  "match_type": "contains",
+                  "patterns": ["海市蜃楼", "雾锁暗礁"],
+                  "value": ".探路"
+                },
+                {
+                  "match_type": "contains",
+                  "patterns": ["同行劫修", "妖兽群"],
+                  "value": ".出手"
+                },
+                {
+                  "match_type": "contains",
+                  "patterns": ["墨蛟翻船"],
+                  "value": ".护船"
+                }
+              ],
+              "default_value": "{{vars.default_action}}",
+              "on_unmatched": "use_default",
+              "on_error": "abort"
+            },
+            {
+              "id": "members_action",
+              "type": "send_command",
+              "when": {
+                "all": [
+                  { "var": "ctx.ended_early_reason", "op": "not_exists" },
+                  { "var": "ctx.omen_text", "op": "not_contains", "value": "罗盘乱转，船底传来闷响" }
+                ]
+              },
+              "target_group": "crew_members",
+              "execution_mode": "sequential",
+              "command": "{{ctx.member_action}}",
+              "delay_between_members": [0.3, 0.6],
+              "require_all_targets": true,
+              "deadline_window": "omen_window",
+              "batch_timeout_seconds": 45,
+              "on_deadline_exceeded": "fail",
+              "wait_reply": {
+                "timeout_seconds": 10,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "ownership_match": "{{vars.boat_marker}}",
+                "allow_broadcast_keywords": ["选择海域", "返航", "航程结束"],
+                "keep_reply_for_wait": true,
+                "failure_keywords": ["已结束", "失败"]
+              },
+              "on_error": "abort"
+            }
+          ],
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_return",
+          "type": "wait",
+          "when": {
+            "var": "ctx.ended_early_reason",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 120,
+          "poll_interval_seconds": 2.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "ownership_match": "{{vars.boat_marker}}",
+          "keywords": ["【深海航线·返航】", "深海航线·返航", "返航结算"],
+          "on_timeout": "fail",
+          "on_error": "abort"
+        }
+      ],
+      "on_failure_steps": [
+        {
+          "id": "disband_boat",
+          "type": "send_command",
+          "when": {
+            "var": "ctx.sailed_leader_count",
+            "op": "not_exists"
+          },
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".散船",
+          "wait_reply": null,
+          "on_error": "continue"
+        }
+      ]
     }
   ]
 }

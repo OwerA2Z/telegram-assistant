@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any, Optional
 
 from loguru import logger
@@ -6,17 +7,23 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import get_settings
 from app.models.playbook import Playbook, PlaybookTriggerType
 from app.models.playbook_run import PlaybookRun
 from app.models.playbook_run_step import PlaybookRunStep
 from app.schemas.playbook import (
+    PlaybookCapacityCheck,
     PlaybookOut,
     PlaybookRunDetailOut,
     PlaybookRunOut,
     PlaybookRunStepOut,
 )
 from app.services.regex_matcher import RegexValidationError, validate_regex_pattern
-from app.services.template_renderer import parse_json_dict, parse_json_list
+from app.services.template_renderer import (
+    TEMPLATE_PATTERN,
+    parse_json_dict,
+    parse_json_list,
+)
 from app.workers.scheduler import (
     add_playbook_job,
     build_trigger,
@@ -24,6 +31,34 @@ from app.workers.scheduler import (
     remove_playbook_job,
     resume_playbook_job,
 )
+
+MAX_STEP_NESTING_DEPTH = 3
+MAX_LOOP_ITERATIONS = 20
+MAX_TOTAL_EXECUTED_STEPS = 200
+MAX_CLEANUP_STEPS = 10
+MAX_ROLE_NAME_LENGTH = 60
+MAX_CONDITION_DEPTH = 2
+MAX_CONDITION_LEAVES = 10
+MAP_VAR_ALLOWED_NAMESPACES = frozenset({"vars"})
+VALID_CONDITION_OPS = frozenset(
+    {
+        "eq",
+        "ne",
+        "in",
+        "not_in",
+        "contains",
+        "not_contains",
+        "regex",
+        "exists",
+        "not_exists",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+    }
+)
+_ITERATIONS_VAR_RE = re.compile(r"^vars\.([A-Za-z0-9_.-]+)$")
+_ANY_BRACES_RE = re.compile(r"\{\{.*?\}\}")
 
 
 def _dump_json(value: Any, default: str) -> str:
@@ -55,6 +90,504 @@ def _to_plain_list(items: Any) -> list[dict[str, Any]]:
     return [item.model_dump() if hasattr(item, "model_dump") else item for item in items]
 
 
+def _as_dict(obj: Any) -> dict[str, Any]:
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump()
+    return obj if isinstance(obj, dict) else {}
+
+
+def _clean_condition_dict(cond: Any) -> Optional[dict[str, Any]]:
+    if cond is None:
+        return None
+    c = _as_dict(cond)
+    if not c:
+        return None
+    if c.get("all") is not None:
+        return {"all": [x for x in (_clean_condition_dict(s) for s in c["all"]) if x]}
+    if c.get("any") is not None:
+        return {"any": [x for x in (_clean_condition_dict(s) for s in c["any"]) if x]}
+    out: dict[str, Any] = {"var": c.get("var"), "op": c.get("op")}
+    if c.get("value") is not None or c.get("op") not in ("exists", "not_exists"):
+        if "value" in c and c.get("value") is not None:
+            out["value"] = c["value"]
+        elif c.get("op") in ("eq", "ne") and "value" in c and c.get("value") is None:
+            out["value"] = None
+    return out
+
+
+def _clean_wait_reply_dict(wr: Any) -> Optional[dict[str, Any]]:
+    if wr is None:
+        return None
+    d = _as_dict(wr)
+    if not d:
+        return None
+    out: dict[str, Any] = {
+        "timeout_seconds": d.get("timeout_seconds", 15.0),
+        "poll_interval_seconds": d.get("poll_interval_seconds", 1.0),
+        "extract_vars": dict(d.get("extract_vars") or {}),
+        "required_vars": list(d.get("required_vars") or []),
+        "success_keywords": list(d.get("success_keywords") or []),
+        "failure_keywords": list(d.get("failure_keywords") or []),
+    }
+    if d.get("human_verify_keywords") is not None:
+        out["human_verify_keywords"] = list(d["human_verify_keywords"])
+    if d.get("match_contains"):
+        out["match_contains"] = d["match_contains"]
+    if d.get("reply_match_mode") and d.get("reply_match_mode") != "any":
+        out["reply_match_mode"] = d["reply_match_mode"]
+    if d.get("ownership_match"):
+        out["ownership_match"] = d["ownership_match"]
+    if d.get("allow_broadcast_keywords"):
+        out["allow_broadcast_keywords"] = list(d["allow_broadcast_keywords"])
+    if d.get("keep_reply_for_wait"):
+        out["keep_reply_for_wait"] = True
+    return out
+
+
+def _clean_step_dict(step: Any) -> dict[str, Any]:
+    """按步骤类型仅持久化所属语义字段，避免旧剧本被无关默认新字段污染并保障导出整洁无损。"""
+    s = _as_dict(step)
+    s_type = s.get("type")
+    out: dict[str, Any] = {
+        "id": str(s.get("id") or "").strip(),
+        "type": s_type,
+    }
+    if s.get("when") is not None:
+        cleaned_when = _clean_condition_dict(s["when"])
+        if cleaned_when is not None:
+            out["when"] = cleaned_when
+    if s.get("on_error") and s.get("on_error") != "abort":
+        out["on_error"] = s["on_error"]
+    else:
+        out["on_error"] = "abort"
+
+    if s_type == "send_command":
+        for key in ("target_role", "target_roles", "target_scope", "target_group"):
+            val = s.get(key)
+            if val is not None and val != [] and val != "":
+                out[key] = val
+        out["execution_mode"] = s.get("execution_mode") or "single"
+        out["command"] = s.get("command") or ""
+        if s.get("delay_between_members") is not None:
+            out["delay_between_members"] = list(s["delay_between_members"])
+        if s.get("wait_reply") is not None:
+            out["wait_reply"] = _clean_wait_reply_dict(s["wait_reply"])
+        elif "wait_reply" in s:
+            out["wait_reply"] = None
+        if s.get("min_success") is not None:
+            out["min_success"] = s["min_success"]
+        if s.get("require_all_targets"):
+            out["require_all_targets"] = True
+        for key in (
+            "save_success_accounts_to",
+            "append_success_accounts_to",
+            "start_window_name",
+            "start_window_seconds",
+            "deadline_window",
+            "batch_timeout_seconds",
+        ):
+            val = s.get(key)
+            if val is not None and val != "":
+                out[key] = val
+        if s.get("start_window_when") is not None:
+            cleaned_sw = _clean_condition_dict(s["start_window_when"])
+            if cleaned_sw is not None:
+                out["start_window_when"] = cleaned_sw
+        if (
+            s.get("deadline_window")
+            or s.get("batch_timeout_seconds") is not None
+            or (s.get("on_deadline_exceeded") and s.get("on_deadline_exceeded") != "fail")
+        ):
+            out["on_deadline_exceeded"] = s.get("on_deadline_exceeded") or "fail"
+        return out
+
+    if s_type == "wait":
+        out["mode"] = s.get("mode") or "fixed"
+        out["duration_seconds"] = s.get("duration_seconds", 5.0)
+        if s.get("observer_role") is not None:
+            out["observer_role"] = s["observer_role"]
+        out["poll_interval_seconds"] = s.get("poll_interval_seconds", 15.0)
+        out["keywords"] = list(s.get("keywords") or [])
+        if s.get("cursor_mode") and s.get("cursor_mode") != "latest":
+            out["cursor_mode"] = s["cursor_mode"]
+        if s.get("ignore_replies_to_others"):
+            out["ignore_replies_to_others"] = True
+        if s.get("ownership_match"):
+            out["ownership_match"] = s["ownership_match"]
+        if s.get("early_exit_require_ownership"):
+            out["early_exit_require_ownership"] = True
+        if s.get("match_contains"):
+            out["match_contains"] = s["match_contains"]
+        if s.get("extract_vars"):
+            out["extract_vars"] = dict(s["extract_vars"])
+        if s.get("required_vars"):
+            out["required_vars"] = list(s["required_vars"])
+        if s.get("failure_keywords"):
+            out["failure_keywords"] = list(s["failure_keywords"])
+        if s.get("early_exit_keywords"):
+            out["early_exit_keywords"] = list(s["early_exit_keywords"])
+        if s.get("early_exit_exclude_keywords"):
+            out["early_exit_exclude_keywords"] = list(s["early_exit_exclude_keywords"])
+        if s.get("early_exit_var"):
+            out["early_exit_var"] = s["early_exit_var"]
+        if s.get("start_window_name"):
+            out["start_window_name"] = s["start_window_name"]
+        if s.get("start_window_seconds") is not None:
+            out["start_window_seconds"] = s["start_window_seconds"]
+        if s.get("on_timeout") and s.get("on_timeout") != "continue":
+            out["on_timeout"] = s["on_timeout"]
+        return out
+
+    if s_type == "map_var":
+        out["source_var"] = s.get("source_var") or ""
+        out["target_var"] = s.get("target_var") or ""
+        out["rules"] = [
+            {
+                "match_type": _as_dict(r).get("match_type", "contains"),
+                "patterns": list(_as_dict(r).get("patterns") or []),
+                "value": _as_dict(r).get("value", ""),
+            }
+            for r in (s.get("rules") or [])
+        ]
+        if s.get("default_value") is not None:
+            out["default_value"] = s["default_value"]
+        out["on_unmatched"] = s.get("on_unmatched") or "use_default"
+        return out
+
+    if s_type == "loop":
+        out["max_iterations"] = int(s.get("max_iterations") or 1)
+        if s.get("iterations_var"):
+            out["iterations_var"] = s["iterations_var"]
+        out["index_var"] = s.get("index_var") or "loop_index"
+        out["start_index"] = int(s.get("start_index", 1))
+        if s.get("reset_vars"):
+            out["reset_vars"] = list(s["reset_vars"])
+        if s.get("reset_windows"):
+            out["reset_windows"] = list(s["reset_windows"])
+        if s.get("break_when") is not None:
+            cleaned_bw = _clean_condition_dict(s["break_when"])
+            if cleaned_bw is not None:
+                out["break_when"] = cleaned_bw
+        out["steps"] = [_clean_step_dict(sub) for sub in (s.get("steps") or [])]
+        return out
+
+    return s
+
+
+def _validate_map_var_template(value: str, *, step_path: str, label: str) -> None:
+    """map_var 输出值仅允许纯常量或 {{vars.*}}，严禁引用 ctx / account 或任意未知命名空间。"""
+    if not isinstance(value, str):
+        raise ValueError(f"步骤 {step_path}: {label} 必须为字符串")
+    for ns, key in TEMPLATE_PATTERN.findall(value):
+        if ns not in MAP_VAR_ALLOWED_NAMESPACES:
+            raise ValueError(
+                f"步骤 {step_path}: {label} 仅允许引用 {{{{vars.*}}}}，禁止引用 {{{{{ns}.{key}}}}}"
+            )
+    # 防御未匹配标准 ns.key 形态但含双大括号的异常占位符
+    stripped = TEMPLATE_PATTERN.sub("", value)
+    if _ANY_BRACES_RE.search(stripped):
+        raise ValueError(
+            f"步骤 {step_path}: {label} 包含非法模板占位符（仅允许 {{{{vars.*}}}}）"
+        )
+
+
+def _validate_condition_dict(
+    cond: Any,
+    *,
+    step_path: str,
+    field_name: str,
+    depth: int = 0,
+) -> int:
+    """递归校验 StepCondition 结构、嵌套深度(<=2)、总叶子数(<=10)与 regex 安全性，返回叶子总数。"""
+    c = _as_dict(cond)
+    if not c:
+        raise ValueError(f"步骤 {step_path} {field_name}: 条件不能为空")
+    if depth > MAX_CONDITION_DEPTH:
+        raise ValueError(
+            f"步骤 {step_path} {field_name}: 条件嵌套深度超过上限（最大 {MAX_CONDITION_DEPTH}）"
+        )
+
+    has_leaf = c.get("var") is not None or c.get("op") is not None
+    has_all = c.get("all") is not None
+    has_any = c.get("any") is not None
+    modes = int(has_leaf) + int(has_all) + int(has_any)
+    if modes != 1:
+        raise ValueError(
+            f"步骤 {step_path} {field_name}: 单条件(var/op) 与组合条件(all/any) 必须且只能指定一种"
+        )
+
+    if has_leaf:
+        var = c.get("var")
+        op = c.get("op")
+        val = c.get("value")
+        if not isinstance(var, str) or not var.strip():
+            raise ValueError(f"步骤 {step_path} {field_name}: 条件 var 不能为空")
+        if op not in VALID_CONDITION_OPS:
+            raise ValueError(f"步骤 {step_path} {field_name}: 不支持的条件操作符 '{op}'")
+        if op == "regex":
+            if not isinstance(val, str) or not val:
+                raise ValueError(f"步骤 {step_path} {field_name}: regex 条件必须提供非空正则字符串")
+            try:
+                validate_regex_pattern(val)
+            except RegexValidationError as exc:
+                raise ValueError(
+                    f"步骤 {step_path} {field_name} 正则无效: {exc}"
+                ) from exc
+        elif op in ("gt", "gte", "lt", "lte"):
+            try:
+                float(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"步骤 {step_path} {field_name}: 数值比较条件 {op} 的 value 必须为数字"
+                ) from exc
+        elif op in ("in", "not_in"):
+            if not isinstance(val, (list, tuple, str)):
+                raise ValueError(
+                    f"步骤 {step_path} {field_name}: {op} 条件的 value 必须为列表或字符串"
+                )
+        return 1
+
+    group_key = "all" if has_all else "any"
+    sub_items = c.get(group_key)
+    if not isinstance(sub_items, list) or len(sub_items) == 0:
+        raise ValueError(f"步骤 {step_path} {field_name}: {group_key} 至少需要 1 个子条件")
+    total_leaves = 0
+    for item in sub_items:
+        total_leaves += _validate_condition_dict(
+            item,
+            step_path=step_path,
+            field_name=field_name,
+            depth=depth + 1,
+        )
+        if total_leaves > MAX_CONDITION_LEAVES:
+            raise ValueError(
+                f"步骤 {step_path} {field_name}: 条件总叶子数超过上限（最大 {MAX_CONDITION_LEAVES}）"
+            )
+    return total_leaves
+
+
+def _resolve_loop_iterations(
+    step_dict: dict[str, Any],
+    vars_map: Optional[dict[str, Any]] = None,
+) -> int:
+    max_iter = int(step_dict.get("max_iterations") or 1)
+    iter_var = step_dict.get("iterations_var")
+    if isinstance(iter_var, str) and iter_var.strip():
+        m = _ITERATIONS_VAR_RE.match(iter_var.strip())
+        if m and vars_map:
+            key = m.group(1)
+            raw_val: Any = vars_map
+            found = True
+            if key in vars_map:
+                raw_val = vars_map[key]
+            else:
+                for part in key.split("."):
+                    if isinstance(raw_val, dict) and part in raw_val:
+                        raw_val = raw_val[part]
+                    else:
+                        found = False
+                        break
+            if found and raw_val is not None and not isinstance(raw_val, bool):
+                try:
+                    parsed = int(raw_val)
+                    if parsed >= 1:
+                        return min(parsed, max_iter)
+                except (TypeError, ValueError):
+                    pass
+    return max_iter
+
+
+def _normalize_var_name(var: str) -> str:
+    cleaned = str(var or "").strip()
+    if "." not in cleaned:
+        return f"ctx.{cleaned}"
+    return cleaned
+
+
+def _extract_conjunction_atoms(cond: Any) -> Optional[list[tuple[str, str, Any]]]:
+    """将单条件或扁平 all 合取条件拆解为原子列表 [(norm_var, op, value), ...]；含 any 返回 None。"""
+    if cond is None:
+        return []
+    c = _as_dict(cond)
+    if not c:
+        return []
+    if c.get("any") is not None:
+        return None
+    if c.get("all") is not None:
+        atoms: list[tuple[str, str, Any]] = []
+        for sub in c.get("all") or []:
+            sub_atoms = _extract_conjunction_atoms(sub)
+            if sub_atoms is None:
+                return None
+            atoms.extend(sub_atoms)
+        return atoms
+    if c.get("var") and c.get("op"):
+        return [(_normalize_var_name(c["var"]), str(c["op"]), c.get("value"))]
+    return None
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    """与 playbook_executor._values_equal 完全一致的相等求值语义（对齐数字字符串与布尔隔离）。"""
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if left == right:
+        return True
+    if isinstance(left, (int, float)) and isinstance(right, str):
+        rf = _safe_float(right.strip())
+        return rf is not None and float(left) == rf
+    if isinstance(right, (int, float)) and isinstance(left, str):
+        lf = _safe_float(left.strip())
+        return lf is not None and lf == float(right)
+    return False
+
+
+def _atoms_mutually_exclusive(
+    a1: tuple[str, str, Any],
+    a2: tuple[str, str, Any],
+) -> bool:
+    v1, op1, val1 = a1
+    v2, op2, val2 = a2
+    if v1 != v2:
+        return False
+    pair = {op1, op2}
+    if pair == {"exists", "not_exists"}:
+        return True
+    if pair == {"eq", "ne"}:
+        return _values_equal(val1, val2)
+    if pair == {"contains", "not_contains"}:
+        return val1 is not None and val2 is not None and str(val1) == str(val2)
+    if pair == {"in", "not_in"}:
+        if isinstance(val1, (list, tuple, set)) and isinstance(val2, (list, tuple, set)):
+            return all(
+                any(_values_equal(x, y) for y in val2) for x in val1
+            ) and all(any(_values_equal(y, x) for x in val1) for y in val2)
+        if isinstance(val1, str) and isinstance(val2, str):
+            return val1 == val2
+        return False
+    if op1 == "eq" and op2 == "eq":
+        return not _values_equal(val1, val2)
+    if op1 == "eq" and op2 == "in" and isinstance(val2, (list, tuple, set)):
+        return not any(_values_equal(val1, item) for item in val2)
+    if op2 == "eq" and op1 == "in" and isinstance(val1, (list, tuple, set)):
+        return not any(_values_equal(val2, item) for item in val1)
+    if (
+        op1 == "in"
+        and op2 == "in"
+        and isinstance(val1, (list, tuple, set))
+        and isinstance(val2, (list, tuple, set))
+    ):
+        return not any(_values_equal(x, y) for x in val1 for y in val2)
+    # 数值区间互斥（严格排除 bool，对齐 _safe_float）
+    if op1 == "eq" and op2 in ("gt", "gte", "lt", "lte"):
+        n1 = _safe_float(val1)
+        n2 = _safe_float(val2)
+        if n1 is not None and n2 is not None:
+            if op2 == "gt":
+                return n1 <= n2
+            if op2 == "gte":
+                return n1 < n2
+            if op2 == "lt":
+                return n1 >= n2
+            if op2 == "lte":
+                return n1 > n2
+    if op2 == "eq" and op1 in ("gt", "gte", "lt", "lte"):
+        return _atoms_mutually_exclusive(a2, a1)
+    return False
+
+
+def _is_exhaustive_complementary_pair(
+    blocks: list[tuple[list[tuple[str, str, Any]], list[dict[str, Any]]]],
+) -> bool:
+    """仅当两个分支均只有 1 个原子条件且构成完整互补二划分时，才保证必命中其一。"""
+    if len(blocks) != 2:
+        return False
+    a1_list, a2_list = blocks[0][0], blocks[1][0]
+    if len(a1_list) != 1 or len(a2_list) != 1:
+        return False
+    a1, a2 = a1_list[0], a2_list[0]
+    if a1[0] != a2[0]:
+        return False
+    pair = {a1[1], a2[1]}
+    if pair in (
+        {"exists", "not_exists"},
+        {"eq", "ne"},
+        {"contains", "not_contains"},
+        {"in", "not_in"},
+    ):
+        return _atoms_mutually_exclusive(a1, a2)
+    return False
+
+
+def _conjunctions_mutually_exclusive(
+    c1: Optional[list[tuple[str, str, Any]]],
+    c2: Optional[list[tuple[str, str, Any]]],
+) -> bool:
+    if not c1 or not c2:
+        return False
+    for a1 in c1:
+        for a2 in c2:
+            if _atoms_mutually_exclusive(a1, a2):
+                return True
+    return False
+
+
+def _condition_signature(atoms: Optional[list[tuple[str, str, Any]]]) -> Optional[str]:
+    if not atoms:
+        return None
+    try:
+        canonical = sorted(
+            (v, op, json.dumps(val, ensure_ascii=False, sort_keys=True))
+            for v, op, val in atoms
+        )
+        return json.dumps(canonical, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_sliding_window_peaks(
+    events: list[tuple[float, str]],
+    window_seconds: float,
+) -> tuple[int, int]:
+    """
+    严格对齐 app/workers/rate_limiter.py:39-53 的滑窗语义：
+    ZREMRANGEBYSCORE(key, 0, now - window) 会移除时间戳 <= now - window 的记录，
+    因此仅满足 t_j > now - window（即 now - t_j < window）的记录计入当前窗口。
+    """
+    if not events:
+        return 0, 0
+    ordered = sorted(events, key=lambda item: item[0])
+    left = 0
+    acc_counts: dict[str, int] = {}
+    peak_group = 0
+    peak_account = 0
+    eps = 1e-9
+
+    for right, (t_now, acc_slot) in enumerate(ordered):
+        cutoff = t_now - window_seconds
+        while left <= right and ordered[left][0] <= cutoff + eps:
+            old_slot = ordered[left][1]
+            acc_counts[old_slot] = acc_counts.get(old_slot, 1) - 1
+            if acc_counts[old_slot] <= 0:
+                acc_counts.pop(old_slot, None)
+            left += 1
+        acc_counts[acc_slot] = acc_counts.get(acc_slot, 0) + 1
+        window_size = right - left + 1
+        if window_size > peak_group:
+            peak_group = window_size
+        if acc_counts[acc_slot] > peak_account:
+            peak_account = acc_counts[acc_slot]
+    return peak_group, peak_account
+
+
 class PlaybookService:
     NON_NULLABLE_UPDATE_FIELDS = {
         "code",
@@ -70,11 +603,14 @@ class PlaybookService:
     }
 
     @staticmethod
-    def validate_steps_regex(steps: list[dict[str, Any]]) -> None:
+    def validate_steps_regex(steps: list[dict[str, Any]], *, path_prefix: str = "") -> None:
         for step in steps or []:
-            step_dict = step.model_dump() if hasattr(step, "model_dump") else step
-            if not isinstance(step_dict, dict):
+            step_dict = _as_dict(step)
+            if not step_dict:
                 continue
+            s_id = str(step_dict.get("id") or "unknown")
+            step_path = f"{path_prefix}/{s_id}" if path_prefix else s_id
+
             wait_reply = step_dict.get("wait_reply")
             if isinstance(wait_reply, dict):
                 for var_name, pattern in (wait_reply.get("extract_vars") or {}).items():
@@ -82,8 +618,51 @@ class PlaybookService:
                         validate_regex_pattern(str(pattern))
                     except RegexValidationError as exc:
                         raise ValueError(
-                            f"步骤 {step_dict.get('id')} 变量 {var_name} 正则无效: {exc}"
+                            f"步骤 {step_path} 变量 {var_name} 正则无效: {exc}"
                         ) from exc
+
+            if step_dict.get("type") == "wait":
+                for var_name, pattern in (step_dict.get("extract_vars") or {}).items():
+                    try:
+                        validate_regex_pattern(str(pattern))
+                    except RegexValidationError as exc:
+                        raise ValueError(
+                            f"步骤 {step_path} 变量 {var_name} 正则无效: {exc}"
+                        ) from exc
+
+            if step_dict.get("type") == "map_var":
+                for rule_idx, rule in enumerate(step_dict.get("rules") or []):
+                    r_dict = _as_dict(rule)
+                    if r_dict.get("match_type") == "regex":
+                        for pat in r_dict.get("patterns") or []:
+                            try:
+                                validate_regex_pattern(str(pat))
+                            except RegexValidationError as exc:
+                                raise ValueError(
+                                    f"步骤 {step_path} 规则 #{rule_idx + 1} 正则无效: {exc}"
+                                ) from exc
+
+            if step_dict.get("when") is not None:
+                _validate_condition_dict(
+                    step_dict["when"], step_path=step_path, field_name="when"
+                )
+            if step_dict.get("start_window_when") is not None:
+                _validate_condition_dict(
+                    step_dict["start_window_when"],
+                    step_path=step_path,
+                    field_name="start_window_when",
+                )
+            if step_dict.get("break_when") is not None:
+                _validate_condition_dict(
+                    step_dict["break_when"],
+                    step_path=step_path,
+                    field_name="break_when",
+                )
+
+            if step_dict.get("type") == "loop":
+                PlaybookService.validate_steps_regex(
+                    step_dict.get("steps") or [], path_prefix=step_path
+                )
 
     @staticmethod
     def validate_playbook_config(
@@ -94,35 +673,318 @@ class PlaybookService:
         roles: dict[str, Any],
         steps: list[dict[str, Any]],
         on_failure_steps: list[dict[str, Any]],
+        vars: Optional[dict[str, Any]] = None,
     ) -> None:
         """
-        CR-C08：在修改任何 ORM 字段和 flush 之前，完成全量合并配置校验：
-        1. code 非空白；
-        2. 全部步骤（主步骤与清理步骤）引用的角色存在于 roles；
-        3. 全部正则语法与 ReDoS 预检；
-        4. 非 manual 触发器可正常构造 APScheduler Trigger。
+        CR-C08 / R04 / R05 / R10：在修改任何 ORM 字段和 flush 之前，完成全量递归配置校验：
+        1. code 非空白；角色名长度 <= 60（取消 "all" 保留字，100% 兼容旧角色名）；
+        2. 递归校验全部主步骤与清理步骤：嵌套深度 <= 3、单 loop 轮数 <= 20、预估总步数 <= 200、清理禁 loop 且 <= 10 步；
+        3. 四选一目标互斥、角色引用存在、动态名单 target_group 前序声明、require_all_targets 与 min_success 不冲突；
+        4. 时间窗 start_window_* 成对与 deadline_window 前序声明；
+        5. map_var 输出值经 TEMPLATE_PATTERN 强校验命名空间白名单（仅允许 vars）；
+        6. 全量正则语法与 ReDoS 静态预检（附精确步骤路径 ID）；
+        7. 非 manual 触发器可正常构造 APScheduler Trigger。
         """
         if not code or not str(code).strip():
             raise ValueError("剧本 code 不能为空白字符串")
 
-        role_names = set((roles or {}).keys())
-        for step in list(steps or []) + list(on_failure_steps or []):
-            s_dict = step.model_dump() if hasattr(step, "model_dump") else step
-            if not isinstance(s_dict, dict):
-                continue
-            s_id = s_dict.get("id") or "unknown"
-            s_type = s_dict.get("type")
-            if s_type == "send_command":
-                target_role = s_dict.get("target_role")
-                if not target_role or target_role not in role_names:
-                    raise ValueError(f"步骤 {s_id} 引用了未定义的角色 '{target_role}'")
-            elif s_type == "wait" and s_dict.get("mode") == "bot_keyword_or_timeout":
-                obs_role = s_dict.get("observer_role")
-                if not obs_role or obs_role not in role_names:
-                    raise ValueError(f"等待步骤 {s_id} 引用了未定义的观察角色 '{obs_role}'")
+        roles_dict = roles or {}
+        for r_name in roles_dict.keys():
+            r_str = str(r_name).strip()
+            if not r_str:
+                raise ValueError("角色名称不能为空白字符串")
+            if len(r_str) > MAX_ROLE_NAME_LENGTH:
+                raise ValueError(
+                    f"角色名称 '{r_str}' 长度超过上限（最大 {MAX_ROLE_NAME_LENGTH} 字符）"
+                )
+        role_names = set(roles_dict.keys())
+        vars_map = dict(vars or {})
+
+        declared_groups: set[str] = set()
+        declared_windows: set[str] = set()
+        total_counter = {"steps": 0}
+
+        def _validate_step_list(
+            step_list: list[Any],
+            *,
+            is_cleanup: bool,
+            loop_depth: int,
+            path_prefix: str,
+            multiplier: int,
+        ) -> None:
+            for raw_step in step_list or []:
+                s_dict = _as_dict(raw_step)
+                if not s_dict:
+                    continue
+                s_id = str(s_dict.get("id") or "unknown").strip() or "unknown"
+                step_path = f"{path_prefix}/{s_id}" if path_prefix else s_id
+                s_type = s_dict.get("type")
+
+                if s_dict.get("when") is not None:
+                    _validate_condition_dict(
+                        s_dict["when"], step_path=step_path, field_name="when"
+                    )
+
+                if s_type == "send_command":
+                    total_counter["steps"] += multiplier
+                    if total_counter["steps"] > MAX_TOTAL_EXECUTED_STEPS:
+                        raise ValueError(
+                            f"步骤 {step_path}: 静态预估总执行步数超过上限（最大 {MAX_TOTAL_EXECUTED_STEPS} 步）"
+                        )
+
+                    target_role = s_dict.get("target_role")
+                    target_roles = s_dict.get("target_roles")
+                    target_scope = s_dict.get("target_scope")
+                    target_group = s_dict.get("target_group")
+
+                    has_role = isinstance(target_role, str) and bool(target_role.strip())
+                    has_roles = isinstance(target_roles, list) and len(target_roles) > 0
+                    has_scope = target_scope is not None
+                    has_group = isinstance(target_group, str) and bool(target_group.strip())
+                    selected_modes = int(has_role) + int(has_roles) + int(has_scope) + int(has_group)
+
+                    if selected_modes == 0:
+                        raise ValueError(
+                            f"步骤 {step_path}: send_command 必须指定 target_role / target_roles / target_scope / target_group 之一"
+                        )
+                    if selected_modes > 1:
+                        raise ValueError(
+                            f"步骤 {step_path}: target_role / target_roles / target_scope / target_group 互斥，只能指定其一"
+                        )
+
+                    if has_role:
+                        if target_role not in role_names:
+                            raise ValueError(
+                                f"步骤 {step_path} 引用了未定义的角色 '{target_role}'"
+                            )
+                    elif has_roles:
+                        for tr in target_roles:
+                            if not isinstance(tr, str) or not tr.strip() or tr not in role_names:
+                                raise ValueError(
+                                    f"步骤 {step_path} target_roles 引用了未定义的角色 '{tr}'"
+                                )
+                    elif has_scope:
+                        if target_scope != "all_roles":
+                            raise ValueError(
+                                f"步骤 {step_path}: 不支持的 target_scope '{target_scope}'"
+                            )
+                        if not role_names:
+                            raise ValueError(
+                                f"步骤 {step_path}: 使用 target_scope='all_roles' 时至少需定义一个角色"
+                            )
+                    elif has_group:
+                        if target_group not in declared_groups:
+                            raise ValueError(
+                                f"步骤 {step_path} 引用了未声明的动态名单 target_group '{target_group}'"
+                            )
+
+                    cmd = s_dict.get("command")
+                    if not isinstance(cmd, str) or not cmd.strip():
+                        raise ValueError(f"步骤 {step_path}: send_command 必须指定非空 command")
+
+                    delay_range = s_dict.get("delay_between_members")
+                    if delay_range is not None:
+                        if (
+                            not isinstance(delay_range, list)
+                            or len(delay_range) != 2
+                            or float(delay_range[0]) < 0
+                            or float(delay_range[1]) < float(delay_range[0])
+                        ):
+                            raise ValueError(
+                                f"步骤 {step_path}: delay_between_members 需为合法 [min, max]"
+                            )
+
+                    require_all = bool(s_dict.get("require_all_targets", False))
+                    min_success = s_dict.get("min_success")
+                    if require_all and min_success is not None:
+                        raise ValueError(
+                            f"步骤 {step_path}: require_all_targets=true 与显式 min_success 互斥，请仅配置其一"
+                        )
+
+                    save_to = s_dict.get("save_success_accounts_to")
+                    append_to = s_dict.get("append_success_accounts_to")
+                    if save_to and append_to and str(save_to).strip() == str(append_to).strip():
+                        raise ValueError(
+                            f"步骤 {step_path}: save_success_accounts_to 与 append_success_accounts_to 不能指向同一个名单 '{save_to}'"
+                        )
+                    for g_field, g_val in (
+                        ("save_success_accounts_to", save_to),
+                        ("append_success_accounts_to", append_to),
+                    ):
+                        if g_val is not None:
+                            g_str = str(g_val).strip()
+                            if not g_str or len(g_str) > MAX_ROLE_NAME_LENGTH:
+                                raise ValueError(
+                                    f"步骤 {step_path}: {g_field} 必须为 1..{MAX_ROLE_NAME_LENGTH} 字符"
+                                )
+                            declared_groups.add(g_str)
+
+                    # CR-CODE-03：先核对前序已声明的 deadline_window（禁止同步骤自引用），再登记本步新声明的 start_window_name
+                    dl_win = s_dict.get("deadline_window")
+                    if dl_win is not None and str(dl_win).strip():
+                        if str(dl_win).strip() not in declared_windows:
+                            raise ValueError(
+                                f"步骤 {step_path} 引用了未由前序步骤声明的截止时间窗 deadline_window '{dl_win}'"
+                            )
+
+                    sw_name = s_dict.get("start_window_name")
+                    sw_secs = s_dict.get("start_window_seconds")
+                    sw_when = s_dict.get("start_window_when")
+                    if bool(sw_name) != (sw_secs is not None):
+                        raise ValueError(
+                            f"步骤 {step_path}: start_window_name 与 start_window_seconds 必须成对配置"
+                        )
+                    if sw_when is not None:
+                        if not sw_name:
+                            raise ValueError(
+                                f"步骤 {step_path}: 配置 start_window_when 时必须同时配置 start_window_name"
+                            )
+                        _validate_condition_dict(
+                            sw_when, step_path=step_path, field_name="start_window_when"
+                        )
+                    if sw_name:
+                        declared_windows.add(str(sw_name).strip())
+
+                    wr = s_dict.get("wait_reply")
+                    if wr is not None:
+                        wr_dict = _as_dict(wr)
+                        rmm = wr_dict.get("reply_match_mode")
+                        if rmm is not None and rmm not in ("any", "direct_only", "direct_or_mention"):
+                            raise ValueError(
+                                f"步骤 {step_path}: wait_reply.reply_match_mode '{rmm}' 无效"
+                            )
+
+                elif s_type == "wait":
+                    total_counter["steps"] += multiplier
+                    if total_counter["steps"] > MAX_TOTAL_EXECUTED_STEPS:
+                        raise ValueError(
+                            f"步骤 {step_path}: 静态预估总执行步数超过上限（最大 {MAX_TOTAL_EXECUTED_STEPS} 步）"
+                        )
+                    if s_dict.get("mode") == "bot_keyword_or_timeout":
+                        obs_role = s_dict.get("observer_role")
+                        if not obs_role or obs_role not in role_names:
+                            raise ValueError(
+                                f"等待步骤 {step_path} 引用了未定义的观察角色 '{obs_role}'"
+                            )
+                    sw_name = s_dict.get("start_window_name")
+                    sw_secs = s_dict.get("start_window_seconds")
+                    if bool(sw_name) != (sw_secs is not None):
+                        raise ValueError(
+                            f"步骤 {step_path}: start_window_name 与 start_window_seconds 必须成对配置"
+                        )
+                    if sw_name:
+                        declared_windows.add(str(sw_name).strip())
+
+                elif s_type == "map_var":
+                    total_counter["steps"] += multiplier
+                    if total_counter["steps"] > MAX_TOTAL_EXECUTED_STEPS:
+                        raise ValueError(
+                            f"步骤 {step_path}: 静态预估总执行步数超过上限（最大 {MAX_TOTAL_EXECUTED_STEPS} 步）"
+                        )
+                    src_var = s_dict.get("source_var")
+                    tgt_var = s_dict.get("target_var")
+                    if not isinstance(src_var, str) or not src_var.strip():
+                        raise ValueError(f"步骤 {step_path}: map_var 必须指定 source_var")
+                    if not isinstance(tgt_var, str) or not tgt_var.strip():
+                        raise ValueError(f"步骤 {step_path}: map_var 必须指定 target_var")
+                    rules = s_dict.get("rules") or []
+                    if not isinstance(rules, list) or len(rules) == 0:
+                        raise ValueError(f"步骤 {step_path}: map_var 至少需要 1 条映射规则")
+                    for r_idx, rule in enumerate(rules):
+                        r_dict = _as_dict(rule)
+                        pats = r_dict.get("patterns") or []
+                        if not pats or any(not isinstance(p, str) or not p.strip() for p in pats):
+                            raise ValueError(
+                                f"步骤 {step_path}: 映射规则 #{r_idx + 1} patterns 必须为非空字符串列表"
+                            )
+                        r_val = r_dict.get("value")
+                        if not isinstance(r_val, str) or not r_val.strip():
+                            raise ValueError(
+                                f"步骤 {step_path}: 映射规则 #{r_idx + 1} value 不能为空"
+                            )
+                        _validate_map_var_template(
+                            r_val, step_path=step_path, label=f"规则 #{r_idx + 1} value"
+                        )
+                    default_val = s_dict.get("default_value")
+                    if default_val is not None:
+                        _validate_map_var_template(
+                            default_val, step_path=step_path, label="default_value"
+                        )
+                    elif s_dict.get("on_unmatched", "use_default") == "use_default":
+                        raise ValueError(
+                            f"步骤 {step_path}: on_unmatched='use_default' 时必须配置 default_value"
+                        )
+
+                elif s_type == "loop":
+                    if is_cleanup:
+                        raise ValueError(
+                            f"步骤 {step_path}: on_failure_steps 清理步骤中禁止包含 loop"
+                        )
+                    next_depth = loop_depth + 1
+                    if next_depth > MAX_STEP_NESTING_DEPTH:
+                        raise ValueError(
+                            f"步骤 {step_path}: 循环嵌套深度超过上限（最大 {MAX_STEP_NESTING_DEPTH} 层）"
+                        )
+                    max_iter = s_dict.get("max_iterations")
+                    if (
+                        not isinstance(max_iter, int)
+                        or isinstance(max_iter, bool)
+                        or max_iter < 1
+                        or max_iter > MAX_LOOP_ITERATIONS
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: loop max_iterations 必须为 1..{MAX_LOOP_ITERATIONS} 的整数"
+                        )
+                    iter_var = s_dict.get("iterations_var")
+                    if iter_var is not None and str(iter_var).strip():
+                        if not _ITERATIONS_VAR_RE.match(str(iter_var).strip()):
+                            raise ValueError(
+                                f"步骤 {step_path}: loop iterations_var 仅允许 vars.<key> 格式"
+                            )
+                    if s_dict.get("break_when") is not None:
+                        _validate_condition_dict(
+                            s_dict["break_when"], step_path=step_path, field_name="break_when"
+                        )
+                    sub_steps = s_dict.get("steps") or []
+                    if not isinstance(sub_steps, list) or len(sub_steps) == 0:
+                        raise ValueError(f"步骤 {step_path}: loop 至少需要包含 1 个子步骤")
+
+                    eff_iter = _resolve_loop_iterations(s_dict, vars_map)
+                    # 按静态最大轮次（max_iterations）和当前 vars 解析值取较大者做步数上限兜底，防改参爆步
+                    bound_iter = max(max_iter, eff_iter)
+                    _validate_step_list(
+                        sub_steps,
+                        is_cleanup=False,
+                        loop_depth=next_depth,
+                        path_prefix=step_path,
+                        multiplier=multiplier * bound_iter,
+                    )
+                else:
+                    raise ValueError(f"步骤 {step_path}: 不支持的步骤类型 '{s_type}'")
+
+        _validate_step_list(
+            list(steps or []),
+            is_cleanup=False,
+            loop_depth=0,
+            path_prefix="",
+            multiplier=1,
+        )
+
+        cleanup_list = list(on_failure_steps or [])
+        if len(cleanup_list) > MAX_CLEANUP_STEPS:
+            raise ValueError(
+                f"清理步骤数量超过上限（最大 {MAX_CLEANUP_STEPS} 步，当前 {len(cleanup_list)} 步）"
+            )
+        _validate_step_list(
+            cleanup_list,
+            is_cleanup=True,
+            loop_depth=0,
+            path_prefix="cleanup",
+            multiplier=1,
+        )
 
         PlaybookService.validate_steps_regex(steps)
-        PlaybookService.validate_steps_regex(on_failure_steps)
+        PlaybookService.validate_steps_regex(on_failure_steps, path_prefix="cleanup")
 
         if trigger_type != PlaybookTriggerType.MANUAL:
             try:
@@ -140,7 +1002,479 @@ class PlaybookService:
                 raise ValueError(f"触发器配置无效: {exc}") from exc
 
     @staticmethod
+    def estimate_rate_capacity(
+        roles: dict[str, Any],
+        steps: list[dict[str, Any]],
+        *,
+        vars_map: Optional[dict[str, Any]] = None,
+        resolved_role_counts: Optional[dict[str, int]] = None,
+        group_rate_limit: Optional[int] = None,
+        global_rate_limit: Optional[int] = None,
+        account_rate_limit: Optional[int] = None,
+        rate_window_seconds: Optional[int] = None,
+    ) -> PlaybookCapacityCheck:
+        """
+        CR-03 全轮次三层容量静态预检：
+        - 完整展开所有有界 loop 全部轮次（不截断为 2 轮）；
+        - 识别同层相邻互补 when 条件互斥分支并取窗口峰值 max（绝不叠算互斥分支）；
+        - 跟踪动态参与名单（save_success_accounts_to / append_success_accounts_to）人数上界；
+        - by_tags 且 limit=None 且无实查人数时计入 count_unknown_roles 并强制 is_sufficient=False；
+        - 严格对齐 rate_limiter.py 60s 滑动窗口（<= now - window 过期）同时核验群/全局/单账号三层上限。
+        """
+        cfg = get_settings()
+        grp_limit = int(group_rate_limit if group_rate_limit is not None else cfg.GROUP_RATE_LIMIT)
+        glb_limit = int(global_rate_limit if global_rate_limit is not None else cfg.GLOBAL_RATE_LIMIT)
+        acc_limit = int(account_rate_limit if account_rate_limit is not None else cfg.ACCOUNT_RATE_LIMIT)
+        win_secs = int(rate_window_seconds if rate_window_seconds is not None else cfg.RATE_WINDOW_SECONDS)
+
+        roles_dict = _to_plain_dict(roles)
+        steps_list = _to_plain_list(steps)
+        merged_vars = dict(vars_map or {})
+
+        role_slots: dict[str, Optional[list[str]]] = {}
+        count_unknown_roles: list[str] = []
+
+        for r_name, r_def in roles_dict.items():
+            r_obj = _as_dict(r_def)
+            if resolved_role_counts is not None and r_name in resolved_role_counts:
+                cnt = max(0, int(resolved_role_counts[r_name]))
+                role_slots[r_name] = [f"{r_name}#{i}" for i in range(cnt)]
+                continue
+
+            selector = _as_dict(r_obj.get("selector"))
+            min_count = max(1, int(r_obj.get("min_count") or 1))
+            mode = selector.get("mode", "by_tags")
+            limit = selector.get("limit")
+
+            if mode == "explicit":
+                raw_ids = selector.get("account_ids") or []
+                uniq_cnt = len(dict.fromkeys(raw_ids))
+                if limit is not None and int(limit) > 0:
+                    uniq_cnt = min(uniq_cnt, int(limit))
+                role_slots[r_name] = [f"{r_name}#{i}" for i in range(uniq_cnt)]
+            else:
+                if limit is not None and int(limit) > 0:
+                    cnt = max(int(limit), min_count)
+                    role_slots[r_name] = [f"{r_name}#{i}" for i in range(cnt)]
+                else:
+                    role_slots[r_name] = None
+                    count_unknown_roles.append(r_name)
+
+        role_order = list(roles_dict.keys())
+
+        def _resolve_target_slots(
+            s_dict: dict[str, Any],
+            group_slots: dict[str, Optional[list[str]]],
+        ) -> Optional[list[str]]:
+            target_role = s_dict.get("target_role")
+            target_roles = s_dict.get("target_roles")
+            target_scope = s_dict.get("target_scope")
+            target_group = s_dict.get("target_group")
+
+            slots: Optional[list[str]] = None
+            if isinstance(target_role, str) and target_role.strip():
+                slots = role_slots.get(target_role)
+            elif isinstance(target_roles, list) and target_roles:
+                merged: list[str] = []
+                seen: set[str] = set()
+                for tr in target_roles:
+                    tr_slots = role_slots.get(tr)
+                    if tr_slots is None:
+                        return None
+                    for sl in tr_slots:
+                        if sl not in seen:
+                            seen.add(sl)
+                            merged.append(sl)
+                slots = merged
+            elif target_scope == "all_roles":
+                merged = []
+                seen = set()
+                for r_name in role_order:
+                    r_sl = role_slots.get(r_name)
+                    if r_sl is None:
+                        return None
+                    for sl in r_sl:
+                        if sl not in seen:
+                            seen.add(sl)
+                            merged.append(sl)
+                slots = merged
+            elif isinstance(target_group, str) and target_group.strip():
+                slots = group_slots.get(target_group)
+
+            if slots is None:
+                return None
+            if s_dict.get("execution_mode", "single") == "single":
+                return list(slots[:1])
+            return list(slots)
+
+        # CR-CODE-04：保守多路径前沿状态推演（同时覆盖群峰值、单账号峰值、动态名单与全部后续后缀路径）
+        # 每个状态：(window_events=[(t, slot)], cur_t, groups, peak_group, peak_account, unknown)
+        _CapState = tuple[
+            list[tuple[float, str]],
+            float,
+            dict[str, Optional[list[str]]],
+            int,
+            int,
+            bool,
+        ]
+        eps = 1e-9
+        max_frontier = 64
+
+        def _trim_events(
+            events: list[tuple[float, str]],
+            now_t: float,
+        ) -> list[tuple[float, str]]:
+            cutoff = now_t - float(win_secs)
+            return [(t, sl) for t, sl in events if t > cutoff + eps]
+
+        def _advance_state_time(state: _CapState, delta: float) -> _CapState:
+            if delta <= 0:
+                return state
+            evs, cur_t, groups, pk_g, pk_a, unk = state
+            new_t = cur_t + delta
+            return (_trim_events(evs, new_t), new_t, groups, pk_g, pk_a, unk)
+
+        def _record_state_send(state: _CapState, send_t: float, slot: str) -> _CapState:
+            evs, _cur_t, groups, pk_g, pk_a, unk = state
+            trimmed = _trim_events(evs, send_t)
+            trimmed.append((send_t, slot))
+            new_pk_g = max(pk_g, len(trimmed))
+            slot_cnt = sum(1 for _, sl in trimmed if sl == slot)
+            new_pk_a = max(pk_a, slot_cnt)
+            return (trimmed, send_t, groups, new_pk_g, new_pk_a, unk)
+
+        def _dedup_and_bound_frontier(states: list[_CapState]) -> list[_CapState]:
+            merged: dict[tuple[Any, Any], _CapState] = {}
+            for st in states:
+                evs, cur_t, groups, pk_g, pk_a, unk = st
+                rel_evs = tuple((round(cur_t - t, 6), sl) for t, sl in evs)
+                grp_sig = tuple(
+                    sorted(
+                        (k, None if v is None else tuple(v)) for k, v in groups.items()
+                    )
+                )
+                key = (rel_evs, grp_sig)
+                prev = merged.get(key)
+                if prev is None:
+                    merged[key] = st
+                else:
+                    merged[key] = (
+                        prev[0],
+                        prev[1],
+                        prev[2],
+                        max(prev[3], pk_g),
+                        max(prev[4], pk_a),
+                        prev[5] or unk,
+                    )
+
+            uniq = list(merged.values())
+            if len(uniq) <= max_frontier:
+                return uniq
+
+            def _state_rank(st: _CapState) -> tuple[int, int, int, int, int]:
+                evs, _cur_t, groups, pk_g, pk_a, _unk = st
+                slot_counts: dict[str, int] = {}
+                for _, sl in evs:
+                    slot_counts[sl] = slot_counts.get(sl, 0) + 1
+                max_live_acc = max(slot_counts.values(), default=0)
+                grp_sz = sum(len(v) if v is not None else 1000 for v in groups.values())
+                return (len(evs), max_live_acc, grp_sz, pk_g, pk_a)
+
+            uniq.sort(key=_state_rank, reverse=True)
+            kept = uniq[: max_frontier - 1]
+            dropped = uniq[max_frontier - 1 :]
+
+            # 保守包络合并剩余分支（将各槽最大在窗数置于 t=0.0 最新时刻，严格上界永不低估）
+            env_pk_g = max(s[3] for s in dropped)
+            env_pk_a = max(s[4] for s in dropped)
+            env_unk = any(s[5] for s in dropped)
+            max_slot_live: dict[str, int] = {}
+            env_groups: dict[str, Optional[list[str]]] = {}
+            for evs, _cur_t, groups, _pg, _pa, _uk in dropped:
+                per_slot: dict[str, int] = {}
+                for _, sl in evs:
+                    per_slot[sl] = per_slot.get(sl, 0) + 1
+                for sl, cnt in per_slot.items():
+                    if cnt > max_slot_live.get(sl, 0):
+                        max_slot_live[sl] = cnt
+                for gk, gv in groups.items():
+                    if gv is None or (gk in env_groups and env_groups[gk] is None):
+                        env_groups[gk] = None
+                    else:
+                        cur_list = list(env_groups.get(gk) or [])
+                        seen_sl = set(cur_list)
+                        for sl in gv:
+                            if sl not in seen_sl:
+                                seen_sl.add(sl)
+                                cur_list.append(sl)
+                        env_groups[gk] = cur_list
+            env_evs: list[tuple[float, str]] = []
+            for sl, cnt in max_slot_live.items():
+                for _ in range(cnt):
+                    env_evs.append((0.0, sl))
+            kept.append((env_evs, 0.0, env_groups, env_pk_g, env_pk_a, env_unk))
+            return kept
+
+        def _simulate_step_on_state(
+            s_dict: dict[str, Any],
+            state: _CapState,
+            *,
+            treat_when_as_satisfied: bool = False,
+        ) -> list[_CapState]:
+            evs, cur_t, groups, pk_g, pk_a, unk = state
+            cur_groups = {
+                k: (list(v) if v is not None else None) for k, v in groups.items()
+            }
+            has_when = s_dict.get("when") is not None and not treat_when_as_satisfied
+            s_type = s_dict.get("type")
+
+            if s_type == "send_command":
+                slots = _resolve_target_slots(s_dict, cur_groups)
+                save_to = s_dict.get("save_success_accounts_to")
+                append_to = s_dict.get("append_success_accounts_to")
+                if slots is None:
+                    if save_to:
+                        cur_groups[str(save_to).strip()] = None
+                    if append_to:
+                        cur_groups[str(append_to).strip()] = None
+                    return [(list(evs), cur_t, cur_groups, pk_g, pk_a, True)]
+
+                delay_range = s_dict.get("delay_between_members")
+                min_delay = (
+                    float(delay_range[0])
+                    if isinstance(delay_range, list) and len(delay_range) == 2
+                    else 0.0
+                )
+                next_st: _CapState = (list(evs), cur_t, cur_groups, pk_g, pk_a, unk)
+                send_t = cur_t
+                for idx, sl in enumerate(slots):
+                    if idx > 0 and min_delay > 0:
+                        send_t += min_delay
+                    next_st = _record_state_send(next_st, send_t, sl)
+
+                n_evs, n_t, n_groups, n_pg, n_pa, n_unk = next_st
+                if save_to:
+                    n_groups[str(save_to).strip()] = list(slots)
+                if append_to:
+                    g_key = str(append_to).strip()
+                    if g_key in n_groups and n_groups[g_key] is None:
+                        n_groups[g_key] = None
+                    else:
+                        existing = list(n_groups.get(g_key) or [])
+                        seen_g = set(existing)
+                        for sl in slots:
+                            if sl not in seen_g:
+                                seen_g.add(sl)
+                                existing.append(sl)
+                        n_groups[g_key] = existing
+                exec_st: _CapState = (n_evs, n_t, n_groups, n_pg, n_pa, n_unk)
+                # 条件 send_command 若含正错峰，同时保留跳过路径（0s 推进）以防拉长前后间隔掩盖后续峰值
+                if has_when and n_t > cur_t:
+                    return [exec_st, (list(evs), cur_t, cur_groups, pk_g, pk_a, unk)]
+                return [exec_st]
+
+            if s_type == "wait":
+                if s_dict.get("mode", "fixed") == "fixed":
+                    # CR-CODE-04：带 when 的可跳过 fixed 等待绝不计入必然间隔
+                    if has_when:
+                        return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk)]
+                    dur = max(0.0, float(s_dict.get("duration_seconds") or 0.0))
+                    return [_advance_state_time((list(evs), cur_t, cur_groups, pk_g, pk_a, unk), dur)]
+                # bot_keyword_or_timeout 按保守 0s 下界计，不虚构 Bot 延迟
+                return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk)]
+
+            if s_type == "loop":
+                iters = max(
+                    1, min(_resolve_loop_iterations(s_dict, merged_vars), MAX_LOOP_ITERATIONS)
+                )
+                sub_steps = [
+                    _as_dict(st) for st in (s_dict.get("steps") or []) if _as_dict(st)
+                ]
+                can_skip_or_break = has_when or s_dict.get("break_when") is not None
+                cur_frontier: list[_CapState] = [
+                    (list(evs), cur_t, cur_groups, pk_g, pk_a, unk)
+                ]
+                early_exit_states: list[_CapState] = (
+                    [(list(evs), cur_t, dict(cur_groups), pk_g, pk_a, unk)]
+                    if can_skip_or_break
+                    else []
+                )
+                for _ in range(iters):
+                    cur_frontier = _simulate_sequence_frontier(sub_steps, cur_frontier)
+                    if can_skip_or_break:
+                        early_exit_states.extend(cur_frontier)
+                if can_skip_or_break:
+                    return _dedup_and_bound_frontier(cur_frontier + early_exit_states)
+                return cur_frontier
+
+            return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk)]
+
+        def _simulate_plain_frontier(
+            seq: list[dict[str, Any]],
+            frontier: list[_CapState],
+            *,
+            treat_when_as_satisfied: bool = False,
+        ) -> list[_CapState]:
+            cur = frontier
+            for st in seq:
+                nxt: list[_CapState] = []
+                for f_state in cur:
+                    nxt.extend(
+                        _simulate_step_on_state(
+                            st,
+                            f_state,
+                            treat_when_as_satisfied=treat_when_as_satisfied,
+                        )
+                    )
+                cur = _dedup_and_bound_frontier(nxt)
+            return cur
+
+        def _simulate_sequence_frontier(
+            seq: list[dict[str, Any]],
+            frontier: list[_CapState],
+        ) -> list[_CapState]:
+            cur = frontier
+            i = 0
+            n = len(seq)
+            while i < n:
+                step = seq[i]
+                atoms_i = _extract_conjunction_atoms(step.get("when"))
+                sig_i = _condition_signature(atoms_i)
+
+                if sig_i is not None and atoms_i:
+                    blocks: list[tuple[list[tuple[str, str, Any]], list[dict[str, Any]]]] = []
+                    j = i
+                    while j < n:
+                        a_j = _extract_conjunction_atoms(seq[j].get("when"))
+                        s_j = _condition_signature(a_j)
+                        if not a_j or s_j is None:
+                            break
+                        if not blocks:
+                            blocks.append((a_j, [seq[j]]))
+                            j += 1
+                        elif _condition_signature(blocks[-1][0]) == s_j:
+                            blocks[-1][1].append(seq[j])
+                            j += 1
+                        elif all(
+                            _conjunctions_mutually_exclusive(prev_atoms, a_j)
+                            for prev_atoms, _ in blocks
+                        ):
+                            blocks.append((a_j, [seq[j]]))
+                            j += 1
+                        else:
+                            break
+
+                    if len(blocks) >= 2:
+                        # 分别保留全部互斥分支的状态，并供后续后缀与各维度独立取最坏上界
+                        branch_results: list[_CapState] = []
+                        for _b_atoms, b_steps in blocks:
+                            branch_results.extend(
+                                _simulate_plain_frontier(
+                                    b_steps, cur, treat_when_as_satisfied=True
+                                )
+                            )
+                        # 若互斥组并非完备二划分（存在全部条件都不满足的路径），额外保留直通跳过路径
+                        if not _is_exhaustive_complementary_pair(blocks):
+                            branch_results.extend(cur)
+                        cur = _dedup_and_bound_frontier(branch_results)
+                        i = j
+                        continue
+
+                nxt: list[_CapState] = []
+                for f_state in cur:
+                    nxt.extend(_simulate_step_on_state(step, f_state))
+                cur = _dedup_and_bound_frontier(nxt)
+                i += 1
+            return cur
+
+        init_frontier: list[_CapState] = [([], 0.0, {}, 0, 0, False)]
+        final_frontier = _simulate_sequence_frontier(steps_list, init_frontier)
+        peak_group = max((st[3] for st in final_frontier), default=0)
+        peak_account = max((st[4] for st in final_frontier), default=0)
+        unknown_in_steps = any(st[5] for st in final_frontier)
+
+        if count_unknown_roles or unknown_in_steps:
+            est_grp: Optional[int] = None if unknown_in_steps else peak_group
+            est_acc: Optional[int] = None if unknown_in_steps else peak_account
+            reasons: list[str] = []
+            if count_unknown_roles:
+                reasons.append(
+                    f"角色 {', '.join(count_unknown_roles)} 未设置人数上限 limit，静态无法确认限流容量"
+                )
+            if est_grp is not None and est_grp > grp_limit:
+                reasons.append(
+                    f"已知部分 {win_secs}s 群峰值 {est_grp} 条已超群限流 {grp_limit}"
+                )
+            if est_grp is not None and est_grp > glb_limit:
+                reasons.append(
+                    f"已知部分 {win_secs}s 峰值 {est_grp} 条已超全局限流 {glb_limit}"
+                )
+            if est_acc is not None and est_acc > acc_limit:
+                reasons.append(
+                    f"已知部分 {win_secs}s 单号峰值 {est_acc} 条已超账号限流 {acc_limit}"
+                )
+            return PlaybookCapacityCheck(
+                estimated_peak_group_messages=est_grp,
+                estimated_peak_account_messages=est_acc,
+                group_rate_limit=grp_limit,
+                global_rate_limit=glb_limit,
+                account_rate_limit=acc_limit,
+                rate_window_seconds=win_secs,
+                count_unknown_roles=count_unknown_roles,
+                is_sufficient=False,
+                suggested_min_group_limit=max(est_grp, grp_limit) if est_grp is not None else None,
+                suggested_min_global_limit=max(est_grp, glb_limit) if est_grp is not None else None,
+                warning="；".join(reasons) if reasons else "存在未限制人数上限的角色，无法确认容量充足",
+            )
+
+        exceeds: list[str] = []
+        if peak_group > grp_limit:
+            exceeds.append(
+                f"预计 {win_secs}s 群峰值 {peak_group} 条超过当前群限流 {grp_limit} 条"
+            )
+        if peak_group > glb_limit:
+            exceeds.append(
+                f"预计 {win_secs}s 总峰值 {peak_group} 条超过当前全局限流 {glb_limit} 条"
+            )
+        if peak_account > acc_limit:
+            exceeds.append(
+                f"预计 {win_secs}s 单账号峰值 {peak_account} 条超过当前单号限流 {acc_limit} 条"
+            )
+
+        is_sufficient = len(exceeds) == 0
+        warning = (
+            "；".join(exceeds)
+            + f"。建议调整 .env 中 GROUP_RATE_LIMIT>={max(peak_group, grp_limit)}、GLOBAL_RATE_LIMIT>={max(peak_group, glb_limit)} 后重启，或确认后强制放行（运行期仍严格受真实限流保护）"
+            if not is_sufficient
+            else None
+        )
+        return PlaybookCapacityCheck(
+            estimated_peak_group_messages=peak_group,
+            estimated_peak_account_messages=peak_account,
+            group_rate_limit=grp_limit,
+            global_rate_limit=glb_limit,
+            account_rate_limit=acc_limit,
+            rate_window_seconds=win_secs,
+            count_unknown_roles=[],
+            is_sufficient=is_sufficient,
+            suggested_min_group_limit=peak_group if peak_group > grp_limit else None,
+            suggested_min_global_limit=peak_group if peak_group > glb_limit else None,
+            warning=warning,
+        )
+
+    @staticmethod
     def build_playbook_out(pb: Playbook) -> PlaybookOut:
+        pb_vars = parse_json_dict(pb.vars_json)
+        pb_roles = parse_json_dict(pb.roles_json)
+        pb_steps = parse_json_list(pb.steps_json)
+        pb_cleanup = parse_json_list(pb.on_failure_steps_json)
+        cap_check: Optional[PlaybookCapacityCheck] = None
+        try:
+            cap_check = PlaybookService.estimate_rate_capacity(
+                pb_roles, pb_steps, vars_map=pb_vars
+            )
+        except Exception as exc:
+            logger.debug(f"Playbook {pb.id} capacity check skipped: {exc}")
         return PlaybookOut(
             id=pb.id,
             code=pb.code,
@@ -159,10 +1493,11 @@ class PlaybookService:
             cancel_queued_conflict_tasks=bool(pb.cancel_queued_conflict_tasks),
             normalize_dot_prefix=bool(pb.normalize_dot_prefix),
             human_verify_keywords=parse_json_list(pb.human_verify_keywords_json),
-            vars=parse_json_dict(pb.vars_json),
-            roles=parse_json_dict(pb.roles_json),
-            steps=parse_json_list(pb.steps_json),
-            on_failure_steps=parse_json_list(pb.on_failure_steps_json),
+            vars=pb_vars,
+            roles=pb_roles,
+            steps=pb_steps,
+            on_failure_steps=pb_cleanup,
+            capacity_check=cap_check,
             last_run_at=pb.last_run_at,
             created_at=pb.created_at,
             updated_at=pb.updated_at,
@@ -286,19 +1621,24 @@ class PlaybookService:
         code = str(kwargs["code"]).strip()
         trigger_type = kwargs.get("trigger_type", PlaybookTriggerType.MANUAL)
         trigger_config = _dump_json(kwargs.get("trigger_config"), "{}")
+        vars_plain = _to_plain_dict(kwargs.get("vars"))
         roles_plain = _to_plain_dict(kwargs.pop("roles", {}))
-        steps_plain = _to_plain_list(kwargs.pop("steps", []))
-        cleanup_plain = _to_plain_list(kwargs.pop("on_failure_steps", []))
+        raw_steps = _to_plain_list(kwargs.pop("steps", []))
+        raw_cleanup = _to_plain_list(kwargs.pop("on_failure_steps", []))
 
-        # CR-C08：入库前一次性全量校验合并配置
+        # CR-C08 / CR-CODE-05：先对原始未清洗结构做全量递归校验，杜绝清洗阶段截断混合 all+any 或静默删空 when={}
         PlaybookService.validate_playbook_config(
             code=code,
             trigger_type=trigger_type,
             trigger_config=trigger_config,
             roles=roles_plain,
-            steps=steps_plain,
-            on_failure_steps=cleanup_plain,
+            steps=raw_steps,
+            on_failure_steps=raw_cleanup,
+            vars=vars_plain,
         )
+
+        steps_plain = [_clean_step_dict(s) for s in raw_steps]
+        cleanup_plain = [_clean_step_dict(s) for s in raw_cleanup]
 
         pb = Playbook(
             owner_user_id=owner_user_id,
@@ -367,24 +1707,42 @@ class PlaybookService:
             if "roles" in kwargs and kwargs["roles"] is not None
             else parse_json_dict(pb.roles_json)
         )
-        merged_steps = (
+        merged_vars = (
+            _to_plain_dict(kwargs["vars"])
+            if "vars" in kwargs and kwargs["vars"] is not None
+            else parse_json_dict(pb.vars_json)
+        )
+        raw_steps = (
             _to_plain_list(kwargs["steps"])
             if "steps" in kwargs and kwargs["steps"] is not None
             else parse_json_list(pb.steps_json)
         )
-        merged_cleanup = (
+        raw_cleanup = (
             _to_plain_list(kwargs["on_failure_steps"])
             if "on_failure_steps" in kwargs and kwargs["on_failure_steps"] is not None
             else parse_json_list(pb.on_failure_steps_json)
         )
 
+        # CR-CODE-05：先校验原始结构再规范化落库，失败不触碰 ORM 对象
         PlaybookService.validate_playbook_config(
             code=merged_code,
             trigger_type=merged_trigger_type,
             trigger_config=merged_trigger_config,
             roles=merged_roles,
-            steps=merged_steps,
-            on_failure_steps=merged_cleanup,
+            steps=raw_steps,
+            on_failure_steps=raw_cleanup,
+            vars=merged_vars,
+        )
+
+        merged_steps = (
+            [_clean_step_dict(s) for s in raw_steps]
+            if "steps" in kwargs and kwargs["steps"] is not None
+            else raw_steps
+        )
+        merged_cleanup = (
+            [_clean_step_dict(s) for s in raw_cleanup]
+            if "on_failure_steps" in kwargs and kwargs["on_failure_steps"] is not None
+            else raw_cleanup
         )
 
         # 全部校验通过后才写入 ORM 对象

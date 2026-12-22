@@ -618,12 +618,20 @@ async def _execute_playbook(playbook_id: int) -> None:
 
     if owner_user_id is not None:
         try:
-            from app.workers.playbook_executor import playbook_executor
+            from app.workers.playbook_executor import (
+                PlaybookCapacityBlockedError,
+                playbook_executor,
+            )
 
             await playbook_executor.trigger_run(
                 playbook_id=playbook_id,
                 owner_user_id=owner_user_id,
                 db_factory=async_session_factory,
+                enforce_rate_limit_check=True,
+            )
+        except PlaybookCapacityBlockedError as exc:
+            logger.warning(
+                f"Playbook {playbook_id} scheduled trigger blocked by rate-limit capacity check: {exc}"
             )
         except Exception as exc:
             logger.error(f"Playbook {playbook_id} scheduled trigger error: {exc}")

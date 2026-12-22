@@ -20,7 +20,7 @@ from app.services.group_service import GroupService
 from app.services.playbook_service import PlaybookService
 from app.services.regex_matcher import test_regex_in_subprocess
 from app.utils.response import error_response, success_response
-from app.workers.playbook_executor import playbook_executor
+from app.workers.playbook_executor import PlaybookCapacityBlockedError, playbook_executor
 
 router = APIRouter(prefix="/api/playbooks", tags=["Playbooks"])
 
@@ -269,6 +269,16 @@ async def run_playbook_now(
             db_factory=make_session_factory(db),
             override_vars=body.vars if body else None,
             wait_completion=False,
+            enforce_rate_limit_check=True,
+            ignore_rate_limit_check=bool(body.ignore_rate_limit_check) if body else False,
+        )
+    except PlaybookCapacityBlockedError as exc:
+        return error_response(
+            str(exc),
+            data={
+                "rate_limit_blocked": True,
+                "capacity_check": exc.capacity_check.model_dump(),
+            },
         )
     except MaintenanceBlockedError as exc:
         return error_response(str(exc))

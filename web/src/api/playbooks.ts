@@ -6,6 +6,35 @@ export interface PlaybookRoleConfig {
   min_count: number;
 }
 
+export type ConditionOp =
+  | "eq"
+  | "ne"
+  | "in"
+  | "not_in"
+  | "contains"
+  | "not_contains"
+  | "regex"
+  | "exists"
+  | "not_exists"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte";
+
+export interface StepCondition {
+  var?: string;
+  op?: ConditionOp;
+  value?: unknown;
+  all?: StepCondition[];
+  any?: StepCondition[];
+}
+
+export interface MapVarRule {
+  match_type: "contains" | "equals" | "regex";
+  patterns: string[];
+  value: string;
+}
+
 export interface WaitReplyConfig {
   timeout_seconds?: number;
   poll_interval_seconds?: number;
@@ -15,23 +44,89 @@ export interface WaitReplyConfig {
   failure_keywords?: string[];
   human_verify_keywords?: string[];
   match_contains?: string;
+  reply_match_mode?: "any" | "direct_only" | "direct_or_mention";
+  ownership_match?: string | null;
+  allow_broadcast_keywords?: string[];
+  keep_reply_for_wait?: boolean;
 }
 
 export interface PlaybookStep {
   id: string;
-  type: "send_command" | "wait";
-  target_role?: string;
+  type: "send_command" | "wait" | "map_var" | "loop";
+  when?: StepCondition | null;
+  on_error?: "abort" | "continue";
+
+  // send_command
+  target_role?: string | null;
+  target_roles?: string[] | null;
+  target_scope?: "all_roles" | null;
+  target_group?: string | null;
   execution_mode?: "single" | "sequential";
   command?: string;
   delay_between_members?: [number, number] | null;
   wait_reply?: WaitReplyConfig | null;
   min_success?: number | null;
-  on_error?: "abort" | "continue";
+  require_all_targets?: boolean;
+  save_success_accounts_to?: string | null;
+  append_success_accounts_to?: string | null;
+
+  // time windows
+  start_window_name?: string | null;
+  start_window_seconds?: number | null;
+  start_window_when?: StepCondition | null;
+  deadline_window?: string | null;
+  batch_timeout_seconds?: number | null;
+  on_deadline_exceeded?: "fail" | "skip_remaining";
+
+  // wait
   mode?: "fixed" | "bot_keyword_or_timeout";
   duration_seconds?: number;
   observer_role?: string | null;
   poll_interval_seconds?: number;
   keywords?: string[];
+  cursor_mode?: "latest" | "continue";
+  ignore_replies_to_others?: boolean;
+  ownership_match?: string | null;
+  early_exit_require_ownership?: boolean;
+  match_contains?: string | null;
+  extract_vars?: Record<string, string>;
+  required_vars?: string[];
+  failure_keywords?: string[];
+  early_exit_keywords?: string[];
+  early_exit_exclude_keywords?: string[];
+  early_exit_var?: string | null;
+  on_timeout?: "continue" | "fail";
+
+  // map_var
+  source_var?: string;
+  target_var?: string;
+  rules?: MapVarRule[];
+  default_value?: string | null;
+  on_unmatched?: "use_default" | "fail" | "skip";
+
+  // loop
+  max_iterations?: number;
+  iterations_var?: string | null;
+  index_var?: string;
+  start_index?: number;
+  reset_vars?: string[];
+  reset_windows?: string[];
+  break_when?: StepCondition | null;
+  steps?: PlaybookStep[];
+}
+
+export interface PlaybookCapacityCheck {
+  estimated_peak_group_messages?: number | null;
+  estimated_peak_account_messages?: number | null;
+  group_rate_limit: number;
+  global_rate_limit: number;
+  account_rate_limit: number;
+  rate_window_seconds: number;
+  count_unknown_roles: string[];
+  is_sufficient: boolean;
+  suggested_min_group_limit?: number | null;
+  suggested_min_global_limit?: number | null;
+  warning?: string | null;
 }
 
 export interface Playbook {
@@ -56,9 +151,10 @@ export interface Playbook {
   roles: Record<string, PlaybookRoleConfig>;
   steps: PlaybookStep[];
   on_failure_steps: PlaybookStep[];
+  capacity_check?: PlaybookCapacityCheck | null;
   last_run_at?: string | null;
-  created_at?: string;
-  updated_at?: string;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface PlaybookRunStep {
@@ -140,8 +236,19 @@ export async function deletePlaybook(id: number) {
   return res.data;
 }
 
-export async function runPlaybookNow(id: number, vars?: Record<string, unknown>) {
-  const res = await api.post(`/api/playbooks/${id}/run-now`, vars ? { vars } : {});
+export async function runPlaybookNow(
+  id: number,
+  vars?: Record<string, unknown>,
+  ignoreRateLimitCheck?: boolean
+) {
+  const payload: Record<string, unknown> = {};
+  if (vars && Object.keys(vars).length > 0) {
+    payload.vars = vars;
+  }
+  if (ignoreRateLimitCheck) {
+    payload.ignore_rate_limit_check = true;
+  }
+  const res = await api.post(`/api/playbooks/${id}/run-now`, payload);
   return res.data.data as { run_id: number; status: string };
 }
 

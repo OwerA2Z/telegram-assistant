@@ -391,3 +391,78 @@ async def test_ac08_daily_task_human_verify_disables_account_and_blocks_all_send
             assert ok_retry2 is True and retried is not None
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_send_and_wait_reply_prefers_direct_reply_over_broadcast_and_returns_reply_date(monkeypatch):
+    """AC03-3：旧公共路径 send_and_wait_reply 同批直接回复优先于非 Reply 广播，并透传 bot_reply_date。"""
+    reply_ts = datetime(2026, 12, 22, 10, 0, 0, tzinfo=timezone.utc)
+    msgs = [
+        SimpleNamespace(
+            id=601,
+            out=False,
+            sender_id=9999,
+            raw_text="房间号：BROADCAST_NOISE",
+            date=reply_ts,
+            reply_to=None,
+        ),
+        SimpleNamespace(
+            id=602,
+            out=False,
+            sender_id=9999,
+            raw_text="房间号：DIRECT_REAL",
+            date=reply_ts,
+            reply_to=SimpleNamespace(reply_to_msg_id=600),
+        ),
+    ]
+
+    class _DirectPriorityClient:
+        def __init__(self):
+            self.connected = True
+            self.sent = False
+
+        def is_connected(self):
+            return self.connected
+
+        async def disconnect(self):
+            self.connected = False
+
+        async def get_me(self):
+            return SimpleNamespace(id=1001)
+
+        async def get_entity(self, target):
+            if str(target) == "@game_bot":
+                return SimpleNamespace(id=9999, username="game_bot")
+            return SimpleNamespace(id=-100999)
+
+        async def send_message(self, entity, content):
+            self.sent = True
+            return SimpleNamespace(id=600)
+
+        async def get_messages(self, entity, limit=25, min_id=0):
+            if not self.sent:
+                return []
+            # 刻意让广播排在前面，校验直接回复优先
+            return [m for m in msgs if m.id > (min_id or 0)]
+
+    client = _DirectPriorityClient()
+    monkeypatch.setattr(me_module.telethon_manager, "get_client", lambda _s: asyncio.sleep(0, result=client))
+
+    me = MessageEngine()
+    acc = Account(id=1, account_type=AccountType.USER, session_data="enc", is_active=True)
+    group = Group(id=2, chat_id=-100999)
+    res = await me.send_and_wait_reply(
+        acc,
+        group,
+        ".开房",
+        bot_identifier="@game_bot",
+        timeout_seconds=0.5,
+        poll_interval_seconds=0.05,
+        extract_vars={"room_id": r"房间号[：:\s]*([A-Za-z0-9_-]+)"},
+        required_vars=["room_id"],
+    )
+    assert res.success is True
+    assert res.bot_reply_msg_id == 602
+    assert res.extracted_vars["room_id"] == "DIRECT_REAL"
+    assert res.bot_reply_date == reply_ts
+
