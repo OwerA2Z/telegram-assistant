@@ -2,18 +2,22 @@ import asyncio
 import random
 
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_current_admin_user
 from app.db.session import async_session_factory, get_db
+from app.models.account import Account
 from app.models.admin_user import AdminUser
+from app.models.message_log import LogStatus
 from app.schemas.task import (
+    AccountSelectorSchema,
     TaskBatchDeleteRequest,
     TaskCreate,
     TaskExecuteResponse,
+    TaskListResponse,
     TaskQueueItemOut,
     TaskQueueListResponse,
-    TaskListResponse,
     TaskTestSendRequest,
     TaskUpdate,
 )
@@ -21,11 +25,11 @@ from app.services.account_service import AccountService
 from app.services.group_service import GroupService
 from app.services.message_engine import message_engine
 from app.services.message_log_service import MessageLogService
-from app.services.task_service import TaskService
-from app.models.message_log import LogStatus
-from app.workers.task_executor import task_executor
 from app.services.task_queue_service import TaskQueueService
+from app.services.task_service import TaskService
+from app.services.template_renderer import TemplateRenderError, render_template
 from app.utils.response import error_response, success_response
+from app.workers.task_executor import task_executor
 
 router = APIRouter(prefix="/api/tasks", tags=["Tasks"])
 
@@ -44,6 +48,8 @@ def _build_queue_item_out(item) -> TaskQueueItemOut:
         group_id=item.group_id,
         group_name=item.group.name if getattr(item, "group", None) else None,
         status=item.status,
+        conflict_policy=getattr(item, "conflict_policy", "block_when_busy") or "block_when_busy",
+        rate_limit_deferrals=int(getattr(item, "rate_limit_deferrals", 0) or 0),
         available_at=item.available_at,
         attempts=item.attempts,
         max_attempts=item.max_attempts,
@@ -52,6 +58,32 @@ def _build_queue_item_out(item) -> TaskQueueItemOut:
         completed_at=item.completed_at,
         created_at=item.created_at,
     )
+
+
+async def _validate_explicit_selector_accounts(
+    db: AsyncSession,
+    owner_user_id: int,
+    selector: AccountSelectorSchema | dict | None,
+) -> str | None:
+    if selector is None:
+        return None
+    sel_dict = selector.model_dump() if hasattr(selector, "model_dump") else selector
+    if sel_dict.get("mode") != "explicit":
+        return None
+    account_ids = sorted({int(aid) for aid in (sel_dict.get("account_ids") or [])})
+    if not account_ids:
+        return "explicit 模式下至少需要选择一个账号"
+    res = await db.execute(
+        select(Account.id).where(
+            Account.id.in_(account_ids),
+            Account.owner_user_id == owner_user_id,
+        )
+    )
+    found = set(res.scalars().all())
+    missing = [str(aid) for aid in account_ids if aid not in found]
+    if missing:
+        return f"账号 ID {', '.join(missing)} 不存在或不属于当前管理员"
+    return None
 
 
 @router.get("/queue")
@@ -142,19 +174,43 @@ async def create_task(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    account = await AccountService.get_by_id(db, body.account_id or 0, current_user.id)
-    if not account:
-        return error_response("Account not found")
+    if body.account_selector is None:
+        account = await AccountService.get_by_id(db, body.account_id or 0, current_user.id)
+        if not account:
+            return error_response("Account not found")
+    else:
+        if body.account_id is not None:
+            account = await AccountService.get_by_id(db, body.account_id, current_user.id)
+            if not account:
+                return error_response("Account not found")
+        sel_err = await _validate_explicit_selector_accounts(
+            db, current_user.id, body.account_selector
+        )
+        if sel_err:
+            return error_response(sel_err)
 
     group = await GroupService.get_by_id(db, body.group_id or 0, current_user.id)
     if not group:
         return error_response("Group not found")
 
-    task = await TaskService.create(
-        db,
-        owner_user_id=current_user.id,
-        **body.model_dump(),
-    )
+    if body.code and body.code.strip():
+        dup = await TaskService.get_by_code(db, current_user.id, body.code.strip())
+        if dup:
+            return error_response(f"任务代码 '{body.code.strip()}' 已存在")
+
+    try:
+        task = await TaskService.create(
+            db,
+            owner_user_id=current_user.id,
+            sync_scheduler=False,
+            **body.model_dump(),
+        )
+        await db.commit()
+    except ValueError as exc:
+        await db.rollback()
+        return error_response(str(exc))
+
+    await TaskService.sync_scheduler_job(task)
     fresh_task = await TaskService.get_by_id(db, task.id)
     return success_response(TaskService.build_task_out(fresh_task or task).model_dump())
 
@@ -169,6 +225,109 @@ async def batch_delete_tasks(
     return success_response(
         {"deleted_count": deleted_count},
         message=f"已删除 {deleted_count} 个任务",
+    )
+
+
+@router.post("/test-send")
+async def test_send_task(
+    body: TaskTestSendRequest,
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    account = await AccountService.get_by_id(db, body.account_id, current_user.id)
+    if not account:
+        return error_response("Account not found")
+
+    group = await GroupService.get_by_id(db, body.group_id, current_user.id)
+    if not group:
+        return error_response("Group not found")
+
+    message_items = TaskService.normalize_messages(body.messages, body.message_content or "")
+    if not message_items:
+        return error_response("At least one message is required")
+
+    # CR-C02：使用带自动续租与失锁通知的共享 Redis 发信锁，并在批内每条消息发送前复核账号启用状态
+    any_failed = False
+    last_log_id = None
+    async with task_executor.account_send_lock(account.id, timeout_seconds=0.5) as (
+        account_lock_token,
+        lock_lost_event,
+    ):
+        if not account_lock_token:
+            return error_response("该账号当前正在执行队列任务，请稍后再测试发送")
+
+        async with message_engine.batch_session(account) as send_session:
+            for index, item in enumerate(message_items):
+                if lock_lost_event.is_set():
+                    return error_response("测试发送期间账号发送锁丢失，已中止后续发送")
+
+                # CR-01 & CR-C02：每条消息发送前均短事务复核账号最新 is_active
+                async with async_session_factory() as check_db:
+                    latest_account = await AccountService.get_by_id(
+                        check_db, account.id, current_user.id
+                    )
+                    if not latest_account or not latest_account.is_active:
+                        return error_response("该账号已停用（可能命中了反挂机校验），禁止发送")
+                    account = latest_account
+
+                try:
+                    rendered = render_template(
+                        item["content"],
+                        account=account,
+                        normalize_dot_prefix=body.normalize_dot_prefix,
+                    )
+                except TemplateRenderError as exc:
+                    return error_response(str(exc))
+
+                async with async_session_factory() as log_db:
+                    log = await MessageLogService.create(
+                        log_db,
+                        owner_user_id=current_user.id,
+                        account_id=account.id,
+                        group_id=group.id,
+                        message_content=rendered,
+                        status=LogStatus.PENDING,
+                    )
+                    log_id = log.id
+                    await log_db.commit()
+                last_log_id = log_id
+
+                result = await message_engine.send(
+                    account,
+                    group,
+                    rendered,
+                    max_retries=body.max_retries,
+                    session=send_session,
+                )
+                async with async_session_factory() as log_db:
+                    await MessageLogService.update_result(
+                        log_db,
+                        log_id,
+                        LogStatus.SUCCESS if result.success else LogStatus.FAILED,
+                        error_message=result.error,
+                        execution_time_ms=result.execution_time_ms,
+                        telegram_message_id=result.message_id,
+                    )
+                    await log_db.commit()
+                if not result.success:
+                    any_failed = True
+
+                if index < len(message_items) - 1:
+                    delay_min = item["delay_after_min"]
+                    delay_max = item["delay_after_max"]
+                    if delay_max > 0 or delay_min > 0:
+                        completed = await task_executor._interruptible_sleep(
+                            random.uniform(delay_min, delay_max), lock_lost_event
+                        )
+                        if not completed:
+                            return error_response("测试发送间隔等待期间账号发送锁丢失，已中止后续发送")
+
+    return success_response(
+        TaskExecuteResponse(
+            success=not any_failed,
+            message="测试发送完成" if not any_failed else "测试发送完成，但存在失败消息，请查看日志",
+            log_id=last_log_id,
+        ).model_dump()
     )
 
 
@@ -191,21 +350,44 @@ async def update_task(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if body.account_id is not None:
-        account = await AccountService.get_by_id(db, body.account_id, current_user.id)
+    # R07：改用 exclude_unset=True 支持显式置空可空字段（如 daily_window_start/account_selector）
+    updates = body.model_dump(exclude_unset=True)
+
+    if "account_id" in updates and updates["account_id"] is not None:
+        account = await AccountService.get_by_id(db, updates["account_id"], current_user.id)
         if not account:
             return error_response("Account not found")
 
-    if body.group_id is not None:
-        group = await GroupService.get_by_id(db, body.group_id, current_user.id)
+    if "account_selector" in updates and updates["account_selector"] is not None:
+        sel_err = await _validate_explicit_selector_accounts(
+            db, current_user.id, updates["account_selector"]
+        )
+        if sel_err:
+            return error_response(sel_err)
+
+    if "group_id" in updates and updates["group_id"] is not None:
+        group = await GroupService.get_by_id(db, updates["group_id"], current_user.id)
         if not group:
             return error_response("Group not found")
 
-    task = await TaskService.update(
-        db, task_id, current_user.id, **body.model_dump(exclude_none=True)
-    )
-    if not task:
-        return error_response("Task not found")
+    if "code" in updates and updates["code"] and str(updates["code"]).strip():
+        dup = await TaskService.get_by_code(db, current_user.id, str(updates["code"]).strip())
+        if dup and dup.id != task_id:
+            return error_response(f"任务代码 '{str(updates['code']).strip()}' 已被其他任务占用")
+
+    try:
+        task = await TaskService.update(
+            db, task_id, current_user.id, sync_scheduler=False, **updates
+        )
+        if not task:
+            await db.rollback()
+            return error_response("Task not found")
+        await db.commit()
+    except ValueError as exc:
+        await db.rollback()
+        return error_response(str(exc))
+
+    await TaskService.sync_scheduler_job(task)
     fresh_task = await TaskService.get_by_id(db, task.id)
     return success_response(TaskService.build_task_out(fresh_task or task).model_dump())
 
@@ -248,83 +430,6 @@ async def resume_task(
     return success_response(TaskService.build_task_out(fresh_task or task).model_dump())
 
 
-@router.post("/test-send")
-async def test_send_task(
-    body: TaskTestSendRequest,
-    current_user: AdminUser = Depends(get_current_admin_user),
-    db: AsyncSession = Depends(get_db),
-):
-    account = await AccountService.get_by_id(db, body.account_id, current_user.id)
-    if not account:
-        return error_response("Account not found")
-
-    group = await GroupService.get_by_id(db, body.group_id, current_user.id)
-    if not group:
-        return error_response("Group not found")
-
-    message_items = TaskService.normalize_messages(body.messages, body.message_content or "")
-    if not message_items:
-        return error_response("At least one message is required")
-
-    # 测试发送与后台队列共用同账号分布式锁，避免同一 Telegram 账号并发发信触发风控冲突。
-    account_lock_token = await task_executor.acquire_account_lock(account.id)
-    if not account_lock_token:
-        return error_response("该账号当前正在执行队列任务，请稍后再测试发送")
-
-    any_failed = False
-    last_log_id = None
-    try:
-        async with message_engine.batch_session(account) as send_session:
-            for index, item in enumerate(message_items):
-                async with async_session_factory() as log_db:
-                    log = await MessageLogService.create(
-                        log_db,
-                        owner_user_id=current_user.id,
-                        account_id=account.id,
-                        group_id=group.id,
-                        message_content=item["content"],
-                        status=LogStatus.PENDING,
-                    )
-                    log_id = log.id
-                    await log_db.commit()
-                last_log_id = log_id
-
-                result = await message_engine.send(
-                    account,
-                    group,
-                    item["content"],
-                    max_retries=body.max_retries,
-                    session=send_session,
-                )
-                async with async_session_factory() as log_db:
-                    await MessageLogService.update_result(
-                        log_db,
-                        log_id,
-                        LogStatus.SUCCESS if result.success else LogStatus.FAILED,
-                        error_message=result.error,
-                        execution_time_ms=result.execution_time_ms,
-                    )
-                    await log_db.commit()
-                if not result.success:
-                    any_failed = True
-
-                if index < len(message_items) - 1:
-                    delay_min = item["delay_after_min"]
-                    delay_max = item["delay_after_max"]
-                    if delay_max > 0 or delay_min > 0:
-                        await asyncio.sleep(random.uniform(delay_min, delay_max))
-    finally:
-        await task_executor.release_account_lock(account.id, account_lock_token)
-
-    return success_response(
-        TaskExecuteResponse(
-            success=not any_failed,
-            message="测试发送完成" if not any_failed else "测试发送完成，但存在失败消息，请查看日志",
-            log_id=last_log_id,
-        ).model_dump()
-    )
-
-
 @router.post("/{task_id}/run-now")
 async def run_task_now(
     task_id: int,
@@ -335,14 +440,28 @@ async def run_task_now(
     if not task:
         return error_response("Task not found")
 
-    queue_item = await task_executor.enqueue(task.id, db_factory=async_session_factory)
-    if not queue_item:
-        return error_response("Task not found")
+    enq = await task_executor.enqueue_for_task(
+        task.id, db_factory=async_session_factory, respect_daily_window=False
+    )
+    items = enq.get("items") or []
+    enqueued_count = int(enq.get("enqueued_count", 0))
+    skipped_count = int(enq.get("skipped_count", 0))
+    if enqueued_count == 0:
+        reasons = enq.get("skipped_reasons") or ["没有可入队的账号"]
+        return error_response("; ".join(reasons))
+
+    queue_ids = [item.id for item in items]
     return success_response(
         TaskExecuteResponse(
             success=True,
-            message="任务已进入队列，请到任务队列查看执行状态",
+            message=(
+                f"已为 {enqueued_count} 个账号加入队列"
+                + (f"（跳过 {skipped_count} 个）" if skipped_count else "")
+            ),
             task_id=task.id,
-            queue_id=queue_item.id,
+            queue_id=queue_ids[0],
+            queue_ids=queue_ids,
+            enqueued_count=enqueued_count,
+            skipped_count=skipped_count,
         ).model_dump()
     )

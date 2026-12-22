@@ -6,13 +6,14 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     # ── App ──────────────────────────
-    APP_NAME: str = "Telegram Auto Sender"
+    APP_NAME: str = "凡人修仙助手"
     DEBUG: bool = False
     SECRET_KEY: str = "change-me-in-production"
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
     CORS_ORIGINS: str = "*"
     SKIP_STARTUP_DB_PREPARE: bool = False
+    APP_TIMEZONE: str = "Asia/Shanghai"
 
     # ── Database ──────────────────────
     DATABASE_URL: str = "postgresql+asyncpg://telegram:telegram_secret@postgres:5432/telegram_auto"
@@ -42,6 +43,14 @@ class Settings(BaseSettings):
     QUEUE_MAX_CONCURRENCY: int = 20
     QUEUE_SHUTDOWN_TIMEOUT_SECONDS: float = 30.0
     FLOOD_WAIT_MAX_SLEEP_SECONDS: int = 60
+    RATE_LIMIT_MAX_DEFERRALS: int = 6
+
+    # ── Playbook Engine ───────────────
+    PLAYBOOK_POLL_INTERVAL_SECONDS: float = 2.0
+    PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS: int = 15
+    PLAYBOOK_RUNNING_LEASE_SECONDS: int = 90
+    PLAYBOOK_DRAIN_TIMEOUT_SECONDS: float = 15.0
+    REGEX_TEST_TIMEOUT_SECONDS: float = 1.5
 
     # ── Logging ───────────────────────
     LOG_LEVEL: str = "INFO"

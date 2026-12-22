@@ -34,7 +34,7 @@ export function Login() {
     >
       <Card style={{ width: 400 }}>
         <Typography.Title level={3} style={{ textAlign: "center", marginBottom: 32 }}>
-          Telegram Auto Sender
+          凡人修仙助手
         </Typography.Title>
         <Form layout="vertical" onFinish={onFinish} autoComplete="off">
           <Form.Item

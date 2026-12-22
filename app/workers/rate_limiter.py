@@ -86,7 +86,7 @@ class RateLimiter:
             settings.RATE_WINDOW_SECONDS,
         )
 
-    async def check_all(self, account_id: int, group_id: int) -> dict:
+    async def check_all_detailed(self, account_id: int, group_id: int) -> dict:
         try:
             now = time.time()
             member = f"{now}-{secrets.token_hex(6)}"
@@ -105,15 +105,40 @@ class RateLimiter:
             )
         except Exception as exc:
             logger.warning(f"RateLimiter check_all fallback allow: {exc}")
-            return {"allowed": True, "reason": ""}
+            return {"allowed": True, "reason": "", "level": None}
 
         if blocked_level == 1:
-            return {"allowed": False, "reason": "Global rate limit"}
+            return {"allowed": False, "reason": "Global rate limit", "level": "global"}
         if blocked_level == 2:
-            return {"allowed": False, "reason": f"Account {account_id} rate limit"}
+            return {
+                "allowed": False,
+                "reason": f"Account {account_id} rate limit",
+                "level": "account",
+            }
         if blocked_level == 3:
-            return {"allowed": False, "reason": f"Group {group_id} rate limit"}
-        return {"allowed": True, "reason": ""}
+            return {
+                "allowed": False,
+                "reason": f"Group {group_id} rate limit",
+                "level": "group",
+            }
+        return {"allowed": True, "reason": "", "level": None}
+
+    async def check_all(self, account_id: int, group_id: int) -> dict:
+        detailed = await self.check_all_detailed(account_id, group_id)
+        return {"allowed": detailed["allowed"], "reason": detailed["reason"]}
+
+    @staticmethod
+    def infer_level(result: dict) -> str | None:
+        if result.get("level"):
+            return str(result["level"])
+        reason = str(result.get("reason") or "")
+        if reason.startswith("Global rate limit"):
+            return "global"
+        if reason.startswith("Group "):
+            return "group"
+        if reason.startswith("Account "):
+            return "account"
+        return None
 
 
 rate_limiter = RateLimiter()

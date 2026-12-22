@@ -8,7 +8,12 @@ export interface MessageLog {
   account_name?: string;
   group_id?: number;
   group_name?: string;
+  playbook_run_id?: number | null;
   message_content?: string;
+  telegram_message_id?: number | null;
+  bot_reply_text?: string | null;
+  bot_reply_msg_id?: number | null;
+  extracted_vars?: Record<string, unknown> | null;
   status: string;
   error_message?: string;
   execution_time_ms?: number;
@@ -21,10 +26,11 @@ export async function fetchLogs(
   limit = 20,
   task_id?: number,
   status?: string,
-  account_id?: number
+  account_id?: number,
+  playbook_run_id?: number
 ) {
   const res = await api.get("/api/logs", {
-    params: { skip, limit, task_id, status, account_id },
+    params: { skip, limit, task_id, status, account_id, playbook_run_id },
   });
   return res.data.data as { items: MessageLog[]; total: number };
 }
@@ -44,11 +50,14 @@ export async function batchDeleteLogs(ids: number[]) {
   };
 }
 
-export async function clearLogs(params: {
-  task_id?: number;
-  status?: string;
-  account_id?: number;
-} = {}) {
+export async function clearLogs(
+  params: {
+    task_id?: number;
+    status?: string;
+    account_id?: number;
+    playbook_run_id?: number;
+  } = {}
+) {
   const res = await api.delete("/api/logs", { params });
   return {
     deleted_count: (res.data.data?.deleted_count as number) ?? 0,

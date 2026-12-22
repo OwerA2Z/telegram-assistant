@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -12,7 +12,12 @@ class MessageLogOut(BaseModel):
     account_name: Optional[str] = None
     group_id: Optional[int] = None
     group_name: Optional[str] = None
+    playbook_run_id: Optional[int] = None
     message_content: Optional[str] = None
+    telegram_message_id: Optional[int] = None
+    bot_reply_text: Optional[str] = None
+    bot_reply_msg_id: Optional[int] = None
+    extracted_vars: Optional[dict[str, Any]] = None
     status: str
     error_message: Optional[str] = None
     execution_time_ms: Optional[float] = None

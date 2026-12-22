@@ -1,50 +1,74 @@
 import { type Key, useState } from "react";
 import {
   Button,
-  Table,
-  Tag,
-  Space,
-  Modal,
+  Card,
+  Collapse,
+  DatePicker,
   Form,
   Input,
-  Select,
   InputNumber,
+  Modal,
   Popconfirm,
-  DatePicker,
+  Radio,
+  Select,
+  Space,
   Switch,
-  Collapse,
+  Table,
+  Tag,
   message,
-  Card,
 } from "antd";
 import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import dayjs, { type Dayjs } from "dayjs";
+import { fetchAccounts, type Account } from "../api/accounts";
+import { fetchGroups, type Group } from "../api/groups";
 import {
-  fetchTasks,
-  createTask,
-  updateTask,
-  deleteTask,
   batchDeleteTasks,
+  createTask,
+  deleteTask,
+  fetchTasks,
   pauseTask,
   resumeTask,
   runTaskNow,
   testSendTask,
+  updateTask,
+  type AccountSelector,
   type Task,
   type TaskMessageItem,
 } from "../api/tasks";
-import { fetchAccounts, type Account } from "../api/accounts";
-import { fetchGroups, type Group } from "../api/groups";
-import dayjs, { type Dayjs } from "dayjs";
+
+type AccountMode = "single" | "by_tags" | "explicit";
 
 type TaskFormValues = {
+  code?: string;
   name: string;
+  account_mode: AccountMode;
+  account_id?: number;
+  selector_account_ids?: number[];
+  selector_required_tags?: string[];
+  selector_exclude_tags?: string[];
+  selector_only_active?: boolean;
+  selector_only_idle?: boolean;
+  selector_limit?: number;
+  selector_selection_order?: "id_asc" | "id_desc" | "random";
+  group_id: number;
   trigger_type: "interval" | "cron" | "date";
   interval_seconds?: number;
   cron_hour?: number;
   cron_minute?: number;
   run_date?: Dayjs;
+  send_strategy: "fixed" | "all" | "random" | "round_robin";
   messages: TaskMessageItem[];
-  account_id: number;
-  group_id: number;
+  stagger_min_seconds?: number;
+  stagger_max_seconds?: number;
+  conflict_policy: "block_when_busy" | "ignore_busy";
+  skip_duplicate_enqueue: boolean;
+  daily_window_start?: string;
+  daily_window_end?: string;
+  capture_reply: boolean;
+  bot_identifier?: string;
+  pause_keywords?: string;
+  normalize_dot_prefix: boolean;
   random_delay_min?: number;
   random_delay_max?: number;
   start_time?: Dayjs;
@@ -130,29 +154,35 @@ export function Tasks() {
     queryFn: () => fetchGroups(0, 100),
   });
 
-  const accounts = (accountsData?.items ?? []).filter(
-    (account: Account) => account.status === "active"
-  );
+  const allAccounts: Account[] = accountsData?.items ?? [];
+  const activeAccounts = allAccounts.filter((account: Account) => account.status === "active");
   const groups = (groupsData?.items ?? []).filter((group: Group) => group.is_active);
+  const allTagOptions = Array.from(
+    new Set(allAccounts.flatMap((a) => a.tags ?? []))
+  ).map((t) => ({ label: t, value: t }));
 
   const createMut = useMutation({
     mutationFn: (vals: Record<string, unknown>) => createTask(vals),
     onSuccess: () => {
+      message.success("任务创建成功");
       qc.invalidateQueries({ queryKey: ["tasks"] });
       setOpen(false);
       form.resetFields();
     },
+    onError: (err: Error) => message.error(err.message || "创建任务失败"),
   });
 
   const updateMut = useMutation({
     mutationFn: ({ id, ...vals }: { id: number } & Record<string, unknown>) =>
       updateTask(id, vals),
     onSuccess: () => {
+      message.success("任务更新成功");
       qc.invalidateQueries({ queryKey: ["tasks"] });
       setOpen(false);
       setEditRecord(null);
       form.resetFields();
     },
+    onError: (err: Error) => message.error(err.message || "更新任务失败"),
   });
 
   const deleteMut = useMutation({
@@ -196,8 +226,10 @@ export function Tasks() {
     onSuccess: (result) => {
       message.success(result.message);
       qc.invalidateQueries({ queryKey: ["tasks"] });
+      qc.invalidateQueries({ queryKey: ["task-queue"] });
       qc.invalidateQueries({ queryKey: ["logs"] });
     },
+    onError: (err: Error) => message.error(err.message || "立即执行失败"),
   });
 
   const testSendMut = useMutation({
@@ -206,29 +238,74 @@ export function Tasks() {
       group_id: number;
       messages: TaskMessageItem[];
       max_retries: number;
+      normalize_dot_prefix?: boolean;
     }) => testSendTask(payload),
     onSuccess: (result) => {
       message[result.success ? "success" : "warning"](result.message);
       qc.invalidateQueries({ queryKey: ["logs"] });
     },
+    onError: (err: Error) => message.error(err.message || "测试发送失败"),
   });
 
-  const buildPayload = (vals: TaskFormValues) => ({
-    name: vals.name,
-    trigger_type: vals.trigger_type,
-    trigger_config: buildTriggerConfig(vals),
-    message_content: vals.messages[0]?.content ?? "",
-    messages: vals.messages,
-    account_id: vals.account_id,
-    group_id: vals.group_id,
-    send_strategy: "fixed",
-    random_delay_min: vals.random_delay_min ?? 1,
-    random_delay_max: vals.random_delay_max ?? 10,
-    start_time: vals.start_time ? vals.start_time.toISOString() : null,
-    end_time: vals.end_time ? vals.end_time.toISOString() : null,
-    max_retries: vals.max_retries ?? 3,
-    is_active: vals.is_active ?? true,
-  });
+  const buildPayload = (vals: TaskFormValues) => {
+    let account_id: number | null = null;
+    let account_selector: AccountSelector | null = null;
+
+    if (vals.account_mode === "single") {
+      account_id = vals.account_id ?? null;
+      account_selector = null;
+    } else if (vals.account_mode === "explicit") {
+      account_id = null;
+      account_selector = {
+        mode: "explicit",
+        account_ids: vals.selector_account_ids ?? [],
+        only_active: vals.selector_only_active ?? true,
+        only_idle: Boolean(vals.selector_only_idle),
+        limit: vals.selector_limit || undefined,
+        selection_order: vals.selector_selection_order || undefined,
+      };
+    } else {
+      account_id = null;
+      account_selector = {
+        mode: "by_tags",
+        required_tags: vals.selector_required_tags ?? [],
+        exclude_tags: vals.selector_exclude_tags ?? [],
+        only_active: vals.selector_only_active ?? true,
+        only_idle: Boolean(vals.selector_only_idle),
+        limit: vals.selector_limit || undefined,
+        selection_order: vals.selector_selection_order || undefined,
+      };
+    }
+
+    return {
+      code: vals.code?.trim() ? vals.code.trim() : null,
+      name: vals.name,
+      trigger_type: vals.trigger_type,
+      trigger_config: buildTriggerConfig(vals),
+      message_content: vals.messages[0]?.content ?? "",
+      messages: vals.messages,
+      account_id,
+      account_selector,
+      group_id: vals.group_id,
+      send_strategy: vals.send_strategy ?? "fixed",
+      random_delay_min: vals.random_delay_min ?? 1,
+      random_delay_max: vals.random_delay_max ?? 10,
+      stagger_min_seconds: vals.stagger_min_seconds ?? 0,
+      stagger_max_seconds: vals.stagger_max_seconds ?? 0,
+      conflict_policy: vals.conflict_policy ?? "block_when_busy",
+      skip_duplicate_enqueue: vals.skip_duplicate_enqueue ?? true,
+      daily_window_start: vals.daily_window_start?.trim() ? vals.daily_window_start.trim() : null,
+      daily_window_end: vals.daily_window_end?.trim() ? vals.daily_window_end.trim() : null,
+      capture_reply: Boolean(vals.capture_reply),
+      bot_identifier: vals.bot_identifier?.trim() ? vals.bot_identifier.trim() : null,
+      pause_keywords: vals.pause_keywords?.trim() ? vals.pause_keywords.trim() : null,
+      normalize_dot_prefix: Boolean(vals.normalize_dot_prefix),
+      start_time: vals.start_time ? vals.start_time.toISOString() : null,
+      end_time: vals.end_time ? vals.end_time.toISOString() : null,
+      max_retries: vals.max_retries ?? 3,
+      is_active: vals.is_active ?? true,
+    };
+  };
 
   const onFinish = (vals: TaskFormValues) => {
     const payload = buildPayload(vals);
@@ -241,11 +318,22 @@ export function Tasks() {
 
   const handleTestSend = async () => {
     const values = await form.validateFields();
+    const testAccountId =
+      values.account_mode === "single"
+        ? values.account_id
+        : values.account_mode === "explicit"
+        ? values.selector_account_ids?.[0]
+        : activeAccounts[0]?.id;
+    if (!testAccountId) {
+      message.warning("请先选择至少一个可用的发送账号");
+      return;
+    }
     testSendMut.mutate({
-      account_id: values.account_id,
+      account_id: testAccountId,
       group_id: values.group_id,
       messages: values.messages,
       max_retries: values.max_retries ?? 1,
+      normalize_dot_prefix: Boolean(values.normalize_dot_prefix),
     });
   };
 
@@ -253,17 +341,20 @@ export function Tasks() {
     setEditRecord(null);
     form.resetFields();
     form.setFieldsValue({
+      account_mode: "single",
+      selector_only_active: true,
       trigger_type: "interval",
       interval_seconds: 3600,
-      messages: [
-        {
-          content: "",
-          delay_after_min: 0,
-          delay_after_max: 0,
-        },
-      ],
+      send_strategy: "fixed",
+      messages: [{ content: "", delay_after_min: 0, delay_after_max: 0 }],
+      stagger_min_seconds: 0,
+      stagger_max_seconds: 0,
+      conflict_policy: "block_when_busy",
+      skip_duplicate_enqueue: true,
+      capture_reply: false,
+      normalize_dot_prefix: false,
       random_delay_min: 1,
-      random_delay_max: 600,
+      random_delay_max: 10,
       max_retries: 3,
       is_active: true,
     });
@@ -272,13 +363,40 @@ export function Tasks() {
 
   const openEditModal = (record: Task) => {
     setEditRecord(record);
+    const sel = record.account_selector;
+    const account_mode: AccountMode = sel
+      ? sel.mode === "explicit"
+        ? "explicit"
+        : "by_tags"
+      : "single";
+
     form.setFieldsValue({
+      code: record.code ?? undefined,
       name: record.name,
+      account_mode,
+      account_id: record.account_id ?? undefined,
+      selector_account_ids: sel?.account_ids ?? [],
+      selector_required_tags: sel?.required_tags ?? [],
+      selector_exclude_tags: sel?.exclude_tags ?? [],
+      selector_only_active: sel?.only_active ?? true,
+      selector_only_idle: Boolean(sel?.only_idle),
+      selector_limit: sel?.limit,
+      selector_selection_order: sel?.selection_order,
+      group_id: record.group_id,
       trigger_type: record.trigger_type as TaskFormValues["trigger_type"],
       ...extractTriggerFields(record),
+      send_strategy: (record.send_strategy as TaskFormValues["send_strategy"]) || "fixed",
       messages: normalizeMessages(record),
-      account_id: record.account_id,
-      group_id: record.group_id,
+      stagger_min_seconds: record.stagger_min_seconds ?? 0,
+      stagger_max_seconds: record.stagger_max_seconds ?? 0,
+      conflict_policy: record.conflict_policy ?? "block_when_busy",
+      skip_duplicate_enqueue: record.skip_duplicate_enqueue ?? true,
+      daily_window_start: record.daily_window_start ?? undefined,
+      daily_window_end: record.daily_window_end ?? undefined,
+      capture_reply: Boolean(record.capture_reply),
+      bot_identifier: record.bot_identifier ?? undefined,
+      pause_keywords: record.pause_keywords ?? undefined,
+      normalize_dot_prefix: Boolean(record.normalize_dot_prefix),
       random_delay_min: record.random_delay_min,
       random_delay_max: record.random_delay_max,
       start_time: record.start_time ? dayjs(record.start_time) : undefined,
@@ -297,7 +415,7 @@ export function Tasks() {
   };
 
   const accountNameMap = new Map(
-    (accountsData?.items ?? []).map((account: Account) => [
+    allAccounts.map((account: Account) => [
       account.id,
       account.name || account.phone || `账号 ${account.id}`,
     ])
@@ -311,34 +429,86 @@ export function Tasks() {
 
   const columns = [
     { title: "ID", dataIndex: "id", width: 60 },
-    { title: "名称", dataIndex: "name", width: 160 },
     {
-      title: "消息数",
-      dataIndex: "message_count",
-      width: 80,
+      title: "名称 / Code",
+      width: 190,
+      render: (_: unknown, record: Task) => (
+        <div>
+          <div style={{ fontWeight: 500 }}>{record.name}</div>
+          {record.code && <Tag style={{ marginTop: 2 }}>{record.code}</Tag>}
+        </div>
+      ),
     },
     {
       title: "发送账号",
-      dataIndex: "account_id",
-      width: 150,
-      render: (value?: number) =>
-        value ? accountNameMap.get(value) ?? `账号 ${value}` : "-",
+      width: 190,
+      render: (_: unknown, record: Task) => {
+        const sel = record.account_selector;
+        if (sel) {
+          if (sel.mode === "explicit") {
+            return <Tag color="geekblue">指定 {sel.account_ids?.length ?? 0} 个账号</Tag>;
+          }
+          return (
+            <Space size={4} wrap>
+              <Tag color="cyan">标签池</Tag>
+              {(sel.required_tags ?? []).map((t) => (
+                <Tag key={t} color="blue">
+                  +{t}
+                </Tag>
+              ))}
+            </Space>
+          );
+        }
+        return record.account_id
+          ? accountNameMap.get(record.account_id) ?? `账号 ${record.account_id}`
+          : "-";
+      },
     },
     {
       title: "目标群组",
       dataIndex: "group_id",
-      width: 160,
+      width: 140,
       render: (value?: number) =>
         value ? groupNameMap.get(value) ?? `群组 ${value}` : "-",
     },
     {
-      title: "执行周期",
-      width: 100,
-      render: (_: unknown, record: Task) => <Tag>{record.trigger_type}</Tag>,
+      title: "周期 / 策略",
+      width: 140,
+      render: (_: unknown, record: Task) => (
+        <Space direction="vertical" size={2}>
+          <Space size={4}>
+            <Tag>{record.trigger_type}</Tag>
+            <Tag color="default">{record.send_strategy}</Tag>
+          </Space>
+          {record.daily_window_start && record.daily_window_end && (
+            <span style={{ fontSize: 12, color: "#666" }}>
+              窗口 {record.daily_window_start}~{record.daily_window_end}
+            </span>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: "错峰 / 互斥",
+      width: 170,
+      render: (_: unknown, record: Task) => (
+        <Space direction="vertical" size={2}>
+          <span style={{ fontSize: 12 }}>
+            错峰 {record.stagger_min_seconds}~{record.stagger_max_seconds}s
+          </span>
+          <Space size={4} wrap>
+            <Tag color={record.conflict_policy === "block_when_busy" ? "purple" : "default"}>
+              {record.conflict_policy === "block_when_busy" ? "互斥避让" : "忽略锁"}
+            </Tag>
+            {record.skip_duplicate_enqueue && <Tag color="green">去重</Tag>}
+            {record.normalize_dot_prefix && <Tag color="gold">。→.</Tag>}
+          </Space>
+        </Space>
+      ),
     },
     {
       title: "下次发送窗口",
-      width: 220,
+      width: 180,
       render: (_: unknown, record: Task) => {
         if (!record.next_send_window_start || !record.next_send_window_end) {
           return "-";
@@ -351,18 +521,13 @@ export function Tasks() {
     {
       title: "状态",
       dataIndex: "status",
-      width: 80,
+      width: 85,
       render: (value: string) => <Tag color={statusColor[value] ?? "default"}>{value}</Tag>,
-    },
-    {
-      title: "上次运行",
-      dataIndex: "last_run_at",
-      width: 160,
-      render: (value: string) => (value ? dayjs(value).format("MM-DD HH:mm:ss") : "-"),
     },
     {
       title: "操作",
       key: "actions",
+      width: 240,
       render: (_: unknown, record: Task) => (
         <Space wrap>
           <Button size="small" onClick={() => runNowMut.mutate(record.id)}>
@@ -391,13 +556,15 @@ export function Tasks() {
   ];
 
   const triggerType = Form.useWatch("trigger_type", form);
+  const accountMode = Form.useWatch("account_mode", form);
+  const captureReply = Form.useWatch("capture_reply", form);
   const selectedIds = selectedRowKeys.map((key) => Number(key));
 
   return (
     <div>
       <h2>任务管理</h2>
       <div style={{ marginBottom: 12, color: "#666" }}>
-        一个任务可配置多条消息。每次任务触发后，会先等待任务级随机延迟，再按消息顺序全部发完；每条消息发完后，再按该消息配置的间隔等待下一条。
+        支持传统单账号任务，以及按「标签池 / 多账号」错峰入队、每日活跃窗口、副本互斥避让、防重复入队与群限流自动顺延。
       </div>
       <Space style={{ marginBottom: 16 }} wrap>
         <Button type="primary" icon={<PlusOutlined />} onClick={openCreateModal}>
@@ -429,7 +596,7 @@ export function Tasks() {
         dataSource={data?.items ?? []}
         loading={isLoading}
         pagination={false}
-        scroll={{ x: 1400 }}
+        scroll={{ x: 1520 }}
       />
 
       <Modal
@@ -439,7 +606,7 @@ export function Tasks() {
           setOpen(false);
           setEditRecord(null);
         }}
-        width={860}
+        width={900}
         footer={[
           <Button key="cancel" onClick={() => setOpen(false)}>
             取消
@@ -458,28 +625,159 @@ export function Tasks() {
         ]}
       >
         <Form form={form} layout="vertical" onFinish={onFinish}>
-          <Form.Item name="name" label="任务名称" rules={[{ required: true, message: "请输入任务名称" }]}>
-            <Input />
+          <Form.Item name="selector_only_active" valuePropName="checked" hidden>
+            <Switch />
           </Form.Item>
-          <Form.Item name="account_id" label="发送账号" rules={[{ required: true, message: "请选择发送账号" }]}>
-            <Select
-              placeholder="选择已登录账号"
-              options={accounts.map((account: Account) => ({
-                label: `${account.name || `账号 ${account.id}`}${account.phone ? ` (${account.phone})` : ""}`,
-                value: account.id,
-              }))}
-            />
+          <Space style={{ width: "100%" }} size="middle" align="start">
+            <Form.Item
+              name="name"
+              label="任务名称"
+              rules={[{ required: true, message: "请输入任务名称" }]}
+              style={{ flex: 2 }}
+            >
+              <Input />
+            </Form.Item>
+            <Form.Item
+              name="code"
+              label="任务代码（可选，用于 JSON 导入幂等更新）"
+              style={{ flex: 1 }}
+            >
+              <Input placeholder="如 daily_cultivation" />
+            </Form.Item>
+          </Space>
+
+          <Form.Item name="account_mode" label="账号选择模式">
+            <Radio.Group>
+              <Radio.Button value="single">单账号（兼容旧模式）</Radio.Button>
+              <Radio.Button value="by_tags">按标签池动态筛选</Radio.Button>
+              <Radio.Button value="explicit">指定多个账号</Radio.Button>
+            </Radio.Group>
           </Form.Item>
-          <Form.Item name="group_id" label="目标群组" rules={[{ required: true, message: "请选择目标群组" }]}>
-            <Select
-              placeholder="选择已配置群组"
-              options={groups.map((group: Group) => ({
-                label: `${group.name}${group.can_send ? "" : "（待校验）"}`,
-                value: group.id,
-              }))}
-            />
-          </Form.Item>
-          <Form.Item name="trigger_type" label="执行周期" rules={[{ required: true, message: "请选择执行周期" }]}>
+
+          {accountMode === "single" && (
+            <Form.Item
+              name="account_id"
+              label="发送账号"
+              rules={[{ required: true, message: "请选择发送账号" }]}
+            >
+              <Select
+                placeholder="选择已登录账号"
+                options={activeAccounts.map((account: Account) => ({
+                  label: `${account.name || `账号 ${account.id}`}${
+                    account.phone ? ` (${account.phone})` : ""
+                  }`,
+                  value: account.id,
+                }))}
+              />
+            </Form.Item>
+          )}
+
+          {accountMode === "explicit" && (
+            <Card size="small" style={{ marginBottom: 16 }} title="指定多账号配置">
+              <Form.Item
+                name="selector_account_ids"
+                label="选择多个发送账号（按选择顺序执行）"
+                rules={[{ required: true, message: "请至少选择一个账号" }]}
+              >
+                <Select
+                  mode="multiple"
+                  placeholder="选择一个或多个账号"
+                  options={allAccounts.map((account: Account) => ({
+                    label: `${account.name || `账号 ${account.id}`}${
+                      account.is_active ? "" : "（已停用）"
+                    }`,
+                    value: account.id,
+                  }))}
+                />
+              </Form.Item>
+              <Space size="middle" wrap>
+                <Form.Item name="selector_only_idle" label="仅选未锁定空闲账号" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item name="selector_limit" label="最多选几个账号（留空不限）">
+                  <InputNumber min={1} max={200} />
+                </Form.Item>
+                <Form.Item name="selector_selection_order" label="排序（留空保持显式顺序）">
+                  <Select
+                    allowClear
+                    style={{ width: 160 }}
+                    placeholder="保持显式顺序"
+                    options={[
+                      { label: "ID 升序", value: "id_asc" },
+                      { label: "ID 降序", value: "id_desc" },
+                      { label: "随机", value: "random" },
+                    ]}
+                  />
+                </Form.Item>
+              </Space>
+            </Card>
+          )}
+
+          {accountMode === "by_tags" && (
+            <Card size="small" style={{ marginBottom: 16 }} title="标签池筛选条件">
+              <Space style={{ width: "100%" }} size="middle" align="start">
+                <Form.Item name="selector_required_tags" label="必须包含标签" style={{ flex: 1 }}>
+                  <Select mode="tags" options={allTagOptions} placeholder="如 挂机号" />
+                </Form.Item>
+                <Form.Item name="selector_exclude_tags" label="排除标签" style={{ flex: 1 }}>
+                  <Select mode="tags" options={allTagOptions} placeholder="如 休眠" />
+                </Form.Item>
+              </Space>
+              <Space size="large" wrap>
+                <Form.Item name="selector_only_idle" label="仅选未锁定空闲账号" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item name="selector_limit" label="最多选几个账号（留空不限）">
+                  <InputNumber min={1} max={200} />
+                </Form.Item>
+                <Form.Item name="selector_selection_order" label="排序（可选）">
+                  <Select
+                    allowClear
+                    style={{ width: 150 }}
+                    placeholder="默认 ID 升序"
+                    options={[
+                      { label: "ID 升序", value: "id_asc" },
+                      { label: "ID 降序", value: "id_desc" },
+                      { label: "随机", value: "random" },
+                    ]}
+                  />
+                </Form.Item>
+              </Space>
+            </Card>
+          )}
+
+          <Space style={{ width: "100%" }} size="middle" align="start">
+            <Form.Item
+              name="group_id"
+              label="目标群组"
+              rules={[{ required: true, message: "请选择目标群组" }]}
+              style={{ flex: 2 }}
+            >
+              <Select
+                placeholder="选择已配置群组"
+                options={groups.map((group: Group) => ({
+                  label: `${group.name}${group.can_send ? "" : "（待校验）"}`,
+                  value: group.id,
+                }))}
+              />
+            </Form.Item>
+            <Form.Item name="send_strategy" label="多消息发送策略" style={{ flex: 1 }}>
+              <Select
+                options={[
+                  { label: "fixed（按序全发）", value: "fixed" },
+                  { label: "all（按序全发）", value: "all" },
+                  { label: "random（随机抽 1 条）", value: "random" },
+                  { label: "round_robin（按号轮换 1 条）", value: "round_robin" },
+                ]}
+              />
+            </Form.Item>
+          </Space>
+
+          <Form.Item
+            name="trigger_type"
+            label="执行周期"
+            rules={[{ required: true, message: "请选择执行周期" }]}
+          >
             <Select
               options={[
                 { label: "Interval (间隔)", value: "interval" },
@@ -532,7 +830,7 @@ export function Tasks() {
             {(fields, { add, remove }) => (
               <>
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-                  <span style={{ fontWeight: 600 }}>消息列表</span>
+                  <span style={{ fontWeight: 600 }}>消息列表（支持 {"{{account.*}}"} 变量）</span>
                   <Button
                     type="dashed"
                     icon={<PlusOutlined />}
@@ -566,7 +864,7 @@ export function Tasks() {
                       label="消息内容"
                       rules={[{ required: true, message: "请输入消息内容" }]}
                     >
-                      <Input.TextArea rows={4} placeholder="这里填写第几条消息的内容" />
+                      <Input.TextArea rows={3} placeholder="如 .闭关修炼 或带 {{account.custom_var}}" />
                     </Form.Item>
                     <Space style={{ width: "100%" }} size="middle" align="start">
                       <Form.Item
@@ -584,9 +882,6 @@ export function Tasks() {
                         <InputNumber min={0} max={86400} style={{ width: "100%" }} />
                       </Form.Item>
                     </Space>
-                    <div style={{ color: "#666", fontSize: 12 }}>
-                      这一组间隔会在当前消息发送成功或失败后，到下一条消息开始前生效；最后一条消息后的间隔会被忽略。
-                    </div>
                   </Card>
                 ))}
               </>
@@ -595,15 +890,93 @@ export function Tasks() {
 
           <Collapse
             ghost
+            defaultActiveKey={["multi"]}
             items={[
               {
-                key: "advanced",
-                label: "高级设置",
+                key: "multi",
+                label: "多账号错峰、互斥、作息窗口与回复捕获",
                 children: (
                   <>
-                    <div style={{ marginBottom: 12, color: "#666", fontSize: 12 }}>
-                      任务级随机延迟作用在整组消息开始发送之前，因此任务列表里会显示“下次发送窗口”，而不是单个精确时间点。
-                    </div>
+                    <Space style={{ width: "100%" }} size="middle" align="start">
+                      <Form.Item name="stagger_min_seconds" label="账号间最小错峰(秒)" style={{ flex: 1 }}>
+                        <InputNumber min={0} max={3600} style={{ width: "100%" }} />
+                      </Form.Item>
+                      <Form.Item name="stagger_max_seconds" label="账号间最大错峰(秒)" style={{ flex: 1 }}>
+                        <InputNumber min={0} max={3600} style={{ width: "100%" }} />
+                      </Form.Item>
+                      <Form.Item name="conflict_policy" label="互斥锁冲突策略" style={{ flex: 1 }}>
+                        <Select
+                          options={[
+                            { label: "block_when_busy（避让协同剧本）", value: "block_when_busy" },
+                            { label: "ignore_busy（忽略锁继续发）", value: "ignore_busy" },
+                          ]}
+                        />
+                      </Form.Item>
+                    </Space>
+
+                    <Space style={{ width: "100%" }} size="middle" align="start">
+                      <Form.Item
+                        name="daily_window_start"
+                        label="每日活跃窗口开始 (HH:MM)"
+                        style={{ flex: 1 }}
+                      >
+                        <Input placeholder="如 07:30（留空全天）" />
+                      </Form.Item>
+                      <Form.Item
+                        name="daily_window_end"
+                        label="每日活跃窗口结束 (HH:MM)"
+                        style={{ flex: 1 }}
+                      >
+                        <Input placeholder="如 23:45（支持 22:00~02:00 跨午夜）" />
+                      </Form.Item>
+                    </Space>
+
+                    <Space size="large" wrap>
+                      <Form.Item
+                        name="skip_duplicate_enqueue"
+                        label="防重复入队"
+                        valuePropName="checked"
+                      >
+                        <Switch />
+                      </Form.Item>
+                      <Form.Item
+                        name="normalize_dot_prefix"
+                        label="规范化中文句号前缀（。→.）"
+                        valuePropName="checked"
+                      >
+                        <Switch />
+                      </Form.Item>
+                      <Form.Item
+                        name="capture_reply"
+                        label="捕获 Bot 回复与反挂机检测"
+                        valuePropName="checked"
+                      >
+                        <Switch />
+                      </Form.Item>
+                    </Space>
+
+                    {captureReply && (
+                      <Space style={{ width: "100%" }} size="middle" align="start">
+                        <Form.Item name="bot_identifier" label="目标 Bot (@username 或 ID)" style={{ flex: 1 }}>
+                          <Input placeholder="@your_bot" />
+                        </Form.Item>
+                        <Form.Item
+                          name="pause_keywords"
+                          label="额外暂停告警关键词（逗号分隔）"
+                          style={{ flex: 2 }}
+                        >
+                          <Input placeholder="默认已内置 自证,验证码,举报机器人" />
+                        </Form.Item>
+                      </Space>
+                    )}
+                  </>
+                ),
+              },
+              {
+                key: "advanced",
+                label: "基础高级设置",
+                children: (
+                  <>
                     <Space style={{ width: "100%" }} size="middle" align="start">
                       <Form.Item
                         name="random_delay_min"
@@ -631,7 +1004,7 @@ export function Tasks() {
                     <Form.Item name="max_retries" label="最大重试次数">
                       <InputNumber min={0} max={10} style={{ width: "100%" }} />
                     </Form.Item>
-                    <Form.Item name="is_active" label="创建后立即启用" valuePropName="checked">
+                    <Form.Item name="is_active" label="启用任务" valuePropName="checked">
                       <Switch />
                     </Form.Item>
                   </>

@@ -1,5 +1,17 @@
 import api from "./client";
 
+export interface AccountLock {
+  id: number;
+  account_id: number;
+  account_name?: string;
+  lock_mode: string;
+  holder_type: string;
+  holder_id: number;
+  lock_token: string;
+  acquired_at: string;
+  expires_at: string;
+}
+
 export interface Account {
   id: number;
   account_type: string;
@@ -7,6 +19,9 @@ export interface Account {
   phone?: string;
   status: string;
   is_active: boolean;
+  tags: string[];
+  custom_vars: Record<string, string>;
+  active_lock?: AccountLock | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -29,6 +44,16 @@ export async function updateAccount(id: number, data: Record<string, unknown>) {
 export async function deleteAccount(id: number) {
   const res = await api.delete(`/api/accounts/${id}`);
   return res.data;
+}
+
+export async function fetchAccountLocks() {
+  const res = await api.get("/api/accounts/locks");
+  return res.data.data as { items: AccountLock[]; total: number };
+}
+
+export async function forceReleaseAccountLock(accountId: number) {
+  const res = await api.delete(`/api/accounts/${accountId}/lock`);
+  return res.data as { success: boolean; message: string; data: { account_id: number } };
 }
 
 export async function sendCode(id: number) {

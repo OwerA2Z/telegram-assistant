@@ -1,7 +1,10 @@
-# Telegram Auto Sender
+# 凡人修仙助手
 
-Telegram 自动化消息系统，当前仅聚焦一个能力：
-- Telegram 用户账号定时发送
+基于 Telegram 用户账号的多账号挂机与动态协同剧本助手，核心能力包括：
+- 多账号标签池、自定义变量与定时错峰发送
+- 账号级互斥锁（组队副本期间自动阻塞日常修炼等冲突任务）
+- 交互式回复捕获与正则变量提取（支持主号开房确认并提取动态房间号后小号自动加入）
+- 线性动态步骤流（协同剧本）与命令集 JSON 导入/导出
 
 ## 技术栈
 
@@ -73,10 +76,12 @@ npm run dev
 
 | 模块 | 路径 |
 |------|------|
-| Accounts | `GET/POST /api/accounts` `GET/PUT/DELETE /api/accounts/{id}` |
+| Accounts | `GET/POST /api/accounts` `GET/PUT/DELETE /api/accounts/{id}` `GET /api/accounts/locks` `DELETE /api/accounts/{id}/lock` |
 | Login | `POST /api/accounts/{id}/send-code` `/verify-code` `/check-status` `/logout` |
 | Groups | `GET/POST /api/groups` `GET/PUT/DELETE /api/groups/{id}` |
 | Tasks | `GET/POST /api/tasks` `GET/PUT/DELETE /api/tasks/{id}` `POST .../pause` `/resume` |
+| Playbooks | `GET/POST /api/playbooks` `POST /api/playbooks/{id}/run-now` `GET /api/playbooks/runs` |
+| Command Sets | `POST /api/command-sets/import` `GET /api/command-sets/export` |
 | Logs | `GET /api/logs` |
 
 ## 使用流程

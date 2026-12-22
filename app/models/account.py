@@ -35,6 +35,8 @@ class Account(Base, TimestampMixin):
     session_data: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default=AccountStatus.PENDING_CODE)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    tags_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]", nullable=False)
+    custom_vars_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}", nullable=False)
 
     owner = relationship("AdminUser", lazy="selectin")
 

@@ -1,0 +1,125 @@
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.schemas.playbook import PlaybookRoleConfig, PlaybookStepSchema
+from app.schemas.task import AccountSelectorSchema, TaskMessageItem, _validate_hhmm
+
+
+class CommandSetDefaults(BaseModel):
+    group_id: Optional[int] = None
+    group_name: Optional[str] = None
+    bot_identifier: Optional[str] = None
+    normalize_dot_prefix: Optional[bool] = None
+    human_verify_keywords: Optional[list[str]] = None
+
+
+class CommandSetTaskItem(BaseModel):
+    id: Optional[int] = None
+    legacy_task_id: Optional[int] = None
+    legacy_source_fingerprint: Optional[str] = None
+    code: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=200)
+    group_id: Optional[int] = None
+    group_name: Optional[str] = None
+    account_id: Optional[int] = None
+    account_selector: Optional[AccountSelectorSchema] = None
+    trigger_type: Literal["interval", "cron", "date"] = "interval"
+    trigger_config: dict[str, Any] | str = Field(default_factory=dict)
+    daily_window_start: Optional[str] = None
+    daily_window_end: Optional[str] = None
+    stagger_min_seconds: float = Field(default=0.0, ge=0)
+    stagger_max_seconds: float = Field(default=0.0, ge=0)
+    conflict_policy: Literal["block_when_busy", "ignore_busy"] = "block_when_busy"
+    skip_duplicate_enqueue: bool = True
+    send_strategy: Literal["fixed", "all", "random", "round_robin"] = "all"
+    random_delay_min: float = Field(default=0.0, ge=0)
+    random_delay_max: float = Field(default=0.0, ge=0)
+    max_retries: int = Field(default=3, ge=0)
+    capture_reply: bool = False
+    bot_identifier: Optional[str] = None
+    pause_keywords: Optional[str] = None
+    normalize_dot_prefix: Optional[bool] = None
+    status: Optional[Literal["active", "paused", "completed", "failed"]] = None
+    is_active: bool = True
+    message_content: str = ""
+    messages: list[TaskMessageItem] = Field(default_factory=list)
+
+    @field_validator("code")
+    @classmethod
+    def check_code_not_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("code 不能为空白字符串")
+        return cleaned
+
+    @field_validator("daily_window_start", "daily_window_end")
+    @classmethod
+    def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_hhmm(v)
+
+
+class CommandSetPlaybookItem(BaseModel):
+    code: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    group_id: Optional[int] = None
+    group_name: Optional[str] = None
+    bot_identifier: Optional[str] = None
+    trigger_type: Literal["manual", "interval", "cron", "date"] = "manual"
+    trigger_config: dict[str, Any] | str = Field(default_factory=dict)
+    daily_window_start: Optional[str] = None
+    daily_window_end: Optional[str] = None
+    is_active: bool = True
+    exclusive_lock: bool = True
+    max_lock_ttl_seconds: int = Field(default=600, ge=30, le=86400)
+    cancel_queued_conflict_tasks: bool = False
+    normalize_dot_prefix: Optional[bool] = None
+    human_verify_keywords: Optional[list[str]] = None
+    vars: dict[str, Any] = Field(default_factory=dict)
+    roles: dict[str, PlaybookRoleConfig] = Field(default_factory=dict)
+    steps: list[PlaybookStepSchema] = Field(default_factory=list)
+    on_failure_steps: list[PlaybookStepSchema] = Field(default_factory=list)
+
+    @field_validator("code")
+    @classmethod
+    def check_code_not_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("code 不能为空白字符串")
+        return cleaned
+
+    @field_validator("daily_window_start", "daily_window_end")
+    @classmethod
+    def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_hhmm(v)
+
+
+class CommandSetBundleV1(BaseModel):
+    # CR-05：严格拒绝 {bundle, dry_run} 包装体，必须以 schema_version 为根键
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0"]
+    pack_name: str = Field(default="command-set", max_length=200)
+    defaults: CommandSetDefaults = Field(default_factory=CommandSetDefaults)
+    tasks: list[CommandSetTaskItem] = Field(default_factory=list)
+    playbooks: list[CommandSetPlaybookItem] = Field(default_factory=list)
+
+
+class CommandSetDiffItem(BaseModel):
+    resource_type: Literal["task", "playbook"]
+    code: str
+    name: str
+    action: Literal["create", "update"]
+    id: Optional[int] = None
+
+
+class CommandSetImportResult(BaseModel):
+    dry_run: bool
+    pack_name: str
+    tasks_created: int = 0
+    tasks_updated: int = 0
+    playbooks_created: int = 0
+    playbooks_updated: int = 0
+    items: list[CommandSetDiffItem] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

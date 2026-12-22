@@ -1,31 +1,72 @@
-from typing import Optional
+import json
+from types import SimpleNamespace
+from typing import Any, Optional
 
 from loguru import logger
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.task import Task, TaskStatus
+from app.models.task import ConflictPolicy, Task, TaskStatus
 from app.models.task_message import TaskMessage
+from app.services.account_selector_service import AccountSelectorService
+from app.services.task_queue_service import TaskQueueService
 from app.workers.scheduler import (
     add_task_job,
+    build_trigger,
     get_task_next_send_window,
     pause_task_job,
     remove_task_job,
     resume_task_job,
 )
-from app.services.task_queue_service import TaskQueueService
 
 
 class TaskService:
+    NON_NULLABLE_UPDATE_FIELDS = {
+        "name",
+        "trigger_type",
+        "trigger_config",
+        "message_content",
+        "send_strategy",
+        "random_delay_min",
+        "random_delay_max",
+        "stagger_min_seconds",
+        "stagger_max_seconds",
+        "conflict_policy",
+        "skip_duplicate_enqueue",
+        "capture_reply",
+        "normalize_dot_prefix",
+        "status",
+        "is_active",
+        "max_retries",
+    }
+
     @staticmethod
     def _message_item_to_dict(item) -> dict:
-        # 兼容前端提交后的普通 dict，以及 FastAPI/Pydantic 解析后的模型对象。
         if hasattr(item, "model_dump"):
             return item.model_dump()
         if isinstance(item, dict):
             return item
         return {}
+
+    @staticmethod
+    def _serialize_account_selector(value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if hasattr(value, "model_dump"):
+            value = value.model_dump(exclude_none=True)
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return None
+            # 校验 JSON 合法性
+            AccountSelectorService.parse_selector(raw)
+            return raw
+        if isinstance(value, dict):
+            if not value:
+                return None
+            return json.dumps(value, ensure_ascii=False)
+        raise ValueError("account_selector 格式无效")
 
     @staticmethod
     def normalize_messages(messages: Optional[list], fallback_message: str = "") -> list[dict]:
@@ -81,17 +122,36 @@ class TaskService:
             else []
         )
 
+        account_selector = None
+        if task.account_selector_json:
+            try:
+                account_selector = json.loads(task.account_selector_json)
+            except (TypeError, ValueError):
+                account_selector = None
+
         return TaskOut(
             id=task.id,
+            code=task.code,
             name=task.name,
             trigger_type=task.trigger_type,
             trigger_config=task.trigger_config,
             message_content=task.message_content,
             account_id=task.account_id,
+            account_selector=account_selector,
             group_id=task.group_id,
             send_strategy=task.send_strategy,
             random_delay_min=task.random_delay_min,
             random_delay_max=task.random_delay_max,
+            stagger_min_seconds=float(task.stagger_min_seconds or 0.0),
+            stagger_max_seconds=float(task.stagger_max_seconds or 0.0),
+            conflict_policy=task.conflict_policy or ConflictPolicy.BLOCK_WHEN_BUSY,
+            skip_duplicate_enqueue=bool(task.skip_duplicate_enqueue),
+            daily_window_start=task.daily_window_start,
+            daily_window_end=task.daily_window_end,
+            capture_reply=bool(task.capture_reply),
+            bot_identifier=task.bot_identifier,
+            pause_keywords=task.pause_keywords,
+            normalize_dot_prefix=bool(task.normalize_dot_prefix),
             status=task.status,
             is_active=task.is_active,
             start_time=task.start_time,
@@ -109,15 +169,64 @@ class TaskService:
         )
 
     @staticmethod
-    async def create(db: AsyncSession, **kwargs) -> Task:
+    async def get_by_code(
+        db: AsyncSession,
+        owner_user_id: int,
+        code: str,
+    ) -> Optional[Task]:
+        result = await db.execute(
+            select(Task)
+            .options(selectinload(Task.messages))
+            .where(Task.owner_user_id == owner_user_id, Task.code == code)
+        )
+        return result.scalar_one_or_none()
+
+    @staticmethod
+    def validate_schedule_config(trigger_type: str, trigger_config: Optional[str]) -> None:
+        """CR-C08：提交前用与调度器同一 build_trigger 做纯校验，拒绝非法 cron/interval/date 配置持久化。"""
+        raw_cfg = trigger_config if trigger_config is not None else "{}"
+        try:
+            parsed = json.loads(raw_cfg) if raw_cfg else {}
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"trigger_config JSON 格式无效: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("trigger_config 必须为 JSON 对象")
+        try:
+            build_trigger(
+                SimpleNamespace(
+                    trigger_type=trigger_type,
+                    trigger_config=json.dumps(parsed, ensure_ascii=False),
+                )
+            )
+        except Exception as exc:
+            raise ValueError(f"调度触发器配置无效 ({trigger_type}): {exc}") from exc
+
+    @staticmethod
+    async def create(
+        db: AsyncSession,
+        *,
+        sync_scheduler: bool = True,
+        **kwargs,
+    ) -> Task:
         raw_messages = kwargs.pop("messages", [])
+        if "account_selector" in kwargs:
+            selector_val = kwargs.pop("account_selector")
+            kwargs["account_selector_json"] = TaskService._serialize_account_selector(selector_val)
+        if kwargs.get("code") is not None:
+            code_val = str(kwargs["code"]).strip()
+            kwargs["code"] = code_val or None
+
+        # CR-C08：在落库/flush 前校验触发器合法性
+        TaskService.validate_schedule_config(
+            kwargs.get("trigger_type", "interval"),
+            kwargs.get("trigger_config", "{}"),
+        )
+
         normalized_messages = TaskService.normalize_messages(
             raw_messages, kwargs.get("message_content", "")
         )
-        # 保持旧字段与新结构同步，便于兼容历史接口和旧数据展示。
         kwargs["message_content"] = normalized_messages[0]["content"] if normalized_messages else ""
         task = Task(**kwargs)
-        # 新建任务时直接初始化关系集合，避免 flush 后 append 触发异步懒加载。
         task.messages = [
             TaskMessage(
                 sort_order=index,
@@ -130,7 +239,7 @@ class TaskService:
         db.add(task)
         await db.flush()
 
-        if task.is_active and task.status == TaskStatus.ACTIVE:
+        if sync_scheduler and task.is_active and task.status == TaskStatus.ACTIVE:
             await add_task_job(task)
 
         logger.info(f"Task created: id={task.id} name={task.name}")
@@ -194,6 +303,8 @@ class TaskService:
         db: AsyncSession,
         task_id: int,
         owner_user_id: int,
+        *,
+        sync_scheduler: bool = True,
         **kwargs,
     ) -> Optional[Task]:
         task = await TaskService.get_owned_by_id(db, task_id, owner_user_id)
@@ -204,7 +315,29 @@ class TaskService:
         old_status = task.status
         raw_messages = kwargs.pop("messages", None)
 
+        # CR-C08：先基于合并后的完整触发器配置做纯校验，失败时不修改 ORM 属性、不 flush、不破坏旧调度
+        merged_trigger_type = (
+            kwargs["trigger_type"]
+            if "trigger_type" in kwargs and kwargs["trigger_type"] is not None
+            else task.trigger_type
+        )
+        merged_trigger_config = (
+            kwargs["trigger_config"]
+            if "trigger_config" in kwargs and kwargs["trigger_config"] is not None
+            else task.trigger_config
+        )
+        TaskService.validate_schedule_config(merged_trigger_type, merged_trigger_config)
+
+        if "account_selector" in kwargs:
+            selector_val = kwargs.pop("account_selector")
+            task.account_selector_json = TaskService._serialize_account_selector(selector_val)
+
         for key, value in kwargs.items():
+            if key == "code":
+                task.code = str(value).strip() if value is not None and str(value).strip() else None
+                continue
+            if value is None and key in TaskService.NON_NULLABLE_UPDATE_FIELDS:
+                continue
             if hasattr(task, key):
                 setattr(task, key, value)
 
@@ -213,7 +346,6 @@ class TaskService:
                 raw_messages, kwargs.get("message_content", task.message_content)
             )
             task.message_content = normalized_messages[0]["content"] if normalized_messages else ""
-            # 直接整体替换消息集合，避免逐条 clear/append 带来的关系状态复杂性。
             task.messages = [
                 TaskMessage(
                     sort_order=index,
@@ -230,15 +362,26 @@ class TaskService:
         was_active = old_active and old_status == TaskStatus.ACTIVE
 
         if was_active and not new_active:
-            await remove_task_job(task.id)
             await TaskQueueService.cancel_pending_for_task(db, task.id)
-        elif not was_active and new_active:
-            await add_task_job(task)
-        elif new_active:
-            await remove_task_job(task.id)
-            await add_task_job(task)
+
+        if sync_scheduler:
+            if was_active and not new_active:
+                await remove_task_job(task.id)
+            elif not was_active and new_active:
+                await add_task_job(task)
+            elif new_active:
+                await remove_task_job(task.id)
+                await add_task_job(task)
 
         return task
+
+    @staticmethod
+    async def sync_scheduler_job(task: Task) -> None:
+        if task.is_active and task.status == TaskStatus.ACTIVE:
+            # add_task_job 内部先 build_trigger 再 replace_existing=True，绝不在构造失败前删旧 job
+            await add_task_job(task)
+        else:
+            await remove_task_job(task.id)
 
     @staticmethod
     async def delete(db: AsyncSession, task_id: int, owner_user_id: int) -> bool:
@@ -257,7 +400,6 @@ class TaskService:
         task_ids: list[int],
         owner_user_id: int,
     ) -> int:
-        """批量删除当前用户的任务，同步清理定时调度 job 与待执行队列记录。"""
         unique_ids = list(dict.fromkeys(task_ids))
         if not unique_ids:
             return 0
@@ -302,8 +444,8 @@ class TaskService:
         if not task:
             return None
         task.status = TaskStatus.ACTIVE
+        task.is_active = True
         resumed = await resume_task_job(task.id)
-        # 服务重启时不会加载 PAUSED 任务；恢复时若调度器中不存在对应 job，必须重新注册。
         if not resumed and task.is_active:
             await add_task_job(task)
         await db.flush()

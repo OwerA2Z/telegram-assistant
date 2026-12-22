@@ -10,15 +10,17 @@ import {
   SafetyCertificateOutlined,
   UnorderedListOutlined,
   SettingOutlined,
+  ApartmentOutlined,
 } from "@ant-design/icons";
 
-const { Sider, Content, Header } = Layout;
+const { Sider, Content } = Layout;
 
 const menuItems = [
-  { key: "/dashboard", icon: <DashboardOutlined />, label: "Dashboard" },
+  { key: "/dashboard", icon: <DashboardOutlined />, label: "总览" },
   { key: "/accounts", icon: <UserOutlined />, label: "账号管理" },
   { key: "/groups", icon: <TeamOutlined />, label: "群组管理" },
   { key: "/tasks", icon: <ClockCircleOutlined />, label: "任务管理" },
+  { key: "/playbooks", icon: <ApartmentOutlined />, label: "协同剧本" },
   { key: "/logs", icon: <FileTextOutlined />, label: "发送日志" },
   { key: "/task-queue", icon: <UnorderedListOutlined />, label: "任务队列" },
   { key: "/admin-users", icon: <SafetyCertificateOutlined />, label: "管理员管理" },
@@ -51,7 +53,7 @@ export function AppLayout() {
             overflow: "hidden",
           }}
         >
-          {collapsed ? "TG" : "Telegram Auto"}
+          {collapsed ? "修仙" : "凡人修仙助手"}
         </div>
         <Menu
           theme="dark"

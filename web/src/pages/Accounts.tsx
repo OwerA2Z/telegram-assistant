@@ -1,77 +1,111 @@
 import { useState } from "react";
 import {
+  Alert,
   Button,
-  Table,
-  Tag,
-  Space,
-  Modal,
   Form,
   Input,
-  message,
+  Modal,
   Popconfirm,
-  Alert,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Tooltip,
+  message,
 } from "antd";
-import { PlusOutlined } from "@ant-design/icons";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { LockOutlined, PlusOutlined, UnlockOutlined } from "@ant-design/icons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import dayjs from "dayjs";
 import {
-  fetchAccounts,
-  createAccount,
-  updateAccount,
-  deleteAccount,
-  sendCode,
-  verifyCode,
   checkStatus,
+  createAccount,
+  deleteAccount,
+  fetchAccounts,
+  forceReleaseAccountLock,
+  sendCode,
+  updateAccount,
+  verifyCode,
   type Account,
 } from "../api/accounts";
+
+type CustomVarRow = { key: string; value: string };
+
+type AccountFormValues = {
+  name: string;
+  phone: string;
+  tags?: string[];
+  custom_vars_list?: CustomVarRow[];
+  is_active?: boolean;
+};
 
 export function Accounts() {
   const [open, setOpen] = useState(false);
   const [editAccount, setEditAccount] = useState<Account | null>(null);
   const [codeModal, setCodeModal] = useState<{ id: number; phone?: string } | null>(null);
-  const [form] = Form.useForm();
+  const [form] = Form.useForm<AccountFormValues>();
   const [codeForm] = Form.useForm();
   const qc = useQueryClient();
 
   const { data, isLoading } = useQuery({
     queryKey: ["accounts"],
     queryFn: () => fetchAccounts(0, 100),
+    refetchInterval: 5000,
   });
 
   const createMut = useMutation({
     mutationFn: (vals: Record<string, unknown>) => createAccount(vals),
     onSuccess: () => {
+      message.success("账号创建成功");
       qc.invalidateQueries({ queryKey: ["accounts"] });
       setOpen(false);
       form.resetFields();
     },
+    onError: (err: Error) => message.error(err.message || "创建账号失败"),
   });
 
   const updateMut = useMutation({
     mutationFn: ({ id, ...vals }: { id: number } & Record<string, unknown>) =>
       updateAccount(id, vals),
     onSuccess: () => {
+      message.success("账号更新成功");
       qc.invalidateQueries({ queryKey: ["accounts"] });
       setOpen(false);
       setEditAccount(null);
       form.resetFields();
     },
+    onError: (err: Error) => message.error(err.message || "更新账号失败"),
   });
 
   const deleteMut = useMutation({
     mutationFn: (id: number) => deleteAccount(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["accounts"] }),
+    onSuccess: () => {
+      message.success("账号已删除");
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+    },
+    onError: (err: Error) => message.error(err.message || "删除账号失败"),
+  });
+
+  const releaseLockMut = useMutation({
+    mutationFn: (accountId: number) => forceReleaseAccountLock(accountId),
+    onSuccess: (res) => {
+      message.success(res.message || "已强制释放互斥锁");
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+    },
+    onError: (err: Error) => message.error(err.message || "强制解锁失败"),
   });
 
   const sendCodeMut = useMutation({
     mutationFn: (id: number) => sendCode(id),
     onSuccess: () => message.success("验证码已发送"),
+    onError: (err: Error) => message.error(err.message || "发送验证码失败"),
   });
 
   const verifyMut = useMutation({
     mutationFn: ({ id, code, password }: { id: number; code: string; password?: string }) =>
       verifyCode(id, code, password),
-    onSuccess: (data) => {
-      if (data?.need_2fa) {
+    onSuccess: (res) => {
+      if (res?.need_2fa) {
         message.warning("需要两步验证密码");
       } else {
         message.success("登录成功");
@@ -80,6 +114,7 @@ export function Accounts() {
         qc.invalidateQueries({ queryKey: ["accounts"] });
       }
     },
+    onError: (err: Error) => message.error(err.message || "验证登录失败"),
   });
 
   const checkStatusMut = useMutation({
@@ -88,15 +123,51 @@ export function Accounts() {
       message.success("状态已刷新");
       qc.invalidateQueries({ queryKey: ["accounts"] });
     },
+    onError: (err: Error) => message.error(err.message || "检测状态失败"),
   });
 
-  const onFinish = (vals: Record<string, unknown>) => {
-    // 一期账号页仅维护 Telegram 用户发送账号，api_id/api_hash 统一走后端环境变量。
-    if (editAccount) {
-      updateMut.mutate({ id: editAccount.id, ...vals });
-    } else {
-      createMut.mutate({ ...vals, account_type: "user" });
+  const onFinish = (vals: AccountFormValues) => {
+    const customVars: Record<string, string> = {};
+    for (const row of vals.custom_vars_list ?? []) {
+      const k = (row?.key ?? "").trim();
+      if (k) {
+        customVars[k] = String(row?.value ?? "");
+      }
     }
+    const payload: Record<string, unknown> = {
+      name: vals.name ?? "",
+      phone: vals.phone,
+      tags: vals.tags ?? [],
+      custom_vars: customVars,
+    };
+    if (editAccount) {
+      payload.is_active = vals.is_active ?? true;
+      updateMut.mutate({ id: editAccount.id, ...payload });
+    } else {
+      createMut.mutate({ ...payload, account_type: "user" });
+    }
+  };
+
+  const openCreateModal = () => {
+    setEditAccount(null);
+    form.resetFields();
+    form.setFieldsValue({ tags: [], custom_vars_list: [], is_active: true });
+    setOpen(true);
+  };
+
+  const openEditModal = (record: Account) => {
+    setEditAccount(record);
+    const varsList: CustomVarRow[] = Object.entries(record.custom_vars ?? {}).map(
+      ([key, value]) => ({ key, value: String(value) })
+    );
+    form.setFieldsValue({
+      name: record.name,
+      phone: record.phone ?? "",
+      tags: record.tags ?? [],
+      custom_vars_list: varsList,
+      is_active: record.is_active,
+    });
+    setOpen(true);
   };
 
   const statusColor: Record<string, string> = {
@@ -106,31 +177,103 @@ export function Accounts() {
     pending_code: "orange",
   };
 
+  const accounts: Account[] = (data?.items ?? []).filter(
+    (item: Account) => item.account_type === "user"
+  );
+  const disabledAccounts = accounts.filter((a) => !a.is_active);
+  const lockedAccounts = accounts.filter((a) => Boolean(a.active_lock));
+
   const columns = [
     { title: "ID", dataIndex: "id", width: 60 },
-    { title: "名称", dataIndex: "name", width: 120 },
+    { title: "名称", dataIndex: "name", width: 130 },
     { title: "手机号", dataIndex: "phone", width: 140 },
     {
-      title: "状态",
-      dataIndex: "status",
-      width: 100,
-      render: (v: string) => <Tag color={statusColor[v] ?? "default"}>{v}</Tag>,
+      title: "标签池",
+      dataIndex: "tags",
+      width: 200,
+      render: (tags?: string[]) =>
+        tags && tags.length > 0 ? (
+          <Space size={[4, 4]} wrap>
+            {tags.map((t) => (
+              <Tag color="blue" key={t}>
+                {t}
+              </Tag>
+            ))}
+          </Space>
+        ) : (
+          <span style={{ color: "#999" }}>-</span>
+        ),
+    },
+    {
+      title: "自定义变量",
+      dataIndex: "custom_vars",
+      width: 180,
+      render: (vars?: Record<string, string>) => {
+        const entries = Object.entries(vars ?? {});
+        if (!entries.length) return <span style={{ color: "#999" }}>-</span>;
+        return (
+          <Tooltip
+            title={entries.map(([k, v]) => `${k} = ${v}`).join(" | ")}
+          >
+            <Tag>{entries.length} 项变量</Tag>
+          </Tooltip>
+        );
+      },
+    },
+    {
+      title: "登录 / 启用状态",
+      width: 170,
+      render: (_: unknown, record: Account) => (
+        <Space size={4} wrap>
+          <Tag color={statusColor[record.status] ?? "default"}>{record.status}</Tag>
+          {record.is_active ? (
+            <Tag color="success">已启用</Tag>
+          ) : (
+            <Tag color="error">已停用（风控/人工）</Tag>
+          )}
+        </Space>
+      ),
+    },
+    {
+      title: "互斥锁状态",
+      width: 210,
+      render: (_: unknown, record: Account) => {
+        const lock = record.active_lock;
+        if (!lock) {
+          return <Tag color="default">空闲</Tag>;
+        }
+        return (
+          <Space direction="vertical" size={2}>
+            <Tag icon={<LockOutlined />} color="purple">
+              {lock.holder_type} #{lock.holder_id}
+            </Tag>
+            <span style={{ fontSize: 12, color: "#888" }}>
+              到期: {dayjs(lock.expires_at).format("HH:mm:ss")}
+            </span>
+          </Space>
+        );
+      },
     },
     {
       title: "操作",
       key: "actions",
+      width: 290,
       render: (_: unknown, record: Account) => (
-        <Space>
-          <Button
-            size="small"
-            onClick={() => {
-              setEditAccount(record);
-              form.setFieldsValue(record);
-              setOpen(true);
-            }}
-          >
+        <Space wrap>
+          <Button size="small" onClick={() => openEditModal(record)}>
             编辑
           </Button>
+          {record.active_lock && (
+            <Popconfirm
+              title="确认强制释放该账号互斥锁？"
+              description="正在执行的协同剧本会在下一步发信前感知失锁并自动中止"
+              onConfirm={() => releaseLockMut.mutate(record.id)}
+            >
+              <Button size="small" danger icon={<UnlockOutlined />}>
+                强制解锁
+              </Button>
+            </Popconfirm>
+          )}
           {record.account_type === "user" && (
             <Button
               size="small"
@@ -142,17 +285,16 @@ export function Accounts() {
               登录
             </Button>
           )}
-          <Button
-            size="small"
-            onClick={() => checkStatusMut.mutate(record.id)}
-          >
+          <Button size="small" onClick={() => checkStatusMut.mutate(record.id)}>
             检测状态
           </Button>
           <Popconfirm
             title="确认删除?"
             onConfirm={() => deleteMut.mutate(record.id)}
           >
-            <Button size="small" danger>删除</Button>
+            <Button size="small" danger>
+              删除
+            </Button>
           </Popconfirm>
         </Space>
       ),
@@ -165,17 +307,33 @@ export function Accounts() {
       <Alert
         type="info"
         showIcon
-        style={{ marginBottom: 16 }}
-        message="仅支持维护 Telegram 用户发送账号，用于定时任务发送。"
+        style={{ marginBottom: 12 }}
+        message="可为每个账号维护标签池（如“大号”“挂机号”“元婴小号”）与自定义变量（在命令中用 {{account.变量名}} 引用），协同剧本执行期间会自动加互斥锁屏蔽日常任务。"
       />
+      {disabledAccounts.length > 0 && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={`当前有 ${disabledAccounts.length} 个账号处于停用状态：${disabledAccounts
+            .map((a) => a.name || a.phone || `#${a.id}`)
+            .join("、")}`}
+          description="若因触发反挂机验证自动停用，请先在 Telegram 客户端手动处理验证后再编辑启用账号；关联的单账号日常任务需在「任务管理」中另行点击恢复。"
+        />
+      )}
+      {lockedAccounts.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={`当前有 ${lockedAccounts.length} 个账号正被协同剧本独占锁定（每 5 秒自动刷新）。`}
+        />
+      )}
+
       <Button
         type="primary"
         icon={<PlusOutlined />}
-        onClick={() => {
-          setEditAccount(null);
-          form.resetFields();
-          setOpen(true);
-        }}
+        onClick={openCreateModal}
         style={{ marginBottom: 16 }}
       >
         添加发送账号
@@ -183,15 +341,16 @@ export function Accounts() {
       <Table
         rowKey="id"
         columns={columns}
-        // 只展示真实可用的用户发送账号。
-        dataSource={(data?.items ?? []).filter((item: Account) => item.account_type === "user")}
+        dataSource={accounts}
         loading={isLoading}
         pagination={false}
+        scroll={{ x: 1320 }}
       />
 
       <Modal
         title={editAccount ? "编辑发送账号" : "添加发送账号"}
         open={open}
+        width={620}
         onCancel={() => {
           setOpen(false);
           setEditAccount(null);
@@ -200,18 +359,79 @@ export function Accounts() {
         confirmLoading={createMut.isPending || updateMut.isPending}
       >
         <Form form={form} layout="vertical" onFinish={onFinish}>
-            <Form.Item name="name" label="名称">
-              <Input placeholder="给发送账号起个便于识别的名称" />
-            </Form.Item>
-            <Form.Item name="phone" label="手机号" rules={[{ required: true, message: "请输入手机号" }]}>
-              <Input placeholder="请输入 Telegram 用户手机号，例如 +8613800000000" />
-            </Form.Item>
-            <Form.Item>
-              <div style={{ color: "rgba(0, 0, 0, 0.45)", fontSize: 12 }}>
-                登录所需的 API 凭据由系统环境变量统一提供，这里只需维护发送账号名称和手机号。
+          <Form.Item name="name" label="名称">
+            <Input placeholder="给发送账号起个便于识别的名称" />
+          </Form.Item>
+          <Form.Item
+            name="phone"
+            label="手机号"
+            rules={[{ required: true, message: "请输入手机号" }]}
+          >
+            <Input placeholder="请输入 Telegram 用户手机号，例如 +8613800000000" />
+          </Form.Item>
+          <Form.Item
+            name="tags"
+            label="账号标签（回车添加多个）"
+            extra="用于多账号日常任务与协同剧本按标签池动态筛选账号"
+          >
+            <Select mode="tags" placeholder="例如：大号、挂机号、元婴小号" />
+          </Form.Item>
+
+          <Form.List name="custom_vars_list">
+            {(fields, { add, remove }) => (
+              <div style={{ marginBottom: 16 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    marginBottom: 8,
+                  }}
+                >
+                  <span style={{ fontWeight: 500 }}>自定义变量（供 {"{{account.*}}"} 引用）</span>
+                  <Button size="small" type="dashed" onClick={() => add({ key: "", value: "" })}>
+                    + 添加变量
+                  </Button>
+                </div>
+                {fields.map((field) => (
+                  <Space
+                    key={field.key}
+                    style={{ display: "flex", marginBottom: 8 }}
+                    align="baseline"
+                  >
+                    <Form.Item
+                      name={[field.name, "key"]}
+                      rules={[{ required: true, message: "变量名" }]}
+                      style={{ marginBottom: 0, width: 180 }}
+                    >
+                      <Input placeholder="变量名（如 realm）" />
+                    </Form.Item>
+                    <Form.Item
+                      name={[field.name, "value"]}
+                      style={{ marginBottom: 0, width: 260 }}
+                    >
+                      <Input placeholder="变量值（如 元婴初期）" />
+                    </Form.Item>
+                    <Button size="small" danger type="link" onClick={() => remove(field.name)}>
+                      删除
+                    </Button>
+                  </Space>
+                ))}
               </div>
+            )}
+          </Form.List>
+
+          {editAccount && (
+            <Form.Item
+              name="is_active"
+              label="启用账号（允许发送消息）"
+              valuePropName="checked"
+              extra="反挂机命中后会自动关闭此开关；人工处理完验证后可在此重新开启。"
+            >
+              <Switch />
             </Form.Item>
-          </Form>
+          )}
+        </Form>
       </Modal>
 
       <Modal
@@ -230,7 +450,11 @@ export function Accounts() {
             }
           }}
         >
-          <Form.Item name="code" label="验证码" rules={[{ required: true, message: "请输入验证码" }]}>
+          <Form.Item
+            name="code"
+            label="验证码"
+            rules={[{ required: true, message: "请输入验证码" }]}
+          >
             <Input placeholder="12345" />
           </Form.Item>
           <Form.Item name="password" label="2FA 密码（如需要）">

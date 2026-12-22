@@ -1,15 +1,34 @@
+import json
+from datetime import datetime, timezone
 from typing import Optional
 
 from loguru import logger
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account, AccountStatus, AccountType
+from app.models.task import Task, TaskStatus
+from app.models.task_queue_item import TaskQueueItem, TaskQueueStatus
 from app.services.session_store import encrypt_secret, is_encrypted_secret
 from app.services.telethon_client import telethon_manager
 
 
 class AccountService:
+    NON_NULLABLE_UPDATE_FIELDS = {"account_type", "name", "api_id", "api_hash", "status", "is_active"}
+
+    @staticmethod
+    def _serialize_tags(tags: Optional[list[str]]) -> str:
+        if not tags:
+            return "[]"
+        cleaned = list(dict.fromkeys(str(t).strip() for t in tags if str(t).strip()))
+        return json.dumps(cleaned, ensure_ascii=False)
+
+    @staticmethod
+    def _serialize_custom_vars(custom_vars: Optional[dict[str, str]]) -> str:
+        if not custom_vars:
+            return "{}"
+        cleaned = {str(k).strip(): str(v) for k, v in custom_vars.items() if str(k).strip()}
+        return json.dumps(cleaned, ensure_ascii=False)
 
     @staticmethod
     async def encrypt_existing_secrets(db: AsyncSession) -> None:
@@ -30,6 +49,8 @@ class AccountService:
         phone: Optional[str] = None,
         api_id: int = 0,
         api_hash: str = "",
+        tags: Optional[list[str]] = None,
+        custom_vars: Optional[dict[str, str]] = None,
     ) -> Account:
         account = Account(
             owner_user_id=owner_user_id,
@@ -40,6 +61,8 @@ class AccountService:
             # 不能依赖调用方自行处理。
             api_id=api_id,
             api_hash=encrypt_secret(api_hash) if api_hash else api_hash,
+            tags_json=AccountService._serialize_tags(tags),
+            custom_vars_json=AccountService._serialize_custom_vars(custom_vars),
         )
         db.add(account)
         await db.flush()
@@ -94,6 +117,14 @@ class AccountService:
         if not account:
             return None
         for key, value in kwargs.items():
+            if key == "tags":
+                account.tags_json = AccountService._serialize_tags(value)
+                continue
+            if key == "custom_vars":
+                account.custom_vars_json = AccountService._serialize_custom_vars(value)
+                continue
+            if value is None and key in AccountService.NON_NULLABLE_UPDATE_FIELDS:
+                continue
             if hasattr(account, key):
                 # 旧 API 可以更新该兼容字段；统一在此加密，避免新增调用方
                 # 绕过 API 层时把 Telegram 凭据以明文写入数据库。
@@ -102,6 +133,58 @@ class AccountService:
                 setattr(account, key, value)
         await db.flush()
         return account
+
+    @staticmethod
+    async def deactivate_for_human_verify(
+        db: AsyncSession,
+        account_id: int,
+        reason: str = "命中反挂机验证关键词，已自动停用账号等待人工处理",
+    ) -> list[int]:
+        """
+        CR-01 / D03：命中反挂机关键词时在持 Redis 锁期间调用并提交：
+        1. 将 Account.is_active 置为 False；
+        2. 取消该账号下所有待执行 PENDING/DELAYED 队列项；
+        3. 将仅绑定该单账号的活跃 Task 置为 PAUSED，返回受影响单账号任务 ID 列表。
+        """
+        now = datetime.now(timezone.utc)
+        account = await db.get(Account, account_id)
+        if account:
+            account.is_active = False
+
+        await db.execute(
+            update(TaskQueueItem)
+            .where(
+                TaskQueueItem.account_id == account_id,
+                TaskQueueItem.status.in_((TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)),
+            )
+            .values(
+                status=TaskQueueStatus.CANCELLED,
+                completed_at=now,
+                last_error=reason[:4000],
+            )
+        )
+
+        # 仅暂停旧单账号任务（多账号任务不连坐停用，单号被禁用后不会再入队/发送）
+        single_tasks_res = await db.execute(
+            select(Task).where(
+                Task.account_id == account_id,
+                Task.account_selector_json.is_(None),
+                Task.is_active.is_(True),
+                Task.status == TaskStatus.ACTIVE,
+            )
+        )
+        paused_task_ids: list[int] = []
+        for task in single_tasks_res.scalars().all():
+            task.status = TaskStatus.PAUSED
+            task.is_active = False
+            paused_task_ids.append(task.id)
+
+        await db.flush()
+        logger.warning(
+            f"Account {account_id} deactivated due to human verify: {reason}; "
+            f"paused_single_tasks={paused_task_ids}"
+        )
+        return paused_task_ids
 
     @staticmethod
     async def delete(db: AsyncSession, account_id: int, owner_user_id: int) -> bool:

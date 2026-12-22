@@ -2,7 +2,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Optional
 
-from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -45,6 +45,20 @@ class TaskQueueItem(Base, TimestampMixin):
     random_delay_min: Mapped[float] = mapped_column(Float, default=0, nullable=False)
     random_delay_max: Mapped[float] = mapped_column(Float, default=0, nullable=False)
     max_retries: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    conflict_policy: Mapped[str] = mapped_column(
+        String(30), default="block_when_busy", server_default="block_when_busy", nullable=False
+    )
+    rate_limit_deferrals: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    capture_reply: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    bot_identifier: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    pause_keywords: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    normalize_dot_prefix: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
     end_time: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

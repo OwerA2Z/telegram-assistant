@@ -10,6 +10,7 @@ from app.schemas.log import (
     MessageLogOut,
 )
 from app.services.message_log_service import MessageLogService
+from app.services.template_renderer import parse_json_dict
 from app.utils.response import error_response, success_response
 
 router = APIRouter(prefix="/api/logs", tags=["Logs"])
@@ -21,6 +22,7 @@ async def list_logs(
     limit: int = Query(default=20, ge=1, le=200),
     task_id: int | None = None,
     account_id: int | None = None,
+    playbook_run_id: int | None = None,
     status: str | None = None,
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
@@ -32,6 +34,7 @@ async def list_logs(
         limit=limit,
         task_id=task_id,
         account_id=account_id,
+        playbook_run_id=playbook_run_id,
         status=status,
     )
     total = await MessageLogService.count(
@@ -39,6 +42,7 @@ async def list_logs(
         owner_user_id=current_user.id,
         task_id=task_id,
         account_id=account_id,
+        playbook_run_id=playbook_run_id,
         status=status,
     )
     return success_response(
@@ -52,7 +56,16 @@ async def list_logs(
                     account_name=log.account.name if log.account else None,
                     group_id=log.group_id,
                     group_name=log.group.name if log.group else None,
+                    playbook_run_id=log.playbook_run_id,
                     message_content=log.message_content,
+                    telegram_message_id=log.telegram_message_id,
+                    bot_reply_text=log.bot_reply_text,
+                    bot_reply_msg_id=log.bot_reply_msg_id,
+                    extracted_vars=(
+                        parse_json_dict(log.extracted_vars_json)
+                        if log.extracted_vars_json
+                        else None
+                    ),
                     status=log.status,
                     error_message=log.error_message,
                     execution_time_ms=log.execution_time_ms,
@@ -85,6 +98,7 @@ async def batch_delete_logs(
 async def clear_logs(
     task_id: int | None = None,
     account_id: int | None = None,
+    playbook_run_id: int | None = None,
     status: str | None = None,
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
@@ -94,6 +108,7 @@ async def clear_logs(
         owner_user_id=current_user.id,
         task_id=task_id,
         account_id=account_id,
+        playbook_run_id=playbook_run_id,
         status=status,
     )
     return success_response(

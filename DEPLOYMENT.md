@@ -1,6 +1,6 @@
-# Telegram Auto Sender 部署文档
+# 凡人修仙助手 部署文档
 
-本文档面向单台 Linux 服务器部署 `telegram-auto-sender`，默认使用 Docker Compose。
+本文档面向单台 Linux 服务器部署「凡人修仙助手」（`telegram-assistant`），默认使用 Docker Compose。
 
 ## 1. 部署目标
 

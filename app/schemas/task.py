@@ -1,7 +1,18 @@
 from datetime import datetime
-from typing import Optional
+from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+class AccountSelectorSchema(BaseModel):
+    mode: Literal["explicit", "by_tags"] = "by_tags"
+    account_ids: list[int] = Field(default_factory=list)
+    required_tags: list[str] = Field(default_factory=list)
+    exclude_tags: list[str] = Field(default_factory=list)
+    only_active: bool = True
+    only_idle: bool = False
+    limit: Optional[int] = Field(default=None, ge=1)
+    selection_order: Optional[Literal["id_asc", "id_desc", "random"]] = None
 
 
 class TaskMessageItem(BaseModel):
@@ -15,52 +26,109 @@ class TaskMessageOut(TaskMessageItem):
     sort_order: int = 0
 
 
+def _validate_hhmm(value: Optional[str]) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    import re
+
+    cleaned = value.strip()
+    if not re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", cleaned):
+        raise ValueError("时间格式必须为 HH:MM（00:00 ~ 23:59）")
+    return cleaned
+
+
 class TaskCreate(BaseModel):
+    code: Optional[str] = Field(default=None, max_length=100)
     name: str
     trigger_type: str = Field(default="interval", pattern="^(interval|cron|date)$")
     trigger_config: str = Field(default="{}")
     message_content: str = Field(default="")
     messages: list[TaskMessageItem] = Field(default_factory=list)
     account_id: Optional[int] = None
+    account_selector: Optional[AccountSelectorSchema] = None
     group_id: Optional[int] = None
-    send_strategy: str = Field(default="fixed")
+    send_strategy: str = Field(default="fixed", pattern="^(fixed|all|random|round_robin)$")
     random_delay_min: float = Field(default=1.0, ge=0)
     random_delay_max: float = Field(default=10.0, ge=0)
+    stagger_min_seconds: float = Field(default=0.0, ge=0)
+    stagger_max_seconds: float = Field(default=0.0, ge=0)
+    conflict_policy: str = Field(default="block_when_busy", pattern="^(block_when_busy|ignore_busy)$")
+    skip_duplicate_enqueue: bool = True
+    daily_window_start: Optional[str] = None
+    daily_window_end: Optional[str] = None
+    capture_reply: bool = False
+    bot_identifier: Optional[str] = Field(default=None, max_length=120)
+    pause_keywords: Optional[str] = None
+    normalize_dot_prefix: bool = False
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
     max_retries: int = Field(default=3, ge=0)
     is_active: bool = True
 
+    @field_validator("daily_window_start", "daily_window_end")
+    @classmethod
+    def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_hhmm(v)
+
 
 class TaskUpdate(BaseModel):
+    code: Optional[str] = Field(default=None, max_length=100)
     name: Optional[str] = None
-    trigger_type: Optional[str] = None
+    trigger_type: Optional[str] = Field(default=None, pattern="^(interval|cron|date)$")
     trigger_config: Optional[str] = None
     message_content: Optional[str] = None
     messages: Optional[list[TaskMessageItem]] = None
     account_id: Optional[int] = None
+    account_selector: Optional[AccountSelectorSchema] = None
     group_id: Optional[int] = None
-    send_strategy: Optional[str] = None
-    random_delay_min: Optional[float] = None
-    random_delay_max: Optional[float] = None
+    send_strategy: Optional[str] = Field(default=None, pattern="^(fixed|all|random|round_robin)$")
+    random_delay_min: Optional[float] = Field(default=None, ge=0)
+    random_delay_max: Optional[float] = Field(default=None, ge=0)
+    stagger_min_seconds: Optional[float] = Field(default=None, ge=0)
+    stagger_max_seconds: Optional[float] = Field(default=None, ge=0)
+    conflict_policy: Optional[str] = Field(default=None, pattern="^(block_when_busy|ignore_busy)$")
+    skip_duplicate_enqueue: Optional[bool] = None
+    daily_window_start: Optional[str] = None
+    daily_window_end: Optional[str] = None
+    capture_reply: Optional[bool] = None
+    bot_identifier: Optional[str] = Field(default=None, max_length=120)
+    pause_keywords: Optional[str] = None
+    normalize_dot_prefix: Optional[bool] = None
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
-    max_retries: Optional[int] = None
+    max_retries: Optional[int] = Field(default=None, ge=0)
     is_active: Optional[bool] = None
     status: Optional[str] = None
+
+    @field_validator("daily_window_start", "daily_window_end")
+    @classmethod
+    def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_hhmm(v)
 
 
 class TaskOut(BaseModel):
     id: int
+    code: Optional[str] = None
     name: str
     trigger_type: str
     trigger_config: str
     message_content: str
     account_id: Optional[int] = None
+    account_selector: Optional[dict[str, Any]] = None
     group_id: Optional[int] = None
     send_strategy: str
     random_delay_min: float
     random_delay_max: float
+    stagger_min_seconds: float = 0.0
+    stagger_max_seconds: float = 0.0
+    conflict_policy: str = "block_when_busy"
+    skip_duplicate_enqueue: bool = True
+    daily_window_start: Optional[str] = None
+    daily_window_end: Optional[str] = None
+    capture_reply: bool = False
+    bot_identifier: Optional[str] = None
+    pause_keywords: Optional[str] = None
+    normalize_dot_prefix: bool = False
     status: str
     is_active: bool
     start_time: Optional[datetime] = None
@@ -94,6 +162,7 @@ class TaskTestSendRequest(BaseModel):
     message_content: Optional[str] = None
     messages: list[TaskMessageItem] = Field(default_factory=list)
     max_retries: int = Field(default=1, ge=0, le=10)
+    normalize_dot_prefix: bool = False
 
 
 class TaskExecuteResponse(BaseModel):
@@ -102,6 +171,9 @@ class TaskExecuteResponse(BaseModel):
     task_id: Optional[int] = None
     log_id: Optional[int] = None
     queue_id: Optional[int] = None
+    queue_ids: list[int] = Field(default_factory=list)
+    enqueued_count: int = 0
+    skipped_count: int = 0
 
 
 class TaskQueueItemOut(BaseModel):
@@ -113,6 +185,8 @@ class TaskQueueItemOut(BaseModel):
     group_id: Optional[int] = None
     group_name: Optional[str] = None
     status: str
+    conflict_policy: str = "block_when_busy"
+    rate_limit_deferrals: int = 0
     available_at: datetime
     attempts: int
     max_attempts: int

@@ -31,8 +31,15 @@ class MessageLog(Base, TimestampMixin):
     group_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("groups.id", ondelete="SET NULL"), nullable=True
     )
+    playbook_run_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("playbook_runs.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     message_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    telegram_message_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    bot_reply_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    bot_reply_msg_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    extracted_vars_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default=LogStatus.PENDING)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     execution_time_ms: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -45,6 +52,7 @@ class MessageLog(Base, TimestampMixin):
     task = relationship("Task", lazy="selectin")
     account = relationship("Account", lazy="selectin")
     group = relationship("Group", lazy="selectin")
+    playbook_run = relationship("PlaybookRun", lazy="selectin")
 
     def __repr__(self) -> str:
         return f"<MessageLog id={self.id} status={self.status}>"

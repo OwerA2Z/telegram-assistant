@@ -1,0 +1,607 @@
+import hashlib
+import json
+from typing import Any, Optional
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.models.account import Account
+from app.models.group import Group
+from app.models.playbook import Playbook
+from app.models.task import Task, TaskStatus
+from app.schemas.command_set import (
+    CommandSetBundleV1,
+    CommandSetDiffItem,
+    CommandSetImportResult,
+)
+from app.services.playbook_service import PlaybookService
+from app.services.task_service import TaskService
+from app.services.template_renderer import parse_json_dict, parse_json_list
+from app.workers.scheduler import build_trigger
+
+
+class CommandSetValidationError(ValueError):
+    """命令集 JSON 校验或资源解析失败。"""
+
+
+class CommandSetService:
+    """
+    命令集 JSON 导入/导出服务（CR-05 / CR-C06）：
+    - dry_run=True：纯只读校验并预览 create/update diff，零数据库写操作与零调度器变动；
+    - dry_run=False：单事务内 sync_scheduler=False 全量 upsert，commit 成功后才统一刷新 APScheduler；
+    - 群组解析严格条目优先（条目的 group_name 不被 defaults.group_id 压过）；
+    - 导出全量无 1000 条截断、无 code 历史任务无碰撞稳定回导且不复制旧任务、暂停任务状态保真。
+    """
+
+    @staticmethod
+    def _normalize_trigger_config(raw: dict[str, Any] | str) -> str:
+        if isinstance(raw, str):
+            raw_str = raw.strip() or "{}"
+            parsed = json.loads(raw_str)
+            if not isinstance(parsed, dict):
+                raise CommandSetValidationError("trigger_config 必须为 JSON 对象")
+            return json.dumps(parsed, ensure_ascii=False)
+        if isinstance(raw, dict):
+            return json.dumps(raw, ensure_ascii=False)
+        raise CommandSetValidationError("trigger_config 格式无效")
+
+    @staticmethod
+    async def _resolve_group(
+        db: AsyncSession,
+        owner_user_id: int,
+        group_id: Optional[int],
+        group_name: Optional[str],
+        default_group_id: Optional[int],
+        default_group_name: Optional[str],
+        label: str,
+    ) -> Group:
+        # CR-C06：条目自身指定 group_id 或 group_name 时优先使用条目配置，不被 defaults.group_id 覆盖
+        item_name = group_name.strip() if isinstance(group_name, str) and group_name.strip() else None
+        def_name = (
+            default_group_name.strip()
+            if isinstance(default_group_name, str) and default_group_name.strip()
+            else None
+        )
+
+        if group_id is not None or item_name is not None:
+            target_id = group_id
+            target_name = item_name
+        else:
+            target_id = default_group_id
+            target_name = def_name
+
+        if target_id is not None:
+            res = await db.execute(
+                select(Group).where(
+                    Group.id == target_id,
+                    Group.owner_user_id == owner_user_id,
+                )
+            )
+            group = res.scalar_one_or_none()
+            if not group:
+                raise CommandSetValidationError(
+                    f"{label}: 群组 ID={target_id} 不存在或不属于当前管理员"
+                )
+            return group
+
+        if target_name:
+            res = await db.execute(
+                select(Group).where(
+                    Group.name == target_name,
+                    Group.owner_user_id == owner_user_id,
+                )
+            )
+            groups = list(res.scalars().all())
+            if not groups:
+                raise CommandSetValidationError(
+                    f"{label}: 找不到名为 '{target_name}' 的群组，请先在群组管理中创建"
+                )
+            if len(groups) > 1:
+                raise CommandSetValidationError(
+                    f"{label}: 存在多个同名群组 '{target_name}'，请改用 group_id 明确指定"
+                )
+            return groups[0]
+
+        raise CommandSetValidationError(f"{label}: 必须通过 group_id 或 group_name 指定目标群组")
+
+    @staticmethod
+    async def _validate_owned_accounts(
+        db: AsyncSession,
+        owner_user_id: int,
+        account_ids: list[int],
+        label: str,
+    ) -> None:
+        unique_ids = sorted({int(aid) for aid in account_ids if aid is not None})
+        if not unique_ids:
+            return
+        res = await db.execute(
+            select(Account.id).where(
+                Account.id.in_(unique_ids),
+                Account.owner_user_id == owner_user_id,
+            )
+        )
+        found = set(res.scalars().all())
+        missing = [str(aid) for aid in unique_ids if aid not in found]
+        if missing:
+            raise CommandSetValidationError(
+                f"{label}: 账号 ID {', '.join(missing)} 不存在或不属于当前管理员"
+            )
+
+    @staticmethod
+    def _validate_trigger(trigger_type: str, trigger_config: str, label: str) -> None:
+        if trigger_type == "manual":
+            return
+        dummy = type("_Dummy", (), {"trigger_type": trigger_type, "trigger_config": trigger_config})()
+        try:
+            build_trigger(dummy)
+        except Exception as exc:
+            raise CommandSetValidationError(f"{label}: 触发器配置无效: {exc}") from exc
+
+    @staticmethod
+    async def import_bundle(
+        db: AsyncSession,
+        owner_user_id: int,
+        bundle: CommandSetBundleV1,
+        *,
+        dry_run: bool = False,
+    ) -> CommandSetImportResult:
+        defaults = bundle.defaults
+        seen_task_codes: set[str] = set()
+        seen_playbook_codes: set[str] = set()
+        diff_items: list[CommandSetDiffItem] = []
+        warnings: list[str] = []
+
+        prepared_tasks: list[tuple[Optional[Task], dict[str, Any]]] = []
+        prepared_playbooks: list[tuple[Optional[Playbook], dict[str, Any]]] = []
+
+        # 1. 全量前置校验（dry_run 与 正式导入完全共用）
+        for t_item in bundle.tasks:
+            code = t_item.code.strip()
+            if not code:
+                raise CommandSetValidationError("任务 code 不能为空白字符串")
+            if code in seen_task_codes:
+                raise CommandSetValidationError(f"导入包内存在重复的任务 code: {code}")
+            seen_task_codes.add(code)
+
+            label = f"任务[{code}]"
+            group = await CommandSetService._resolve_group(
+                db,
+                owner_user_id,
+                t_item.group_id,
+                t_item.group_name,
+                defaults.group_id,
+                defaults.group_name,
+                label,
+            )
+
+            if t_item.account_selector is None and t_item.account_id is None:
+                raise CommandSetValidationError(f"{label}: 必须指定 account_selector 或 account_id")
+            if t_item.account_id is not None:
+                await CommandSetService._validate_owned_accounts(
+                    db, owner_user_id, [t_item.account_id], label
+                )
+            if t_item.account_selector is not None and t_item.account_selector.mode == "explicit":
+                await CommandSetService._validate_owned_accounts(
+                    db, owner_user_id, t_item.account_selector.account_ids, label
+                )
+
+            messages_norm = TaskService.normalize_messages(t_item.messages, t_item.message_content)
+            if not messages_norm:
+                raise CommandSetValidationError(f"{label}: 至少需配置一条非空消息")
+
+            trigger_cfg_str = CommandSetService._normalize_trigger_config(t_item.trigger_config)
+            CommandSetService._validate_trigger(t_item.trigger_type, trigger_cfg_str, label)
+
+            effective_normalize_dot = (
+                t_item.normalize_dot_prefix
+                if t_item.normalize_dot_prefix is not None
+                else (
+                    defaults.normalize_dot_prefix
+                    if defaults.normalize_dot_prefix is not None
+                    else False
+                )
+            )
+            effective_bot = (
+                t_item.bot_identifier if t_item.bot_identifier is not None else defaults.bot_identifier
+            )
+
+            # CR-C06：严格按 (owner_user_id, code) 匹配；普通 code 绝不凭数字 id 覆盖历史无 code 任务；
+            # 仅当显式携带同源 legacy_task_id + 匹配的 legacy_source_fingerprint 且 code 为 legacy_task_{id} 前缀时才允许回绑旧任务
+            existing = await TaskService.get_by_code(db, owner_user_id, code)
+            if existing is None and t_item.legacy_task_id is not None:
+                expected_prefix = f"legacy_task_{t_item.legacy_task_id}"
+                if not (code == expected_prefix or code.startswith(f"{expected_prefix}_")):
+                    raise CommandSetValidationError(
+                        f"{label}: 普通 code 任务禁止通过 legacy_task_id={t_item.legacy_task_id} 回绑历史任务"
+                    )
+                if not t_item.legacy_source_fingerprint:
+                    raise CommandSetValidationError(
+                        f"{label}: 缺少 legacy_source_fingerprint，无法确认同源历史任务，拒绝回绑"
+                    )
+                candidate = await TaskService.get_owned_by_id(
+                    db, t_item.legacy_task_id, owner_user_id
+                )
+                if candidate is None:
+                    raise CommandSetValidationError(
+                        f"{label}: 指定的历史任务 legacy_task_id={t_item.legacy_task_id} 不存在，拒绝跨环境模糊导入"
+                    )
+                if candidate.code is not None:
+                    raise CommandSetValidationError(
+                        f"{label}: 目标任务 id={candidate.id} 已绑定 code='{candidate.code}'，拒绝冲突回绑"
+                    )
+                expected_fp = CommandSetService._legacy_task_fingerprint(candidate)
+                if t_item.legacy_source_fingerprint != expected_fp:
+                    raise CommandSetValidationError(
+                        f"{label}: 历史任务 id={candidate.id} 同源指纹不匹配（可能来自其他环境），拒绝静默覆盖"
+                    )
+                existing = candidate
+
+            # CR-C06：暂停状态保真，防止已暂停任务回导复活为运行态
+            if t_item.status == TaskStatus.PAUSED or not t_item.is_active:
+                effective_status = (
+                    t_item.status
+                    if t_item.status in (TaskStatus.PAUSED, TaskStatus.COMPLETED, TaskStatus.FAILED)
+                    else TaskStatus.PAUSED
+                )
+                effective_is_active = False
+            else:
+                effective_status = t_item.status or TaskStatus.ACTIVE
+                effective_is_active = effective_status == TaskStatus.ACTIVE
+
+            payload = {
+                "code": code,
+                "name": t_item.name,
+                "group_id": group.id,
+                "account_id": t_item.account_id,
+                "account_selector": (
+                    t_item.account_selector.model_dump() if t_item.account_selector is not None else None
+                ),
+                "trigger_type": t_item.trigger_type,
+                "trigger_config": trigger_cfg_str,
+                "daily_window_start": t_item.daily_window_start,
+                "daily_window_end": t_item.daily_window_end,
+                "stagger_min_seconds": t_item.stagger_min_seconds,
+                "stagger_max_seconds": max(t_item.stagger_max_seconds, t_item.stagger_min_seconds),
+                "conflict_policy": t_item.conflict_policy,
+                "skip_duplicate_enqueue": t_item.skip_duplicate_enqueue,
+                "send_strategy": t_item.send_strategy,
+                "random_delay_min": t_item.random_delay_min,
+                "random_delay_max": max(t_item.random_delay_max, t_item.random_delay_min),
+                "max_retries": t_item.max_retries,
+                "capture_reply": t_item.capture_reply,
+                "bot_identifier": effective_bot,
+                "pause_keywords": t_item.pause_keywords,
+                "normalize_dot_prefix": bool(effective_normalize_dot),
+                "status": effective_status,
+                "is_active": effective_is_active,
+                "messages": messages_norm,
+            }
+            prepared_tasks.append((existing, payload))
+            diff_items.append(
+                CommandSetDiffItem(
+                    resource_type="task",
+                    code=code,
+                    name=t_item.name,
+                    action="update" if existing else "create",
+                    id=existing.id if existing else None,
+                )
+            )
+
+        for pb_item in bundle.playbooks:
+            code = pb_item.code.strip()
+            if not code:
+                raise CommandSetValidationError("剧本 code 不能为空白字符串")
+            if code in seen_playbook_codes:
+                raise CommandSetValidationError(f"导入包内存在重复的剧本 code: {code}")
+            seen_playbook_codes.add(code)
+
+            label = f"剧本[{code}]"
+            group = await CommandSetService._resolve_group(
+                db,
+                owner_user_id,
+                pb_item.group_id,
+                pb_item.group_name,
+                defaults.group_id,
+                defaults.group_name,
+                label,
+            )
+
+            for r_name, r_cfg in pb_item.roles.items():
+                if r_cfg.selector.mode == "explicit":
+                    await CommandSetService._validate_owned_accounts(
+                        db, owner_user_id, r_cfg.selector.account_ids, f"{label}.角色[{r_name}]"
+                    )
+
+            trigger_cfg_str = CommandSetService._normalize_trigger_config(pb_item.trigger_config)
+            try:
+                PlaybookService.validate_playbook_config(
+                    code=code,
+                    trigger_type=pb_item.trigger_type,
+                    trigger_config=trigger_cfg_str,
+                    roles={k: v.model_dump() for k, v in pb_item.roles.items()},
+                    steps=[s.model_dump() for s in pb_item.steps],
+                    on_failure_steps=[s.model_dump() for s in pb_item.on_failure_steps],
+                )
+            except ValueError as exc:
+                raise CommandSetValidationError(f"{label}: {exc}") from exc
+
+            effective_normalize_dot = (
+                pb_item.normalize_dot_prefix
+                if pb_item.normalize_dot_prefix is not None
+                else (
+                    defaults.normalize_dot_prefix
+                    if defaults.normalize_dot_prefix is not None
+                    else True
+                )
+            )
+            effective_bot = (
+                pb_item.bot_identifier if pb_item.bot_identifier is not None else defaults.bot_identifier
+            )
+            effective_hv = (
+                pb_item.human_verify_keywords
+                if pb_item.human_verify_keywords is not None
+                else (
+                    defaults.human_verify_keywords
+                    if defaults.human_verify_keywords is not None
+                    else ["自证", "验证码", "举报机器人"]
+                )
+            )
+
+            existing = await PlaybookService.get_by_code(db, owner_user_id, code)
+            payload = {
+                "code": code,
+                "name": pb_item.name,
+                "description": pb_item.description,
+                "group_id": group.id,
+                "bot_identifier": effective_bot,
+                "trigger_type": pb_item.trigger_type,
+                "trigger_config": trigger_cfg_str,
+                "daily_window_start": pb_item.daily_window_start,
+                "daily_window_end": pb_item.daily_window_end,
+                "is_active": pb_item.is_active,
+                "exclusive_lock": pb_item.exclusive_lock,
+                "max_lock_ttl_seconds": pb_item.max_lock_ttl_seconds,
+                "cancel_queued_conflict_tasks": pb_item.cancel_queued_conflict_tasks,
+                "normalize_dot_prefix": bool(effective_normalize_dot),
+                "human_verify_keywords": list(effective_hv),
+                "vars": dict(pb_item.vars),
+                "roles": {k: v.model_dump() for k, v in pb_item.roles.items()},
+                "steps": [s.model_dump() for s in pb_item.steps],
+                "on_failure_steps": [s.model_dump() for s in pb_item.on_failure_steps],
+            }
+            prepared_playbooks.append((existing, payload))
+            diff_items.append(
+                CommandSetDiffItem(
+                    resource_type="playbook",
+                    code=code,
+                    name=pb_item.name,
+                    action="update" if existing else "create",
+                    id=existing.id if existing else None,
+                )
+            )
+
+        result = CommandSetImportResult(
+            dry_run=dry_run,
+            pack_name=bundle.pack_name,
+            tasks_created=sum(1 for e, _ in prepared_tasks if e is None),
+            tasks_updated=sum(1 for e, _ in prepared_tasks if e is not None),
+            playbooks_created=sum(1 for e, _ in prepared_playbooks if e is None),
+            playbooks_updated=sum(1 for e, _ in prepared_playbooks if e is not None),
+            items=diff_items,
+            warnings=warnings,
+        )
+
+        if dry_run:
+            return result
+
+        # 2. 正式导入：单事务内 sync_scheduler=False 全量 upsert -> commit -> 再统一刷调度器（CR-05）
+        affected_tasks: list[Task] = []
+        affected_playbooks: list[Playbook] = []
+        try:
+            for idx, (existing, payload) in enumerate(prepared_tasks):
+                if existing is not None:
+                    updated = await TaskService.update(
+                        db,
+                        existing.id,
+                        owner_user_id,
+                        sync_scheduler=False,
+                        **payload,
+                    )
+                    if updated:
+                        affected_tasks.append(updated)
+                        result.items[idx].id = updated.id
+                else:
+                    created = await TaskService.create(
+                        db,
+                        owner_user_id=owner_user_id,
+                        sync_scheduler=False,
+                        **payload,
+                    )
+                    affected_tasks.append(created)
+                    result.items[idx].id = created.id
+
+            pb_offset = len(prepared_tasks)
+            for idx, (existing, payload) in enumerate(prepared_playbooks):
+                if existing is not None:
+                    updated = await PlaybookService.update(
+                        db,
+                        existing.id,
+                        owner_user_id,
+                        sync_scheduler=False,
+                        **payload,
+                    )
+                    if updated:
+                        affected_playbooks.append(updated)
+                        result.items[pb_offset + idx].id = updated.id
+                else:
+                    created = await PlaybookService.create(
+                        db,
+                        owner_user_id=owner_user_id,
+                        sync_scheduler=False,
+                        **payload,
+                    )
+                    affected_playbooks.append(created)
+                    result.items[pb_offset + idx].id = created.id
+
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+        for task in affected_tasks:
+            await TaskService.sync_scheduler_job(task)
+        for pb in affected_playbooks:
+            await PlaybookService.sync_scheduler_job(pb)
+
+        return result
+
+    @staticmethod
+    def _legacy_task_fingerprint(task: Task) -> str:
+        """为历史无 code 任务生成同源校验指纹，防止异源环境同数字 ID 误覆盖。"""
+        created_part = (
+            task.created_at.replace(tzinfo=None).isoformat()
+            if getattr(task, "created_at", None) is not None
+            else ""
+        )
+        raw = (
+            f"legacy-task|{task.owner_user_id}|{task.id}|{created_part}|"
+            f"{task.group_id}|{task.name}|{task.message_content}"
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _allocate_non_colliding_code(base_id: int, used_codes: set[str]) -> str:
+        candidate = f"legacy_task_{base_id}"
+        if candidate not in used_codes:
+            used_codes.add(candidate)
+            return candidate
+        suffix = 2
+        while f"{candidate}_{suffix}" in used_codes:
+            suffix += 1
+        allocated = f"{candidate}_{suffix}"
+        used_codes.add(allocated)
+        return allocated
+
+    @staticmethod
+    async def export_bundle(
+        db: AsyncSession,
+        owner_user_id: int,
+        *,
+        pack_name: str = "exported-command-set",
+    ) -> dict[str, Any]:
+        # CR-C06：全量查询（无 1000 条截断）
+        tasks_res = await db.execute(
+            select(Task)
+            .options(selectinload(Task.messages))
+            .where(Task.owner_user_id == owner_user_id)
+            .order_by(Task.id.asc())
+        )
+        tasks = list(tasks_res.scalars().all())
+
+        pbs_res = await db.execute(
+            select(Playbook)
+            .options(selectinload(Playbook.group))
+            .where(Playbook.owner_user_id == owner_user_id)
+            .order_by(Playbook.id.asc())
+        )
+        playbooks = list(pbs_res.scalars().all())
+
+        groups_res = await db.execute(select(Group).where(Group.owner_user_id == owner_user_id))
+        group_map = {g.id: g.name for g in groups_res.scalars().all()}
+
+        # 收集已有全部非空 code，确保为历史无 code 任务生成的标识绝对无碰撞
+        used_task_codes = {t.code.strip() for t in tasks if t.code and t.code.strip()}
+
+        exported_tasks: list[dict[str, Any]] = []
+        for t in tasks:
+            out = TaskService.build_task_out(t)
+            try:
+                trig_cfg = json.loads(out.trigger_config or "{}")
+            except (TypeError, ValueError):
+                trig_cfg = {}
+
+            is_legacy_no_code = not (out.code and out.code.strip())
+            export_code = (
+                CommandSetService._allocate_non_colliding_code(out.id, used_task_codes)
+                if is_legacy_no_code
+                else out.code.strip()
+            )
+            effective_active = bool(out.is_active and out.status == TaskStatus.ACTIVE)
+
+            t_dict: dict[str, Any] = {
+                "code": export_code,
+                "name": out.name,
+                "group_id": out.group_id,
+                "group_name": group_map.get(out.group_id) if out.group_id else None,
+                "account_id": out.account_id,
+                "account_selector": out.account_selector,
+                "trigger_type": out.trigger_type,
+                "trigger_config": trig_cfg,
+                "daily_window_start": out.daily_window_start,
+                "daily_window_end": out.daily_window_end,
+                "stagger_min_seconds": out.stagger_min_seconds,
+                "stagger_max_seconds": out.stagger_max_seconds,
+                "conflict_policy": out.conflict_policy,
+                "skip_duplicate_enqueue": out.skip_duplicate_enqueue,
+                "send_strategy": out.send_strategy,
+                "random_delay_min": out.random_delay_min,
+                "random_delay_max": out.random_delay_max,
+                "max_retries": out.max_retries,
+                "capture_reply": out.capture_reply,
+                "bot_identifier": out.bot_identifier,
+                "pause_keywords": out.pause_keywords,
+                "normalize_dot_prefix": out.normalize_dot_prefix,
+                "status": out.status,
+                "is_active": effective_active,
+                "messages": [
+                    {
+                        "content": m.content,
+                        "delay_after_min": m.delay_after_min,
+                        "delay_after_max": m.delay_after_max,
+                    }
+                    for m in out.messages
+                ],
+            }
+            if is_legacy_no_code:
+                t_dict["legacy_task_id"] = out.id
+                t_dict["legacy_source_fingerprint"] = CommandSetService._legacy_task_fingerprint(t)
+            exported_tasks.append(t_dict)
+
+        exported_playbooks: list[dict[str, Any]] = []
+        for pb in playbooks:
+            try:
+                trig_cfg = json.loads(pb.trigger_config or "{}")
+            except (TypeError, ValueError):
+                trig_cfg = {}
+            pb_dict: dict[str, Any] = {
+                "code": pb.code,
+                "name": pb.name,
+                "description": pb.description or "",
+                "group_id": pb.group_id,
+                "group_name": group_map.get(pb.group_id) if pb.group_id else None,
+                "bot_identifier": pb.bot_identifier,
+                "trigger_type": pb.trigger_type,
+                "trigger_config": trig_cfg,
+                "daily_window_start": pb.daily_window_start,
+                "daily_window_end": pb.daily_window_end,
+                "is_active": bool(pb.is_active),
+                "exclusive_lock": bool(pb.exclusive_lock),
+                "max_lock_ttl_seconds": int(pb.max_lock_ttl_seconds or 600),
+                "cancel_queued_conflict_tasks": bool(pb.cancel_queued_conflict_tasks),
+                "normalize_dot_prefix": bool(pb.normalize_dot_prefix),
+                "human_verify_keywords": parse_json_list(pb.human_verify_keywords_json),
+                "vars": parse_json_dict(pb.vars_json),
+                "roles": parse_json_dict(pb.roles_json),
+                "steps": parse_json_list(pb.steps_json),
+                "on_failure_steps": parse_json_list(pb.on_failure_steps_json),
+            }
+            exported_playbooks.append(pb_dict)
+
+        return {
+            "schema_version": "1.0",
+            "pack_name": pack_name,
+            "defaults": {},
+            "tasks": exported_tasks,
+            "playbooks": exported_playbooks,
+        }

@@ -7,6 +7,7 @@ import { Dashboard } from "./pages/Dashboard";
 import { Accounts } from "./pages/Accounts";
 import { Groups } from "./pages/Groups";
 import { Tasks } from "./pages/Tasks";
+import { Playbooks } from "./pages/Playbooks";
 import { Logs } from "./pages/Logs";
 import { Login } from "./pages/Login";
 import { AdminUsers } from "./pages/AdminUsers";
@@ -42,6 +43,7 @@ function AppRoutes() {
         <Route path="/accounts" element={<Accounts />} />
         <Route path="/groups" element={<Groups />} />
         <Route path="/tasks" element={<Tasks />} />
+        <Route path="/playbooks" element={<Playbooks />} />
         <Route path="/task-queue" element={<TaskQueue />} />
         <Route path="/logs" element={<Logs />} />
         <Route path="/admin-users" element={<AdminUsers />} />

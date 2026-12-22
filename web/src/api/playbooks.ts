@@ -1,0 +1,181 @@
+import api from "./client";
+import type { AccountSelector } from "./tasks";
+
+export interface PlaybookRoleConfig {
+  selector: AccountSelector;
+  min_count: number;
+}
+
+export interface WaitReplyConfig {
+  timeout_seconds?: number;
+  poll_interval_seconds?: number;
+  extract_vars?: Record<string, string>;
+  required_vars?: string[];
+  success_keywords?: string[];
+  failure_keywords?: string[];
+  human_verify_keywords?: string[];
+  match_contains?: string;
+}
+
+export interface PlaybookStep {
+  id: string;
+  type: "send_command" | "wait";
+  target_role?: string;
+  execution_mode?: "single" | "sequential";
+  command?: string;
+  delay_between_members?: [number, number] | null;
+  wait_reply?: WaitReplyConfig | null;
+  min_success?: number | null;
+  on_error?: "abort" | "continue";
+  mode?: "fixed" | "bot_keyword_or_timeout";
+  duration_seconds?: number;
+  observer_role?: string | null;
+  poll_interval_seconds?: number;
+  keywords?: string[];
+}
+
+export interface Playbook {
+  id: number;
+  code: string;
+  name: string;
+  description: string;
+  group_id?: number | null;
+  group_name?: string | null;
+  bot_identifier?: string | null;
+  trigger_type: "manual" | "interval" | "cron" | "date";
+  trigger_config: string;
+  daily_window_start?: string | null;
+  daily_window_end?: string | null;
+  is_active: boolean;
+  exclusive_lock: boolean;
+  max_lock_ttl_seconds: number;
+  cancel_queued_conflict_tasks: boolean;
+  normalize_dot_prefix: boolean;
+  human_verify_keywords: string[];
+  vars: Record<string, unknown>;
+  roles: Record<string, PlaybookRoleConfig>;
+  steps: PlaybookStep[];
+  on_failure_steps: PlaybookStep[];
+  last_run_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface PlaybookRunStep {
+  id: number;
+  run_id: number;
+  step_index: number;
+  step_id: string;
+  step_type: string;
+  phase: string;
+  role_name?: string | null;
+  account_id?: number | null;
+  account_name?: string | null;
+  rendered_command?: string | null;
+  telegram_message_id?: number | null;
+  bot_reply_text?: string | null;
+  bot_reply_msg_id?: number | null;
+  extracted_vars: Record<string, unknown>;
+  status: string;
+  error_message?: string | null;
+  duration_ms?: number | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface PlaybookRun {
+  id: number;
+  playbook_id?: number | null;
+  playbook_name?: string | null;
+  playbook_code?: string | null;
+  status: string;
+  current_step_index: number;
+  resolved_roles: Record<string, number[]>;
+  context_vars: Record<string, unknown>;
+  error_message?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  heartbeat_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface PlaybookRunDetail extends PlaybookRun {
+  steps: PlaybookRunStep[];
+}
+
+export interface TestRegexPayload {
+  sample_text: string;
+  extract_vars: Record<string, string>;
+  required_vars?: string[];
+  success_keywords?: string[];
+  failure_keywords?: string[];
+  human_verify_keywords?: string[];
+}
+
+export interface TestRegexResult {
+  matched_status: string;
+  extracted_vars: Record<string, string>;
+  missing_required_vars: string[];
+  matched_keywords: string[];
+  errors: string[];
+}
+
+export async function fetchPlaybooks(skip = 0, limit = 50) {
+  const res = await api.get("/api/playbooks", { params: { skip, limit } });
+  return res.data.data as { items: Playbook[]; total: number };
+}
+
+export async function createPlaybook(data: Record<string, unknown>) {
+  const res = await api.post("/api/playbooks", data);
+  return res.data.data as Playbook;
+}
+
+export async function updatePlaybook(id: number, data: Record<string, unknown>) {
+  const res = await api.put(`/api/playbooks/${id}`, data);
+  return res.data.data as Playbook;
+}
+
+export async function deletePlaybook(id: number) {
+  const res = await api.delete(`/api/playbooks/${id}`);
+  return res.data;
+}
+
+export async function runPlaybookNow(id: number, vars?: Record<string, unknown>) {
+  const res = await api.post(`/api/playbooks/${id}/run-now`, vars ? { vars } : {});
+  return res.data.data as { run_id: number; status: string };
+}
+
+export async function pausePlaybook(id: number) {
+  const res = await api.post(`/api/playbooks/${id}/pause`);
+  return res.data.data as Playbook;
+}
+
+export async function resumePlaybook(id: number) {
+  const res = await api.post(`/api/playbooks/${id}/resume`);
+  return res.data.data as Playbook;
+}
+
+export async function testPlaybookRegex(payload: TestRegexPayload) {
+  const res = await api.post("/api/playbooks/test-regex", payload);
+  return res.data.data as TestRegexResult;
+}
+
+export async function fetchPlaybookRuns(params: {
+  playbook_id?: number;
+  status?: string;
+  skip?: number;
+  limit?: number;
+} = {}) {
+  const res = await api.get("/api/playbooks/runs", { params });
+  return res.data.data as { items: PlaybookRun[]; total: number };
+}
+
+export async function fetchPlaybookRunDetail(runId: number) {
+  const res = await api.get(`/api/playbooks/runs/${runId}`);
+  return res.data.data as PlaybookRunDetail;
+}
+
+export async function cancelPlaybookRun(runId: number) {
+  const res = await api.post(`/api/playbooks/runs/${runId}/cancel`);
+  return res.data as { success: boolean; message: string; data: PlaybookRun };
+}

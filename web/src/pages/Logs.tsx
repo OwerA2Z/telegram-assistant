@@ -1,5 +1,16 @@
 import { type Key, useMemo, useState } from "react";
-import { Button, Popconfirm, Select, Space, Table, Tag, Typography, message } from "antd";
+import {
+  Button,
+  InputNumber,
+  Popconfirm,
+  Select,
+  Space,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+  message,
+} from "antd";
 import { DeleteOutlined } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
@@ -18,13 +29,15 @@ export function Logs() {
   const [status, setStatus] = useState<string | undefined>(undefined);
   const [taskId, setTaskId] = useState<number | undefined>(undefined);
   const [accountId, setAccountId] = useState<number | undefined>(undefined);
+  const [playbookRunId, setPlaybookRunId] = useState<number | undefined>(undefined);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
 
   const { data, isLoading } = useQuery({
-    queryKey: ["logs", status, taskId, accountId, page, pageSize],
-    queryFn: () => fetchLogs((page - 1) * pageSize, pageSize, taskId, status, accountId),
+    queryKey: ["logs", status, taskId, accountId, playbookRunId, page, pageSize],
+    queryFn: () =>
+      fetchLogs((page - 1) * pageSize, pageSize, taskId, status, accountId, playbookRunId),
     refetchInterval: 5000,
   });
 
@@ -63,7 +76,13 @@ export function Logs() {
   });
 
   const clearMut = useMutation({
-    mutationFn: () => clearLogs({ task_id: taskId, status, account_id: accountId }),
+    mutationFn: () =>
+      clearLogs({
+        task_id: taskId,
+        status,
+        account_id: accountId,
+        playbook_run_id: playbookRunId,
+      }),
     onSuccess: (res) => {
       message.success(res.message);
       setSelectedRowKeys([]);
@@ -99,30 +118,63 @@ export function Logs() {
     [accountsData]
   );
 
-  const hasFilters = Boolean(status || taskId !== undefined || accountId !== undefined);
+  const hasFilters = Boolean(
+    status || taskId !== undefined || accountId !== undefined || playbookRunId !== undefined
+  );
   const selectedIds = selectedRowKeys.map((key) => Number(key));
 
   const columns = [
     { title: "ID", dataIndex: "id", width: 70 },
     {
-      title: "任务",
-      width: 150,
-      render: (_: unknown, record: MessageLog) =>
-        record.task_name || (record.task_id ? `Task ${record.task_id}` : "测试发送"),
+      title: "来源（任务 / 剧本）",
+      width: 170,
+      render: (_: unknown, record: MessageLog) => {
+        if (record.playbook_run_id) {
+          return <Tag color="purple">剧本 Run #{record.playbook_run_id}</Tag>;
+        }
+        return record.task_name || (record.task_id ? `Task ${record.task_id}` : "测试发送");
+      },
     },
     {
       title: "账号",
-      width: 150,
+      width: 140,
       render: (_: unknown, record: MessageLog) =>
         record.account_name || (record.account_id ? `账号 ${record.account_id}` : "-"),
     },
     {
       title: "群组",
-      width: 150,
+      width: 140,
       render: (_: unknown, record: MessageLog) =>
         record.group_name || (record.group_id ? `群组 ${record.group_id}` : "-"),
     },
-    { title: "消息内容", dataIndex: "message_content", width: 220, ellipsis: true },
+    { title: "消息内容", dataIndex: "message_content", width: 200, ellipsis: true },
+    {
+      title: "Bot 回复摘要 / 变量",
+      width: 240,
+      render: (_: unknown, record: MessageLog) => {
+        const hasReply = Boolean(record.bot_reply_text);
+        const hasVars = Boolean(
+          record.extracted_vars && Object.keys(record.extracted_vars).length > 0
+        );
+        if (!hasReply && !hasVars) return <span style={{ color: "#999" }}>-</span>;
+        return (
+          <div>
+            {hasReply && (
+              <Tooltip title={record.bot_reply_text}>
+                <Typography.Text ellipsis style={{ maxWidth: 210, display: "block" }}>
+                  {record.bot_reply_text}
+                </Typography.Text>
+              </Tooltip>
+            )}
+            {hasVars && (
+              <Tag color="cyan" style={{ marginTop: 2 }}>
+                {JSON.stringify(record.extracted_vars)}
+              </Tag>
+            )}
+          </div>
+        );
+      },
+    },
     {
       title: "状态",
       dataIndex: "status",
@@ -132,26 +184,26 @@ export function Logs() {
     {
       title: "错误信息",
       dataIndex: "error_message",
-      width: 240,
+      width: 220,
       render: (value?: string) =>
         value ? <Typography.Text copyable>{value}</Typography.Text> : "-",
     },
     {
       title: "耗时(ms)",
       dataIndex: "execution_time_ms",
-      width: 100,
+      width: 90,
       render: (value?: number) => (value ? value.toFixed(0) : "-"),
     },
     {
       title: "执行时间",
       dataIndex: "executed_at",
-      width: 150,
+      width: 140,
       render: (value: string) => (value ? dayjs(value).format("MM-DD HH:mm:ss") : "-"),
     },
     {
       title: "操作",
       key: "actions",
-      width: 90,
+      width: 80,
       fixed: "right" as const,
       render: (_: unknown, record: MessageLog) => (
         <Popconfirm
@@ -170,13 +222,13 @@ export function Logs() {
     <div>
       <h2>发送日志</h2>
       <div style={{ marginBottom: 12, color: "#666" }}>
-        页面每 5 秒自动刷新一次，方便确认测试发送、立即执行和定时任务的最新结果。
+        页面每 5 秒自动刷新一次，展示任务、协同剧本的发送内容、Bot 回复摘要与提取变量。
       </div>
       <Space style={{ marginBottom: 16 }} wrap>
         <Select
           placeholder="筛选状态"
           allowClear
-          style={{ width: 150 }}
+          style={{ width: 130 }}
           value={status}
           onChange={(value) => {
             setStatus(value);
@@ -192,7 +244,7 @@ export function Logs() {
         <Select
           placeholder="筛选任务"
           allowClear
-          style={{ width: 180 }}
+          style={{ width: 170 }}
           value={taskId}
           onChange={(value) => {
             setTaskId(value);
@@ -204,7 +256,7 @@ export function Logs() {
         <Select
           placeholder="筛选账号"
           allowClear
-          style={{ width: 180 }}
+          style={{ width: 170 }}
           value={accountId}
           onChange={(value) => {
             setAccountId(value);
@@ -212,6 +264,17 @@ export function Logs() {
             setSelectedRowKeys([]);
           }}
           options={accountOptions}
+        />
+        <InputNumber
+          placeholder="剧本 Run ID"
+          min={1}
+          style={{ width: 140 }}
+          value={playbookRunId}
+          onChange={(val) => {
+            setPlaybookRunId(val ?? undefined);
+            setPage(1);
+            setSelectedRowKeys([]);
+          }}
         />
         <Popconfirm
           title={`确认删除选中的 ${selectedIds.length} 条发送日志？`}
@@ -263,7 +326,7 @@ export function Logs() {
             setSelectedRowKeys([]);
           },
         }}
-        scroll={{ x: 1420 }}
+        scroll={{ x: 1620 }}
       />
     </div>
   );

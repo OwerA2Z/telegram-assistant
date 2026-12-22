@@ -44,6 +44,9 @@ def _ensure_columns(sync_conn) -> None:
 def _ensure_queue_columns(sync_conn) -> None:
     """补齐发布窗口中可能已经创建但字段不完整的队列表，保持启动迁移幂等。"""
     inspector = inspect(sync_conn)
+    is_sqlite = sync_conn.dialect.name == "sqlite"
+    ts_type = "TIMESTAMP" if is_sqlite else "TIMESTAMPTZ"
+    float_type = "REAL" if is_sqlite else "DOUBLE PRECISION"
     table_columns = {
         table_name: {column["name"] for column in inspector.get_columns(table_name)}
         for table_name in inspector.get_table_names()
@@ -53,8 +56,8 @@ def _ensure_queue_columns(sync_conn) -> None:
         system_setting_columns = {
             "value": "TEXT NOT NULL DEFAULT ''",
             "description": "TEXT NOT NULL DEFAULT ''",
-            "created_at": "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
-            "updated_at": "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "created_at": f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "updated_at": f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
         }
         for name, definition in system_setting_columns.items():
             if name not in table_columns["system_settings"]:
@@ -70,21 +73,21 @@ def _ensure_queue_columns(sync_conn) -> None:
             "group_id": "INTEGER",
             "message_content": "TEXT NOT NULL DEFAULT ''",
             "messages_json": "TEXT NOT NULL DEFAULT '[]'",
-            "random_delay_min": "DOUBLE PRECISION NOT NULL DEFAULT 0",
-            "random_delay_max": "DOUBLE PRECISION NOT NULL DEFAULT 0",
+            "random_delay_min": f"{float_type} NOT NULL DEFAULT 0",
+            "random_delay_max": f"{float_type} NOT NULL DEFAULT 0",
             "max_retries": "INTEGER NOT NULL DEFAULT 0",
-            "end_time": "TIMESTAMPTZ",
+            "end_time": ts_type,
             "status": "VARCHAR(20) NOT NULL DEFAULT 'pending'",
-            "available_at": "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "available_at": f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
             "attempts": "INTEGER NOT NULL DEFAULT 0",
             "max_attempts": "INTEGER NOT NULL DEFAULT 1",
             "execution_token": "VARCHAR(100)",
             "last_error": "TEXT",
-            "started_at": "TIMESTAMPTZ",
-            "heartbeat_at": "TIMESTAMPTZ",
-            "completed_at": "TIMESTAMPTZ",
-            "created_at": "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
-            "updated_at": "TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "started_at": ts_type,
+            "heartbeat_at": ts_type,
+            "completed_at": ts_type,
+            "created_at": f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "updated_at": f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
         }
         for name, definition in queue_columns.items():
             if name not in table_columns["task_queue_items"]:
@@ -92,47 +95,48 @@ def _ensure_queue_columns(sync_conn) -> None:
                     text(f"ALTER TABLE task_queue_items ADD COLUMN {name} {definition}")
                 )
 
-        # 老版本若先手工创建表，create_all 不会补外键和索引；先检查约束名称再新增。
-        # 旧队列可能保留已删除资源的 ID，先置空孤儿关联，避免新增外键时阻断服务启动。
-        for column_name, table_name in {
-            "task_id": "tasks",
-            "owner_user_id": "admin_users",
-            "account_id": "accounts",
-            "group_id": "groups",
-        }.items():
-            if table_name in table_columns:
-                sync_conn.execute(
-                    text(
-                        f"UPDATE task_queue_items queue_item "
-                        f"SET {column_name} = NULL "
-                        f"WHERE {column_name} IS NOT NULL "
-                        f"AND NOT EXISTS ("
-                        f"SELECT 1 FROM {table_name} parent "
-                        f"WHERE parent.id = queue_item.{column_name})"
+        if not is_sqlite:
+            # 老版本若先手工创建表，create_all 不会补外键和索引；先检查约束名称再新增。
+            # 旧队列可能保留已删除资源的 ID，先置空孤儿关联，避免新增外键时阻断服务启动。
+            for column_name, table_name in {
+                "task_id": "tasks",
+                "owner_user_id": "admin_users",
+                "account_id": "accounts",
+                "group_id": "groups",
+            }.items():
+                if table_name in table_columns:
+                    sync_conn.execute(
+                        text(
+                            f"UPDATE task_queue_items queue_item "
+                            f"SET {column_name} = NULL "
+                            f"WHERE {column_name} IS NOT NULL "
+                            f"AND NOT EXISTS ("
+                            f"SELECT 1 FROM {table_name} parent "
+                            f"WHERE parent.id = queue_item.{column_name})"
+                        )
                     )
-                )
-        foreign_keys = {
-            foreign_key["name"]
-            for foreign_key in inspector.get_foreign_keys("task_queue_items")
-            if foreign_key.get("name")
-        }
-        for constraint_name, definition in {
-            "task_queue_items_task_id_fkey":
-            "FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE SET NULL",
-            "task_queue_items_owner_user_id_fkey":
-            "FOREIGN KEY (owner_user_id) REFERENCES admin_users(id) ON DELETE SET NULL",
-            "task_queue_items_account_id_fkey":
-            "FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE SET NULL",
-            "task_queue_items_group_id_fkey":
-            "FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE SET NULL",
-        }.items():
-            if constraint_name not in foreign_keys:
-                sync_conn.execute(
-                    text(
-                        f"ALTER TABLE task_queue_items ADD CONSTRAINT {constraint_name} "
-                        f"{definition}"
+            foreign_keys = {
+                foreign_key["name"]
+                for foreign_key in inspector.get_foreign_keys("task_queue_items")
+                if foreign_key.get("name")
+            }
+            for constraint_name, definition in {
+                "task_queue_items_task_id_fkey":
+                "FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE SET NULL",
+                "task_queue_items_owner_user_id_fkey":
+                "FOREIGN KEY (owner_user_id) REFERENCES admin_users(id) ON DELETE SET NULL",
+                "task_queue_items_account_id_fkey":
+                "FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE SET NULL",
+                "task_queue_items_group_id_fkey":
+                "FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE SET NULL",
+            }.items():
+                if constraint_name not in foreign_keys:
+                    sync_conn.execute(
+                        text(
+                            f"ALTER TABLE task_queue_items ADD CONSTRAINT {constraint_name} "
+                            f"{definition}"
+                        )
                     )
-                )
         for index_name, expression in {
             "ix_task_queue_items_account_status": "account_id, status",
             "ix_task_queue_items_available": "status, available_at",
@@ -147,7 +151,7 @@ def _ensure_queue_columns(sync_conn) -> None:
 
         # 上一版队列没有保存任务内容；只对快照为空的历史记录回填，避免覆盖新版本已固定的执行实例。
         table_names = set(inspector.get_table_names())
-        if {"tasks", "task_messages"}.issubset(table_names):
+        if not is_sqlite and {"tasks", "task_messages"}.issubset(table_names):
             sync_conn.execute(
                 text(
                     "UPDATE task_queue_items AS queue_item "
@@ -175,6 +179,113 @@ def _ensure_queue_columns(sync_conn) -> None:
             )
 
 
+def _ensure_playbook_engine_columns(sync_conn) -> None:
+    """幂等补齐多账号协同剧本引擎相关扩展列、索引与外键（兼容 SQLite 与 PostgreSQL）。"""
+    inspector = inspect(sync_conn)
+    is_sqlite = sync_conn.dialect.name == "sqlite"
+    float_type = "REAL" if is_sqlite else "DOUBLE PRECISION"
+    table_columns = {
+        table_name: {column["name"] for column in inspector.get_columns(table_name)}
+        for table_name in inspector.get_table_names()
+    }
+
+    def add_missing(table_name: str, definitions: dict[str, str]) -> None:
+        if table_name not in table_columns:
+            return
+        existing = table_columns[table_name]
+        for col_name, col_def in definitions.items():
+            if col_name not in existing:
+                sync_conn.execute(
+                    text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+                )
+                existing.add(col_name)
+
+    add_missing(
+        "accounts",
+        {
+            "tags_json": "TEXT NOT NULL DEFAULT '[]'",
+            "custom_vars_json": "TEXT NOT NULL DEFAULT '{}'",
+        },
+    )
+
+    add_missing(
+        "tasks",
+        {
+            "code": "VARCHAR(100)",
+            "account_selector_json": "TEXT",
+            "stagger_min_seconds": f"{float_type} NOT NULL DEFAULT 0",
+            "stagger_max_seconds": f"{float_type} NOT NULL DEFAULT 0",
+            "conflict_policy": "VARCHAR(30) NOT NULL DEFAULT 'block_when_busy'",
+            "skip_duplicate_enqueue": "BOOLEAN NOT NULL DEFAULT TRUE",
+            "daily_window_start": "VARCHAR(5)",
+            "daily_window_end": "VARCHAR(5)",
+            "capture_reply": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "bot_identifier": "VARCHAR(120)",
+            "pause_keywords": "TEXT",
+            "normalize_dot_prefix": "BOOLEAN NOT NULL DEFAULT FALSE",
+        },
+    )
+    if "tasks" in table_columns:
+        sync_conn.execute(text("CREATE INDEX IF NOT EXISTS ix_tasks_code ON tasks (code)"))
+        sync_conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_owner_code "
+                "ON tasks (owner_user_id, code) WHERE code IS NOT NULL"
+            )
+        )
+
+    add_missing(
+        "task_queue_items",
+        {
+            "conflict_policy": "VARCHAR(30) NOT NULL DEFAULT 'block_when_busy'",
+            "rate_limit_deferrals": "INTEGER NOT NULL DEFAULT 0",
+            "capture_reply": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "bot_identifier": "VARCHAR(120)",
+            "pause_keywords": "TEXT",
+            "normalize_dot_prefix": "BOOLEAN NOT NULL DEFAULT FALSE",
+        },
+    )
+
+    add_missing(
+        "message_logs",
+        {
+            "playbook_run_id": "INTEGER",
+            "telegram_message_id": "INTEGER",
+            "bot_reply_text": "TEXT",
+            "bot_reply_msg_id": "INTEGER",
+            "extracted_vars_json": "TEXT",
+        },
+    )
+    if "message_logs" in table_columns:
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_message_logs_playbook_run_id "
+                "ON message_logs (playbook_run_id)"
+            )
+        )
+        if not is_sqlite and "playbook_runs" in table_columns:
+            sync_conn.execute(
+                text(
+                    "UPDATE message_logs "
+                    "SET playbook_run_id = NULL "
+                    "WHERE playbook_run_id IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM playbook_runs WHERE playbook_runs.id = message_logs.playbook_run_id)"
+                )
+            )
+            fks = {
+                fk["name"]
+                for fk in inspector.get_foreign_keys("message_logs")
+                if fk.get("name")
+            }
+            if "message_logs_playbook_run_id_fkey" not in fks:
+                sync_conn.execute(
+                    text(
+                        "ALTER TABLE message_logs ADD CONSTRAINT message_logs_playbook_run_id_fkey "
+                        "FOREIGN KEY (playbook_run_id) REFERENCES playbook_runs(id) ON DELETE SET NULL"
+                    )
+                )
+
+
 async def prepare_database() -> None:
     # 每次启动都做一次轻量自检，确保新增表和关键列能自动补齐。
     register_models()
@@ -182,6 +293,7 @@ async def prepare_database() -> None:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_ensure_columns)
         await conn.run_sync(_ensure_queue_columns)
+        await conn.run_sync(_ensure_playbook_engine_columns)
 
     async with async_session_factory() as db:
         bootstrap_user = await AdminUserService.ensure_bootstrap_admin(
