@@ -978,6 +978,461 @@ def test_cr_c07_real_envless_target_worktree_compose_config_reaches_build_and_re
     assert _git_cmd(work, "rev-parse", "HEAD") == sha1
 
 
+def test_legacy_compose_fallback_without_no_env_resolution_and_isolated_placeholder_env(tmp_path: Path):
+    """兼容低版本 Docker Compose（< v2.35.0）：不支持 `--no-env-resolution` 时安全回退，且绝不污染 worktree 或削弱 Fail-Closed。"""
+    work, _bare, _sha1, _sha2 = _init_git_repo_pair(tmp_path)
+    (work / ".env").write_text("SECRET_KEY=host-live-secret-never-copy\n", encoding="utf-8")
+
+    target_dir = tmp_path / "envless_target"
+    target_dir.mkdir()
+    (target_dir / "docker-compose.yml").write_text(
+        "services:\n  app:\n    image: alpine\n    env_file:\n      - .env\n",
+        encoding="utf-8",
+    )
+    (target_dir / "docker-compose.prod.yml").write_text(
+        "services:\n  app:\n    restart: unless-stopped\n",
+        encoding="utf-8",
+    )
+    (target_dir / "app_code.py").write_text("print('keep isolated')\n", encoding="utf-8")
+
+    # 1. 低版本不支持 --no-env-resolution，但目标目录直接 --no-interpolate 成功
+    calls_direct: list[tuple[str, list[str]]] = []
+
+    def runner_direct_fallback(args, cwd=None, timeout=60):
+        calls_direct.append((str(cwd), list(args)))
+        if "--no-env-resolution" in args:
+            return CmdResult(1, "", "unknown flag: --no-env-resolution")
+        assert "--no-interpolate" in args
+        return CmdResult(
+            0,
+            json.dumps(
+                {
+                    "services": {
+                        "app": {
+                            "volumes": [
+                                {"source": "sessions_data", "target": "/app/sessions"},
+                                {"source": "./.updater", "target": "/var/run/telegram-updater"},
+                            ]
+                        }
+                    }
+                }
+            ),
+            "",
+        )
+
+    eng_direct = HostUpdaterEngine(
+        repo_dir=work,
+        branch="main",
+        token="tok_legacy_direct_1234567890",
+        state_file=work / ".updater" / "state.json",
+        lock_file=work / ".updater" / "updater.lock",
+        cmd_runner=runner_direct_fallback,
+    )
+    ok_d, err_d = eng_direct.check_mount_isolation(
+        compose_dir=target_dir,
+        check_running_container=False,
+        allow_no_env_resolution=True,
+    )
+    assert ok_d is True and err_d is None
+    assert len(calls_direct) == 2
+    assert "--no-env-resolution" in calls_direct[0][1] and "--no-interpolate" in calls_direct[0][1]
+    assert "--no-env-resolution" not in calls_direct[1][1] and "--no-interpolate" in calls_direct[1][1]
+    assert calls_direct[1][0] == str(target_dir)
+    assert not (target_dir / ".env").exists()
+
+    # 2. 低版本不支持 --no-env-resolution，且目标目录 --no-interpolate 报缺 .env -> 二次回退至独立临时目录（0 字节 .env）
+    calls_placeholder: list[tuple[str, list[str]]] = []
+    temp_dir_snapshots: list[dict[str, object]] = []
+
+    def runner_placeholder_fallback(args, cwd=None, timeout=60):
+        calls_placeholder.append((str(cwd), list(args)))
+        if "--no-env-resolution" in args:
+            return CmdResult(1, "", "unknown flag: --no-env-resolution")
+        cwd_path = Path(str(cwd))
+        if cwd_path == target_dir:
+            return CmdResult(
+                1,
+                "",
+                f"env file {target_dir / '.env'} not found: stat {target_dir / '.env'}: no such file or directory",
+            )
+        # 二次回退应在独立临时目录执行，仅包含 COMPOSE_PROD_FILES 与 0 字节空 .env
+        env_file = cwd_path / ".env"
+        temp_dir_snapshots.append(
+            {
+                "cwd": str(cwd_path),
+                "files": sorted(p.name for p in cwd_path.iterdir()),
+                "env_bytes": env_file.read_bytes() if env_file.exists() else None,
+            }
+        )
+        return CmdResult(
+            0,
+            json.dumps({"services": {"app": {"volumes": [{"target": "/app/sessions"}]}}}),
+            "",
+        )
+
+    eng_ph = HostUpdaterEngine(
+        repo_dir=work,
+        branch="main",
+        token="tok_legacy_placeholder_1234567890",
+        state_file=work / ".updater" / "state.json",
+        lock_file=work / ".updater" / "updater.lock",
+        cmd_runner=runner_placeholder_fallback,
+    )
+    ok_ph, err_ph = eng_ph.check_mount_isolation(
+        compose_dir=target_dir,
+        check_running_container=False,
+        allow_no_env_resolution=True,
+    )
+    assert ok_ph is True and err_ph is None
+    assert len(calls_placeholder) == 3
+    assert len(temp_dir_snapshots) == 1
+    snap = temp_dir_snapshots[0]
+    assert snap["cwd"] != str(target_dir)
+    assert snap["files"] == [".env", "docker-compose.prod.yml", "docker-compose.yml"]
+    assert snap["env_bytes"] == b""
+    assert not Path(str(snap["cwd"])).exists()  # 独立临时目录退出即销毁
+    assert not (target_dir / ".env").exists()  # 目标 worktree 绝不写入 .env
+
+    # 3. 非兼容性错误（如 YAML 语法错误）严格 Fail-Closed，不误触发二次临时占位回退
+    yaml_err_calls: list[tuple[str, list[str]]] = []
+
+    def runner_yaml_error(args, cwd=None, timeout=60):
+        yaml_err_calls.append((str(cwd), list(args)))
+        if "--no-env-resolution" in args:
+            return CmdResult(1, "", "unknown flag: --no-env-resolution")
+        return CmdResult(1, "", "validating docker-compose.yml: yaml: line 4: did not find expected key")
+
+    eng_yaml = HostUpdaterEngine(
+        repo_dir=work,
+        branch="main",
+        token="tok_yaml_err_1234567890",
+        state_file=work / ".updater" / "state.json",
+        lock_file=work / ".updater" / "updater.lock",
+        cmd_runner=runner_yaml_error,
+    )
+    ok_y, err_y = eng_yaml.check_mount_isolation(
+        compose_dir=target_dir,
+        check_running_container=False,
+        allow_no_env_resolution=True,
+    )
+    assert ok_y is False and "无法解析生产 Compose 合并配置" in (err_y or "")
+    assert len(yaml_err_calls) == 2
+
+    # 3b. 首条现代命令（未报不支持 --no-env-resolution）即使报缺 .env，也不得触发临时占位回退
+    primary_missing_env_calls: list[tuple[str, list[str]]] = []
+
+    def runner_primary_missing_env(args, cwd=None, timeout=60):
+        primary_missing_env_calls.append((str(cwd), list(args)))
+        return CmdResult(
+            1,
+            "",
+            f"env file {target_dir / '.env'} not found: stat {target_dir / '.env'}: no such file or directory",
+        )
+
+    eng_prim_env = HostUpdaterEngine(
+        repo_dir=work,
+        branch="main",
+        token="tok_prim_env_1234567890",
+        state_file=work / ".updater" / "state.json",
+        lock_file=work / ".updater" / "updater.lock",
+        cmd_runner=runner_primary_missing_env,
+    )
+    ok_pe, err_pe = eng_prim_env.check_mount_isolation(
+        compose_dir=target_dir,
+        check_running_container=False,
+        allow_no_env_resolution=True,
+    )
+    assert ok_pe is False and "无法解析生产 Compose 合并配置" in (err_pe or "")
+    assert len(primary_missing_env_calls) == 1
+
+    # 3c. 旧版回退后若缺失的是非确切 `.env`（如 .env.prod / custom.env / sub/.env），也不得触发空 .env 占位回退
+    for other_env_err in (
+        f"env file {target_dir / '.env.prod'} not found: no such file or directory",
+        f"env file {target_dir / 'custom.env'} not found: no such file or directory",
+        f"env file {target_dir / 'sub' / '.env'} not found: no such file or directory",
+    ):
+        other_env_calls: list[tuple[str, list[str]]] = []
+
+        def runner_other_env_missing(args, cwd=None, timeout=60, _err=other_env_err):
+            other_env_calls.append((str(cwd), list(args)))
+            if "--no-env-resolution" in args:
+                return CmdResult(1, "", "unknown flag: --no-env-resolution")
+            return CmdResult(1, "", _err)
+
+        eng_other_env = HostUpdaterEngine(
+            repo_dir=work,
+            branch="main",
+            token="tok_other_env_1234567890",
+            state_file=work / ".updater" / "state.json",
+            lock_file=work / ".updater" / "updater.lock",
+            cmd_runner=runner_other_env_missing,
+        )
+        ok_oe, err_oe = eng_other_env.check_mount_isolation(
+            compose_dir=target_dir,
+            check_running_container=False,
+            allow_no_env_resolution=True,
+        )
+        assert ok_oe is False and "无法解析生产 Compose 合并配置" in (err_oe or "")
+        assert len(other_env_calls) == 2
+
+    # 4. 活目录（allow_no_env_resolution=False）保持原命令不变，不附带 --no-env-resolution / --no-interpolate 且不回退
+    live_calls: list[list[str]] = []
+
+    def runner_live_missing_env(args, cwd=None, timeout=60):
+        live_calls.append(list(args))
+        return CmdResult(1, "", "env file /repo/.env not found: no such file or directory")
+
+    eng_live = HostUpdaterEngine(
+        repo_dir=work,
+        branch="main",
+        token="tok_live_strict_1234567890",
+        state_file=work / ".updater" / "state.json",
+        lock_file=work / ".updater" / "updater.lock",
+        cmd_runner=runner_live_missing_env,
+    )
+    ok_l, err_l = eng_live.check_mount_isolation(check_running_container=False)
+    assert ok_l is False and "无法解析生产 Compose 合并配置" in (err_l or "")
+    assert len(live_calls) == 1
+    assert "--no-env-resolution" not in live_calls[0]
+    assert "--no-interpolate" not in live_calls[0]
+
+    # 5. 目标目录 compose 文件指向目录外符号链接 -> 严格拒绝，绝不跨目录拷贝
+    symlink_dir = tmp_path / "symlink_target"
+    symlink_dir.mkdir()
+    outside_secret = tmp_path / "outside.yml"
+    outside_secret.write_text("services: {}\n", encoding="utf-8")
+    (symlink_dir / "docker-compose.yml").symlink_to(outside_secret)
+    (symlink_dir / "docker-compose.prod.yml").write_text("services: {}\n", encoding="utf-8")
+
+    def runner_force_placeholder(args, cwd=None, timeout=60):
+        if "--no-env-resolution" in args:
+            return CmdResult(1, "", "unknown flag: --no-env-resolution")
+        return CmdResult(1, "", f"env file {symlink_dir / '.env'} not found: no such file or directory")
+
+    eng_sym = HostUpdaterEngine(
+        repo_dir=work,
+        branch="main",
+        token="tok_symlink_reject_1234567890",
+        state_file=work / ".updater" / "state.json",
+        lock_file=work / ".updater" / "updater.lock",
+        cmd_runner=runner_force_placeholder,
+    )
+    ok_s, err_s = eng_sym.check_mount_isolation(
+        compose_dir=symlink_dir,
+        check_running_container=False,
+        allow_no_env_resolution=True,
+    )
+    assert ok_s is False and "非法" in (err_s or "")
+
+
+def test_mount_isolation_hardening_variables_single_segment_and_path_traversal(tmp_path: Path):
+    """挂载隔离边界加固：单段匿名挂载、空/非绝对路径、路径穿越、子路径挂载与各类未展开变量均可靠拦截。"""
+    work, _bare, _sha1, _sha2 = _init_git_repo_pair(tmp_path)
+
+    def _check_volumes(volumes_payload, *, allow_no_env: bool = True):
+        def _runner(args, cwd=None, timeout=60):
+            return CmdResult(0, json.dumps({"services": {"app": {"volumes": volumes_payload}}}), "")
+
+        eng = HostUpdaterEngine(
+            repo_dir=work,
+            branch="main",
+            token="tok_hardening_1234567890",
+            state_file=work / ".updater" / "state.json",
+            lock_file=work / ".updater" / "updater.lock",
+            cmd_runner=_runner,
+        )
+        return eng.check_mount_isolation(
+            compose_dir=work,
+            check_running_container=False,
+            allow_no_env_resolution=allow_no_env,
+        )
+
+    # 正常生产配置通过
+    ok_good, err_good = _check_volumes(
+        [
+            {"source": "sessions_data", "target": "/app/sessions"},
+            {"source": "./.updater", "target": "/var/run/telegram-updater"},
+        ]
+    )
+    assert ok_good is True and err_good is None
+
+    # 违规挂载与绕过尝试全部拦截
+    bad_cases = [
+        (["/app"], "源码挂载目标"),
+        (["/app/app"], "源码挂载目标"),
+        (["/app/alembic"], "源码挂载目标"),
+        (["./app:/app/./app"], "源码挂载目标"),
+        (["./app:/app//app/"], "源码挂载目标"),
+        (["./app:/app/foo/../app"], "源码挂载目标"),
+        ([{"source": "./app/main.py", "target": "/app/app/main.py"}], "源码挂载目标"),
+        ([{"source": "./alembic/versions", "target": "/app/alembic/versions"}], "源码挂载目标"),
+        ([{"target": ""}], "无效挂载目标"),
+        ([""], "无效挂载目标"),
+        ([{"source": "x", "target": "ro"}], "无效挂载目标"),
+        ("not-a-list", "格式异常"),
+        ([123], "无法识别"),
+        (["./app:${APP_MOUNT}"], "未展开变量"),
+        (["./app:${APP_MOUNT:-/tmp/safe}"], "未展开变量"),
+        (["${EVIL_SPEC}"], "未展开变量"),
+        ([{"source": "./app", "target": "${APP_MOUNT:-/tmp/safe}"}], "未展开变量"),
+        ([{"source": "${SRC_AND_TARGET}", "target": "ro"}], "未展开变量"),
+        ([{"source": "${MY_DATA_DIR:-./data}", "target": "/app/sessions"}], "未展开变量"),
+    ]
+    for payload, expected_keyword in bad_cases:
+        ok, err = _check_volumes(payload, allow_no_env=True)
+        assert ok is False, f"expected reject for {payload!r}, got ok=True"
+        assert expected_keyword in (err or ""), f"unexpected error for {payload!r}: {err!r}"
+
+
+def test_real_compose_legacy_fallback_and_variable_placeholder_blocking(tmp_path: Path):
+    """实跑真实 `docker compose`：模拟低版本无 `--no-env-resolution` 触发隔离空 `.env` 回退，验证正常放行、坏挂载与变量占位（含默认值/源变量）全部拦截。"""
+    import shutil
+
+    if shutil.which("docker") is None:
+        pytest.skip("docker CLI not available")
+
+    repo_root = Path(__file__).resolve().parent.parent
+    real_compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    real_prod = (repo_root / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    real_dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+    real_web_df = (repo_root / "web" / "Dockerfile").read_text(encoding="utf-8")
+    real_ignore = (repo_root / ".dockerignore").read_text(encoding="utf-8")
+    real_web_ignore = (repo_root / "web" / ".dockerignore").read_text(encoding="utf-8")
+
+    bare = tmp_path / "remote_legacy.git"
+    work = tmp_path / "repo_legacy"
+    bare.mkdir()
+    _git_cmd(bare, "init", "--bare", "-b", "main")
+    subprocess.run(["git", "clone", str(bare), str(work)], check=True, capture_output=True, text=True)
+    _git_cmd(work, "config", "user.email", "test@example.com")
+    _git_cmd(work, "config", "user.name", "Tester")
+
+    (work / ".gitignore").write_text(".env\n.updater/\n", encoding="utf-8")
+    (work / ".dockerignore").write_text(real_ignore, encoding="utf-8")
+    (work / "Dockerfile").write_text(real_dockerfile, encoding="utf-8")
+    (work / "web").mkdir()
+    (work / "web" / ".dockerignore").write_text(real_web_ignore, encoding="utf-8")
+    (work / "web" / "Dockerfile").write_text(real_web_df, encoding="utf-8")
+    (work / "docker-compose.yml").write_text(real_compose, encoding="utf-8")
+    (work / "docker-compose.prod.yml").write_text(real_prod, encoding="utf-8")
+    (work / "ver.txt").write_text("v1\n", encoding="utf-8")
+    _git_cmd(work, "add", ".")
+    _git_cmd(work, "commit", "-m", "v1 real compose")
+    _git_cmd(work, "push", "-u", "origin", "main")
+    (work / ".env").write_text("SECRET_KEY=host-only-secret-value\n", encoding="utf-8")
+    (work / ".updater").mkdir(exist_ok=True)
+
+    pusher = tmp_path / "pusher_legacy"
+    subprocess.run(["git", "clone", str(bare), str(pusher)], check=True, capture_output=True, text=True)
+    _git_cmd(pusher, "config", "user.email", "test@example.com")
+    _git_cmd(pusher, "config", "user.name", "Tester")
+    (pusher / "ver.txt").write_text("v2\n", encoding="utf-8")
+    _git_cmd(pusher, "add", "ver.txt")
+    _git_cmd(pusher, "commit", "-m", "v2 compliant")
+    sha2 = _git_cmd(pusher, "rev-parse", "HEAD")
+    _git_cmd(pusher, "push", "origin", "main")
+
+    fallback_temp_cwds: list[str] = []
+    reached_build_cwds: list[str] = []
+    worktree_env_seen: list[bool] = []
+
+    def legacy_real_compose_runner(args, cwd=None, timeout=60):
+        if args[0] == "git":
+            return host_updater.default_cmd_runner(args, cwd=cwd, timeout=timeout)
+        if args[:2] == ["docker", "compose"] and "config" in args:
+            # 1) 模拟低版本 Docker Compose（< v2.35.0）不支持 --no-env-resolution
+            if "--no-env-resolution" in args:
+                return CmdResult(1, "", "unknown flag: --no-env-resolution")
+            # 2) 模拟旧版 Compose 在无 .env 的目录执行 --no-interpolate 仍报缺 env_file
+            cwd_path = Path(str(cwd))
+            if "--no-interpolate" in args and not (cwd_path / ".env").exists():
+                worktree_env_seen.append((cwd_path / ".env").exists())
+                return CmdResult(
+                    1,
+                    "",
+                    f"env file {cwd_path / '.env'} not found: stat {cwd_path / '.env'}: no such file or directory",
+                )
+            if "--no-interpolate" in args and cwd_path != work:
+                # 独立临时目录应仅有 0 字节 .env 占位，再交由真实 docker compose 解析
+                assert (cwd_path / ".env").read_bytes() == b""
+                fallback_temp_cwds.append(str(cwd_path))
+            return host_updater.default_cmd_runner(args, cwd=cwd, timeout=timeout)
+        if args[:2] == ["docker", "inspect"]:
+            return CmdResult(0, json.dumps([{"Mounts": [{"Destination": "/app/sessions"}]}]), "")
+        if args[:2] == ["docker", "build"]:
+            reached_build_cwds.append(str(cwd))
+            return CmdResult(1, "", "stop after verifying legacy fallback build reached")
+        return CmdResult(0, "", "")
+
+    eng = HostUpdaterEngine(
+        repo_dir=work,
+        branch="main",
+        token="tok_real_legacy_1234567890",
+        state_file=work / ".updater" / "state.json",
+        lock_file=work / ".updater" / "updater.lock",
+        cmd_runner=legacy_real_compose_runner,
+    )
+    job_ok = eng.start_apply(
+        job_id="upd_legacy_real_ok",
+        expected_target_sha=sha2,
+        triggered_by="superadmin",
+        run_sync=True,
+    )
+    assert worktree_env_seen == [False]
+    assert len(fallback_temp_cwds) == 1
+    assert not Path(fallback_temp_cwds[0]).exists()
+    assert len(reached_build_cwds) == 1
+    assert "stop after verifying legacy fallback build reached" in (job_ok.get("error") or "")
+
+    # 违规挂载与各类环境变量占位：分别在现代模式（真实 --no-env-resolution --no-interpolate）与低版本回退模式实跑拦截
+    evil_volume_snippets = [
+        ("bad_mount_app", "      - ./app:/app/app", "/app/app"),
+        ("bad_mount_alembic", "      - ./alembic:/app/alembic", "/app/alembic"),
+        ("bad_mount_root", "      - .:/app", "/app"),
+        ("var_with_default", "      - ./app:${APP_MOUNT:-/tmp/safe}", "未展开变量"),
+        ("var_no_default", "      - ./app:${APP_MOUNT}", "未展开变量"),
+        ("whole_var_spec", "      - ${EVIL_SPEC}", "未展开变量"),
+        ("source_colon_var", "      - ${MY_DATA_DIR:-./data}:/app/sessions", "未展开变量"),
+        ("long_syntax_default_var", "      - type: bind\n        source: ./app\n        target: ${APP_MOUNT:-/tmp/safe}", "未展开变量"),
+    ]
+    eng_modern = HostUpdaterEngine(
+        repo_dir=work,
+        branch="main",
+        token="tok_real_modern_1234567890",
+        state_file=work / ".updater" / "state_modern.json",
+        lock_file=work / ".updater" / "updater_modern.lock",
+        cmd_runner=host_updater.default_cmd_runner,
+    )
+
+    for case_name, vol_snippet, expected_kw in evil_volume_snippets:
+        case_dir = tmp_path / f"case_{case_name}"
+        case_dir.mkdir()
+        (case_dir / "docker-compose.yml").write_text(real_compose, encoding="utf-8")
+        (case_dir / "docker-compose.prod.yml").write_text(
+            real_prod.replace('      - "13000:8000"', f'      - "13000:8000"\n    volumes:\n{vol_snippet}'),
+            encoding="utf-8",
+        )
+        # 现代模式实跑
+        ok_m, err_m = eng_modern.check_mount_isolation(
+            compose_dir=case_dir,
+            check_running_container=False,
+            allow_no_env_resolution=True,
+        )
+        assert ok_m is False, f"[modern] {case_name} should be rejected"
+        assert expected_kw in (err_m or ""), f"[modern] {case_name} unexpected err: {err_m!r}"
+        assert not (case_dir / ".env").exists()
+
+        # 低版本回退模式实跑
+        ok_l, err_l = eng.check_mount_isolation(
+            compose_dir=case_dir,
+            check_running_container=False,
+            allow_no_env_resolution=True,
+        )
+        assert ok_l is False, f"[legacy] {case_name} should be rejected"
+        assert expected_kw in (err_l or ""), f"[legacy] {case_name} unexpected err: {err_l!r}"
+        assert not (case_dir / ".env").exists()
+
+
 @pytest.mark.asyncio
 async def test_cr_c08_c10_playbook_queue_close_gate_timeout_cancel_and_generation_races(monkeypatch):
     """CR-C08 / CR-C10: 真实剧本提交前、队列认领中、零在途关门竞争、排空超时/异常恢复、cancel/submit 互斥、404 保未知与代次防旧观察者覆写。"""

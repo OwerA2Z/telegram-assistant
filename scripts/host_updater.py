@@ -19,6 +19,7 @@ import fcntl
 import hmac
 import json
 import os
+import posixpath
 import re
 import shutil
 import socketserver
@@ -145,8 +146,69 @@ def _truncate_log_tail(text: str, max_bytes: int = MAX_LOG_TAIL_BYTES) -> str:
 
 
 def _normalize_mount_target(target: str) -> str:
-    cleaned = (target or "").strip().rstrip("/")
-    return cleaned or "/"
+    cleaned = (target or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = posixpath.normpath(re.sub(r"/+", "/", cleaned))
+    if cleaned != "/":
+        cleaned = cleaned.rstrip("/")
+    return cleaned
+
+
+def _is_forbidden_mount_target(target: str) -> bool:
+    """判定挂载目标是否命中禁止的源码根路径或其子路径。"""
+    return (
+        target in FORBIDDEN_MOUNT_TARGETS
+        or target.startswith("/app/app/")
+        or target.startswith("/app/alembic/")
+    )
+
+
+def _is_unsupported_no_env_resolution_error(res: CmdResult) -> bool:
+    """判定 `docker compose config` 是否因低版本（< v2.35.0）不支持 `--no-env-resolution` 而失败。"""
+    if res.returncode == 0:
+        return False
+    combined = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+    if "no-env-resolution" not in combined:
+        return False
+    return any(
+        marker in combined
+        for marker in (
+            "unknown flag",
+            "unknown option",
+            "flag provided but not defined",
+            "unrecognized option",
+            "unexpected flag",
+        )
+    )
+
+
+def _is_missing_env_file_error(res: CmdResult, target_dir: Path) -> bool:
+    """判定 `docker compose config` 是否仅因目标目录缺少确切的 `.env` 文件而失败。"""
+    if res.returncode == 0:
+        return False
+    lower = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+    has_missing_marker = any(
+        marker in lower
+        for marker in (
+            "not found",
+            "no such file or directory",
+            "couldn't find",
+            "could not find",
+            "does not exist",
+        )
+    )
+    if not has_missing_marker:
+        return False
+
+    exact_candidates = {
+        str(target_dir / ".env").lower(),
+        str(target_dir.resolve() / ".env").lower(),
+    }
+    for candidate in exact_candidates:
+        if re.search(rf"(?:^|[\s'\"`:]){re.escape(candidate)}(?:$|[\s'\"`:,])", lower):
+            return True
+    return re.search(r"(?:^|[\s'\"`:])(?:\./)?\.env(?:$|[\s'\"`:,])", lower) is not None
 
 
 def _now_iso() -> str:
@@ -315,6 +377,79 @@ class HostUpdaterEngine:
                 stage="preflight",
             )
 
+    def _run_prod_compose_config(
+        self,
+        target_dir: Path,
+        *,
+        allow_no_env_resolution: bool,
+    ) -> tuple[Optional[CmdResult], Optional[str]]:
+        """
+        解析生产 Compose 合并配置（`docker compose -f ... config --format json`）。
+
+        - allow_no_env_resolution=False（活目录）：严格使用宿主机真实 `.env` 解析，不附加跳过参数。
+        - allow_no_env_resolution=True（无 `.env` 的隔离临时目标 worktree）：
+          1. 优先尝试 `--no-env-resolution --no-interpolate`（Compose v2.35+），禁用变量插值以防
+             `${VAR:-/tmp/safe}` 默认值展开绕过未展开变量拦截；
+          2. 仅当低版本 Compose 报错不支持 `--no-env-resolution` 时，回退在目标目录执行 `--no-interpolate`；
+          3. 若旧版 Compose 在 `--no-interpolate` 下仍要求 `.env` 存在，则在独立临时目录仅拷贝
+             `COMPOSE_PROD_FILES` 并放置 0 字节空 `.env` 占位后执行 `--no-interpolate`；绝不写入目标
+             worktree，也绝不读取/复制宿主机 `.env`；
+          4. 其他任意解析失败均保持 Fail-Closed。
+        """
+        base_cmd = [
+            "docker",
+            "compose",
+            "-f",
+            COMPOSE_PROD_FILES[0],
+            "-f",
+            COMPOSE_PROD_FILES[1],
+            "config",
+        ]
+        if not allow_no_env_resolution:
+            return (
+                self._run([*base_cmd, "--format", "json"], cwd=str(target_dir), timeout=30.0),
+                None,
+            )
+
+        primary_cmd = [*base_cmd, "--no-env-resolution", "--no-interpolate", "--format", "json"]
+        cfg_res = self._run(primary_cmd, cwd=str(target_dir), timeout=30.0)
+        if cfg_res.returncode == 0:
+            return cfg_res, None
+
+        fallback_cmd = [*base_cmd, "--no-interpolate", "--format", "json"]
+        if _is_unsupported_no_env_resolution_error(cfg_res):
+            # 低版本 Docker Compose（< v2.35.0）不支持 --no-env-resolution：先在目标目录尝试 --no-interpolate
+            cfg_res = self._run(fallback_cmd, cwd=str(target_dir), timeout=30.0)
+            if cfg_res.returncode == 0:
+                return cfg_res, None
+
+            if _is_missing_env_file_error(cfg_res, target_dir):
+                # 旧版 Compose 在 --no-interpolate 下仍校验 env_file 中的确切 .env：
+                # 仅在独立临时目录拷贝生产 Compose 文件并放置 0 字节空 .env 占位，确保目标 worktree 零 .env
+                resolved_target = target_dir.resolve()
+                src_files: list[tuple[str, Path]] = []
+                for rel_name in COMPOSE_PROD_FILES:
+                    src_file = target_dir / rel_name
+                    try:
+                        resolved_src = src_file.resolve(strict=True)
+                    except OSError:
+                        return None, f"无法解析生产 Compose 合并配置：目标目录缺少 {rel_name}"
+                    if (
+                        not resolved_src.is_file()
+                        or os.path.commonpath([str(resolved_target), str(resolved_src)]) != str(resolved_target)
+                    ):
+                        return None, f"无法解析生产 Compose 合并配置：目标文件 {rel_name} 非法"
+                    src_files.append((rel_name, resolved_src))
+
+                with tempfile.TemporaryDirectory(prefix="compose-check-") as temp_cfg_dir:
+                    temp_path = Path(temp_cfg_dir)
+                    for rel_name, resolved_src in src_files:
+                        shutil.copyfile(resolved_src, temp_path / rel_name)
+                    (temp_path / ".env").write_bytes(b"")
+                    cfg_res = self._run(fallback_cmd, cwd=str(temp_path), timeout=30.0)
+
+        return cfg_res, None
+
     def check_mount_isolation(
         self,
         *,
@@ -325,32 +460,19 @@ class HostUpdaterEngine:
         """
         CR-09 / CR-C07：Fail-Closed 双检生产合并配置与运行中 telegram_app 容器挂载，
         杜绝任何宿主机源码挂载；任何无法解析或 inspect 非零/空列表均直接拒判为未隔离。
-        对无 .env 的隔离临时目标 worktree 使用 `config --no-env-resolution --format json`
-        做静态挂载核验，绝不复制宿主机凭据进入临时构建目录。
+        对无 .env 的隔离临时目标 worktree 使用禁用插值的静态挂载核验（兼容低版本 Compose 回退），
+        绝不复制宿主机凭据进入临时构建目录。
         """
         target_dir = compose_dir or self.repo_dir
-        cfg_cmd = [
-            "docker",
-            "compose",
-            "-f",
-            COMPOSE_PROD_FILES[0],
-            "-f",
-            COMPOSE_PROD_FILES[1],
-            "config",
-        ]
-        if allow_no_env_resolution:
-            cfg_cmd.append("--no-env-resolution")
-        cfg_cmd.extend(["--format", "json"])
-        cfg_res = self._run(
-            cfg_cmd,
-            cwd=str(target_dir),
-            timeout=30.0,
+        cfg_res, pre_err = self._run_prod_compose_config(
+            target_dir,
+            allow_no_env_resolution=allow_no_env_resolution,
         )
-        if cfg_res.returncode != 0:
-            return (
-                False,
-                f"无法解析生产 Compose 合并配置：{self._sanitize(cfg_res.stderr or cfg_res.stdout)}",
-            )
+        if pre_err is not None:
+            return False, pre_err
+        if cfg_res is None or cfg_res.returncode != 0:
+            err_detail = self._sanitize((cfg_res.stderr or cfg_res.stdout) if cfg_res else "")
+            return False, f"无法解析生产 Compose 合并配置：{err_detail}"
         try:
             cfg_json = json.loads(cfg_res.stdout or "{}")
         except ValueError as exc:
@@ -361,21 +483,53 @@ class HostUpdaterEngine:
             return False, "生产 Compose 合并配置缺少 services.app 定义，拒绝放行"
 
         app_svc = services["app"]
-        for vol in app_svc.get("volumes") or []:
+        volumes_cfg = app_svc.get("volumes")
+        if volumes_cfg is None:
+            volumes_cfg = []
+        elif not isinstance(volumes_cfg, list):
+            return (
+                False,
+                "生产 Compose 合并配置 services.app.volumes 格式异常，无法证明零源码挂载，拒绝更新",
+            )
+
+        for vol in volumes_cfg:
+            raw_source = ""
             raw_target = ""
             if isinstance(vol, dict):
+                raw_source = str(vol.get("source") or "")
                 raw_target = str(vol.get("target") or "")
             elif isinstance(vol, str):
+                if allow_no_env_resolution and "$" in vol:
+                    return (
+                        False,
+                        f"目标生产 Compose 挂载配置包含未展开变量 '{vol}'，无法证明零源码挂载，拒绝更新",
+                    )
                 parts = vol.split(":")
                 if len(parts) >= 2:
+                    raw_source = parts[0]
                     raw_target = parts[1]
-            if allow_no_env_resolution and "$" in raw_target:
+                elif len(parts) == 1:
+                    # 兼容单段匿名挂载（如 "/app/app"）
+                    raw_target = parts[0]
+            else:
                 return (
                     False,
-                    f"目标生产 Compose 挂载目标包含未展开变量 '{raw_target}'，无法证明零源码挂载，拒绝更新",
+                    f"生产 Compose 合并配置存在无法识别的挂载项 '{vol!r}'，无法证明零源码挂载，拒绝更新",
+                )
+
+            if allow_no_env_resolution and ("$" in raw_target or "$" in raw_source):
+                bad_ref = raw_target if "$" in raw_target else raw_source
+                return (
+                    False,
+                    f"目标生产 Compose 挂载配置包含未展开变量 '{bad_ref}'，无法证明零源码挂载，拒绝更新",
                 )
             target = _normalize_mount_target(raw_target)
-            if target in FORBIDDEN_MOUNT_TARGETS:
+            if not target or not target.startswith("/"):
+                return (
+                    False,
+                    f"生产 Compose 合并配置存在无效挂载目标 '{raw_target}'，无法证明零源码挂载，拒绝更新",
+                )
+            if _is_forbidden_mount_target(target):
                 return (
                     False,
                     f"生产 Compose 合并配置仍包含源码挂载目标 '{target}'，请先移除源码挂载后再启用在线更新",
@@ -407,7 +561,7 @@ class HostUpdaterEngine:
                 return False, f"运行中容器 {self.app_container_name} 缺少 Mounts 字段，无法证明挂载隔离"
             for m in mounts:
                 dest = _normalize_mount_target(str((m or {}).get("Destination") or ""))
-                if dest in FORBIDDEN_MOUNT_TARGETS:
+                if _is_forbidden_mount_target(dest):
                     return (
                         False,
                         f"运行中容器 {self.app_container_name} 仍挂载宿主机源码目录 '{dest}'，"
