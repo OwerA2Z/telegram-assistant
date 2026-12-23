@@ -11,8 +11,49 @@ services:
         APP_BUILD_TIME: ${APP_BUILD_TIME:-unknown}
     container_name: telegram_app
     restart: unless-stopped
-    env_file:
-      - .env
+    # R01：移除 env_file 硬依赖，使用全版本兼容的单层 ${VAR:-default} 显式透传；
+    # 无 .env 时使用开箱即用默认值，存在同目录 .env 或外部环境变量时自动覆盖。
+    environment:
+      APP_NAME: ${APP_NAME:-凡人修仙助手}
+      DEBUG: ${DEBUG:-false}
+      SECRET_KEY: ${SECRET_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      SKIP_STARTUP_DB_PREPARE: ${SKIP_STARTUP_DB_PREPARE:-false}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Shanghai}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://telegram:telegram_secret@postgres:5432/telegram_auto}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SESSION_ENCRYPT_KEY: ${SESSION_ENCRYPT_KEY:-}
+      SECRETS_FILE_PATH: ${SECRETS_FILE_PATH:-/app/sessions/.secrets.json}
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-0}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      GLOBAL_RATE_LIMIT: ${GLOBAL_RATE_LIMIT:-30}
+      ACCOUNT_RATE_LIMIT: ${ACCOUNT_RATE_LIMIT:-10}
+      GROUP_RATE_LIMIT: ${GROUP_RATE_LIMIT:-5}
+      RATE_WINDOW_SECONDS: ${RATE_WINDOW_SECONDS:-60}
+      QUEUE_LOCK_TTL_SECONDS: ${QUEUE_LOCK_TTL_SECONDS:-180}
+      QUEUE_RUNNING_LEASE_SECONDS: ${QUEUE_RUNNING_LEASE_SECONDS:-180}
+      QUEUE_HEARTBEAT_INTERVAL_SECONDS: ${QUEUE_HEARTBEAT_INTERVAL_SECONDS:-30}
+      QUEUE_POLL_INTERVAL_SECONDS: ${QUEUE_POLL_INTERVAL_SECONDS:-1.0}
+      QUEUE_MAX_CONCURRENCY: ${QUEUE_MAX_CONCURRENCY:-20}
+      QUEUE_SHUTDOWN_TIMEOUT_SECONDS: ${QUEUE_SHUTDOWN_TIMEOUT_SECONDS:-30.0}
+      FLOOD_WAIT_MAX_SLEEP_SECONDS: ${FLOOD_WAIT_MAX_SLEEP_SECONDS:-60}
+      RATE_LIMIT_MAX_DEFERRALS: ${RATE_LIMIT_MAX_DEFERRALS:-6}
+      PLAYBOOK_POLL_INTERVAL_SECONDS: ${PLAYBOOK_POLL_INTERVAL_SECONDS:-2.0}
+      PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS: ${PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS:-15}
+      PLAYBOOK_RUNNING_LEASE_SECONDS: ${PLAYBOOK_RUNNING_LEASE_SECONDS:-90}
+      PLAYBOOK_DRAIN_TIMEOUT_SECONDS: ${PLAYBOOK_DRAIN_TIMEOUT_SECONDS:-15.0}
+      REGEX_TEST_TIMEOUT_SECONDS: ${REGEX_TEST_TIMEOUT_SECONDS:-1.5}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+      SYSTEM_UPDATE_ENABLED: ${SYSTEM_UPDATE_ENABLED:-false}
+      SYSTEM_UPDATE_ALLOWED_USERS: ${SYSTEM_UPDATE_ALLOWED_USERS:-}
+      SYSTEM_UPDATE_SOCKET_PATH: ${SYSTEM_UPDATE_SOCKET_PATH:-/var/run/telegram-updater/updater.sock}
+      SYSTEM_UPDATE_URL: ${SYSTEM_UPDATE_URL:-}
+      SYSTEM_UPDATE_TOKEN: ${SYSTEM_UPDATE_TOKEN:-}
+      SYSTEM_UPDATE_BRANCH: ${SYSTEM_UPDATE_BRANCH:-main}
+      SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS: ${SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS:-60}
     ports:
       - "13000:8000"
     depends_on:
@@ -69,13 +110,13 @@ services:
     container_name: telegram_postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: telegram
-      POSTGRES_PASSWORD: telegram_secret
-      POSTGRES_DB: telegram_auto
+      POSTGRES_USER: ${POSTGRES_USER:-telegram}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-telegram_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-telegram_auto}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U telegram -d telegram_auto"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-telegram} -d $${POSTGRES_DB:-telegram_auto}"]
       interval: 5s
       timeout: 5s
       retries: 5

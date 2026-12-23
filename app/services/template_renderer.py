@@ -119,9 +119,36 @@ def render_template(
     return rendered
 
 
+_runtime_app_timezone: Optional[str] = None
+
+
+def set_runtime_app_timezone(tz_name: Optional[str]) -> None:
+    """刷新进程内同步时区镜像（须在数据库 commit 成功后调用）。"""
+    global _runtime_app_timezone
+    if tz_name is None:
+        _runtime_app_timezone = None
+        return
+    cleaned = tz_name.strip()
+    if not cleaned:
+        _runtime_app_timezone = None
+        return
+    ZoneInfo(cleaned)
+    _runtime_app_timezone = cleaned
+
+
+def reset_runtime_app_timezone() -> None:
+    global _runtime_app_timezone
+    _runtime_app_timezone = None
+
+
 def get_app_timezone(tz_name: Optional[str] = None) -> ZoneInfo:
-    name = tz_name or get_settings().APP_TIMEZONE or "Asia/Shanghai"
-    return ZoneInfo(name)
+    if tz_name:
+        return ZoneInfo(tz_name)
+    candidate = _runtime_app_timezone or get_settings().APP_TIMEZONE or "Asia/Shanghai"
+    try:
+        return ZoneInfo(candidate)
+    except Exception:
+        return ZoneInfo("Asia/Shanghai")
 
 
 def _parse_hhmm(value: str) -> int:

@@ -3,8 +3,11 @@ from datetime import datetime
 import json
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from loguru import logger
 from sqlalchemy import select, text
 
@@ -20,6 +23,7 @@ from app.api.system_updates import router as system_updates_router
 from app.api.task_sets import router as task_sets_router
 from app.api.tasks import router as tasks_router
 from app.core.config import get_settings
+from app.core.secrets_manager import ensure_runtime_secrets_ready
 from app.db.bootstrap import prepare_database
 from app.db.redis import check_redis, redis
 from app.db.session import async_session_factory, engine
@@ -27,15 +31,20 @@ from app.models.playbook import Playbook as PlaybookModel
 from app.models.playbook import PlaybookTriggerType
 from app.models.task import Task as TaskModel
 from app.models.task import TaskStatus, TriggerType
+from app.services.message_engine import message_engine
+from app.services.system_setting_service import SystemSettingService
 from app.services.system_update_service import system_update_service
 from app.services.task_set_schedule import parse_iso_datetime
-from app.services.template_renderer import get_app_timezone
+from app.services.telethon_client import telethon_manager
+from app.services.template_renderer import get_app_timezone, set_runtime_app_timezone
+from app.utils.logger import configure_logging
 from app.workers.playbook_executor import playbook_executor
 from app.workers.rate_limiter import rate_limiter
 from app.workers.scheduler import (
     _is_task_schedulable,
     add_playbook_job,
     add_task_job,
+    scheduler,
     shutdown_scheduler,
     start_scheduler,
 )
@@ -103,10 +112,37 @@ async def _load_active_playbooks():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info(f"{settings.APP_NAME} starting...")
-    if not settings.SKIP_STARTUP_DB_PREPARE:
+    current_settings = get_settings()
+    if not current_settings.SKIP_STARTUP_DB_PREPARE:
         await prepare_database()
+    # CR-01：无论 SKIP_STARTUP_DB_PREPARE 真假，应用进程启动前强制校验并加载运行时高敏密钥
+    ensure_runtime_secrets_ready()
+
+    # 从 DB 预热应用展示/时区与日志策略，并在启动调度器前注入 DB 时区
+    app_name_display = current_settings.APP_NAME
+    try:
+        async with async_session_factory() as db:
+            app_cfg = await SystemSettingService.get_app_general_settings(db)
+            log_cfg = await SystemSettingService.get_logging_settings(db)
+        app_name_display = app_cfg.app_name
+        set_runtime_app_timezone(app_cfg.app_timezone)
+        configure_logging(level=log_cfg.log_level, retention_days=log_cfg.log_retention_days)
+    except Exception as exc:
+        configure_logging(
+            level=current_settings.LOG_LEVEL,
+            retention_days=current_settings.LOG_RETENTION_DAYS,
+        )
+        logger.warning(f"Failed to preload app/logging settings from DB, using defaults: {exc}")
+
+    scheduler.configure(timezone=get_app_timezone())
+    logger.info(f"{app_name_display} starting (timezone={get_app_timezone()})...")
+
     rate_limiter.set_db_factory(async_session_factory)
+    telethon_manager.set_db_factory(async_session_factory)
+    task_executor.set_db_factory(async_session_factory)
+    playbook_executor.set_db_factory(async_session_factory)
+    message_engine.set_db_factory(async_session_factory)
+
     # CR-12：先于 worker 与 scheduler 启动核查宿主机更新器状态，区分新容器就绪与旧容器未知阻断
     await system_update_service.reconcile_startup_maintenance()
     task_executor.start_worker()
@@ -121,7 +157,7 @@ async def lifespan(app: FastAPI):
     await task_executor.stop_worker()
     await redis.close()
     await engine.dispose()
-    logger.info(f"{settings.APP_NAME} shut down")
+    logger.info(f"{app_name_display} shut down")
 
 
 app = FastAPI(
@@ -129,6 +165,92 @@ app = FastAPI(
     debug=settings.DEBUG,
     lifespan=lifespan,
 )
+
+_SENSITIVE_VALIDATION_FIELDS = frozenset(
+    {"telegram_api_hash", "password", "secret_key", "session_encrypt_key"}
+)
+_SENSITIVE_VALIDATION_PATH_PREFIXES = (
+    "/api/system-settings/app-general",
+    "/api/auth/",
+    "/api/admin-users",
+)
+
+
+def _is_sensitive_validation_path(path: str) -> bool:
+    return any(path.startswith(prefix) for prefix in _SENSITIVE_VALIDATION_PATH_PREFIXES)
+
+
+def _redact_sensitive_payload(value: Any) -> Any:
+    """递归脱敏嵌套对象与数组中的敏感键名，防止任何深层结构回显明文。"""
+    if isinstance(value, dict):
+        return {
+            k: (
+                "***REDACTED***"
+                if str(k).lower() in _SENSITIVE_VALIDATION_FIELDS
+                else _redact_sensitive_payload(v)
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_sensitive_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_sensitive_payload(item) for item in value]
+    return value
+
+
+def _sanitize_validation_errors(
+    errors: list[dict[str, Any]], *, path: str = ""
+) -> list[dict[str, Any]]:
+    """
+    CR-04 & CR-CODE-02：
+    - 敏感端点（含 app-general/auth/admin-users）：仅按安全白名单保留 type/loc/msg，
+      彻底移除原始 input 与 ctx，杜绝数组/嵌套/非 JSON body 级 422 泄露敏感明文；
+    - 其他端点：递归脱敏嵌套 dict/list 中的敏感键，保持原有 422 契约兼容。
+    """
+    strict_redaction = _is_sensitive_validation_path(path)
+    sanitized: list[dict[str, Any]] = []
+    for err in errors:
+        if strict_redaction:
+            err_type = str(err.get("type") or "validation_error")
+            raw_msg = str(err.get("msg") or "请求参数校验失败")
+            safe_msg = (
+                "请求体 JSON 格式错误或结构非法"
+                if err_type == "json_invalid"
+                else raw_msg
+            )
+            sanitized.append(
+                {
+                    "type": err_type,
+                    "loc": list(err.get("loc") or ()),
+                    "msg": safe_msg,
+                }
+            )
+            continue
+
+        item = dict(err)
+        loc = item.get("loc") or ()
+        loc_names = {str(part).lower() for part in loc}
+        if loc_names & _SENSITIVE_VALIDATION_FIELDS:
+            item.pop("input", None)
+            item.pop("ctx", None)
+        elif "input" in item:
+            item["input"] = _redact_sensitive_payload(item["input"])
+        sanitized.append(item)
+    return sanitized
+
+
+@app.exception_handler(RequestValidationError)
+async def _request_validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": jsonable_encoder(
+                _sanitize_validation_errors(list(exc.errors()), path=request.url.path)
+            )
+        },
+    )
 
 cors_origins = settings.cors_origins_list
 app.add_middleware(

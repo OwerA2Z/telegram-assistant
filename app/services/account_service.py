@@ -13,8 +13,13 @@ from app.models.task_set import TaskSet
 from app.models.task_set_account import TaskSetAccount
 from app.models.task_set_account_override import TaskSetAccountOverride
 from app.models.task_set_item import TaskSetItem
+from app.core.secrets_manager import SecretKeyMismatchError
 from app.services.account_lock_service import lock_db_rows_in_order, three_level_serial_guard
-from app.services.session_store import encrypt_secret, is_encrypted_secret
+from app.services.session_store import (
+    encrypt_secret,
+    is_encrypted_secret,
+    looks_like_fernet_token,
+)
 from app.services.task_set_schedule import parse_iso_datetime
 from app.services.telethon_client import telethon_manager
 from app.services.template_renderer import get_app_timezone
@@ -39,12 +44,16 @@ class AccountService:
 
     @staticmethod
     async def encrypt_existing_secrets(db: AsyncSession) -> None:
-        """将历史或发布窗口写入的明文兼容字段收口为密文。"""
+        """将历史或发布窗口写入的明文兼容字段收口为密文；严禁对不可解密的 Fernet 形态密文执行二次加密。"""
         result = await db.execute(select(Account))
         for account in result.scalars():
-            # 无法被当前密钥解密的值视为旧明文；已加密数据保持不变，保证多次启动幂等。
-            if account.api_hash and not is_encrypted_secret(account.api_hash):
-                account.api_hash = encrypt_secret(account.api_hash)
+            if not account.api_hash or is_encrypted_secret(account.api_hash):
+                continue
+            if looks_like_fernet_token(account.api_hash):
+                raise SecretKeyMismatchError(
+                    f"账号 {account.id} 的 api_hash 为 Fernet 密文但无法用当前密钥解密，已拒绝二次加密并停止迁移。"
+                )
+            account.api_hash = encrypt_secret(account.api_hash)
         await db.flush()
 
     @staticmethod

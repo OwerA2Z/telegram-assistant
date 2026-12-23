@@ -62,6 +62,7 @@ export function AdminUsers() {
       updateAdminUserPassword(id, password),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["admin-users"] });
+      qc.invalidateQueries({ queryKey: ["auth", "me"] });
       setPasswordOpen(false);
       setTargetUser(null);
       passwordForm.resetFields();

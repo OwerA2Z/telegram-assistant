@@ -858,7 +858,7 @@ export function Playbooks() {
           !isStaticUnknownOnlyTaskSet(runModalRecord, runModalCapacity))
     );
     if (needForce && !forceIgnoreRateLimit) {
-      message.warning("请先勾选确认强制放行限流预检，或调整 .env 限流阈值后重试");
+      message.warning("请先勾选确认强制放行限流预检，或前往「系统设置 → 限流与队列」调整限流阈值后重试");
       return;
     }
     let overrideVars: Record<string, unknown> | undefined;

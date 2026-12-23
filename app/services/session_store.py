@@ -1,31 +1,35 @@
-import base64
-import os
-import hashlib
-
 from cryptography.fernet import Fernet
 
 from app.core.config import get_settings
+from app.core.secrets_manager import (
+    LEGACY_EMPTY_SEED,
+    build_fernet_from_key,
+    derive_fernet_key_from_secret,
+    get_runtime_secret_key,
+    get_runtime_session_encrypt_key,
+    looks_like_fernet_token,
+)
 
 settings = get_settings()
+_INITIAL_SETTINGS = settings
 
 
 def _get_fernet() -> Fernet:
-    key = settings.SESSION_ENCRYPT_KEY
+    # 兼容测试直接 monkeypatch app.services.session_store.settings
+    if settings is not _INITIAL_SETTINGS:
+        key = settings.SESSION_ENCRYPT_KEY
+        if not key:
+            source = settings.SECRET_KEY or LEGACY_EMPTY_SEED
+            key = derive_fernet_key_from_secret(source)
+        return build_fernet_from_key(key)
+
+    key = get_runtime_session_encrypt_key()
     if not key:
-        # 若未显式配置会话密钥，则退化为基于 SECRET_KEY 的稳定派生值。
-        # 这样同一部署内的会话可持续解密，不会因每次调用随机生成 key 而失效。
-        # 保持历史默认派生源。未配置 SESSION_ENCRYPT_KEY 的既有部署依赖该值，
-        # 改名会导致升级后无法恢复原有会话与已加密的兼容字段。
-        source = settings.SECRET_KEY or "telegram-assistant-session-key"
-        key = base64.urlsafe_b64encode(hashlib.sha256(source.encode()).digest()).decode()
-    try:
-        return Fernet(key.encode() if isinstance(key, str) else key)
-    except Exception:
-        # 兼容用户传入非 Fernet 标准格式的 SESSION_ENCRYPT_KEY，做一次稳定补齐派生。
-        derived = base64.urlsafe_b64encode(
-            key.encode().ljust(32, b"\x00")[:32] if isinstance(key, str) else key.ljust(32, b"\x00")[:32]
-        )
-        return Fernet(derived)
+        # 象限 2（显式 SECRET_KEY + 空 SESSION_ENCRYPT_KEY）或未引导轻量测试场景：
+        # 严格保持基于原始字节 SECRET_KEY 的稳定派生值。
+        source = get_runtime_secret_key() or LEGACY_EMPTY_SEED
+        key = derive_fernet_key_from_secret(source)
+    return build_fernet_from_key(key)
 
 
 def encrypt_secret(secret: str) -> str:

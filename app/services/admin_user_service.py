@@ -4,11 +4,24 @@ from typing import Optional
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.passwords import hash_password, verify_password
 from app.models.admin_user import AdminUser
 
+DEFAULT_ADMIN_USERNAME = "admin"
+DEFAULT_ADMIN_PASSWORD = "admin123"
+
 
 class AdminUserService:
+    @staticmethod
+    def is_using_default_password(user: Optional[AdminUser]) -> bool:
+        """仅当默认管理员账号仍使用内置弱密码 admin123 时返回 True。"""
+        if user is None:
+            return False
+        configured_admin = (get_settings().ADMIN_USERNAME or DEFAULT_ADMIN_USERNAME).strip()
+        if user.username not in {DEFAULT_ADMIN_USERNAME, configured_admin}:
+            return False
+        return verify_password(DEFAULT_ADMIN_PASSWORD, user.password_hash)
     @staticmethod
     async def get_all(
         db: AsyncSession,

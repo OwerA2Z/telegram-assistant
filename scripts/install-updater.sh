@@ -11,7 +11,9 @@ TEMPLATE="${REPO_DIR}/scripts/telegram-updater.service.template"
 TARGET_UNIT="/etc/systemd/system/${SERVICE_NAME}"
 
 if [[ ! -f "${REPO_DIR}/.env" ]]; then
-  echo "ERROR: 未找到 ${REPO_DIR}/.env，请先复制 .env.example 并配置 SYSTEM_UPDATE_TOKEN / SYSTEM_UPDATE_ENABLED=true" >&2
+  echo "ERROR: 未找到 ${REPO_DIR}/.env。" >&2
+  echo "提示：应用本身默认支持无 .env 开箱启动，仅主动启用宿主机在线更新器时需要在项目根目录创建最小 .env" >&2
+  echo "（至少包含 SYSTEM_UPDATE_ENABLED=true 与 24 位以上随机 SYSTEM_UPDATE_TOKEN；请勿将该文件放入 ./.updater/ 目录）。" >&2
   exit 1
 fi
 

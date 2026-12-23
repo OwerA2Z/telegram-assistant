@@ -31,10 +31,15 @@ from app.services.account_lock_service import AccountLockService, three_level_se
 from app.services.account_selector_service import AccountSelectorService, TaskSetSelectorError
 from app.services.account_service import AccountService
 from app.services.maintenance_state import AdmissionHandle, MaintenanceBlockedError, maintenance_gate
-from app.services.message_engine import InteractiveResult, message_engine
+from app.services.message_engine import (
+    InteractiveResult,
+    bind_message_engine_db_factory,
+    message_engine,
+)
 from app.services.message_log_service import MessageLogService
 from app.services.system_setting_service import SystemSettingService
 from app.services.task_queue_service import TaskQueueService
+from app.services.telethon_client import bind_telethon_db_factory
 from app.services.template_renderer import (
     TemplateRenderError,
     parse_json_dict,
@@ -256,6 +261,50 @@ class PlaybookExecutor:
         self._cancel_events: dict[int, asyncio.Event] = {}
         self._stopping = False
         self._stop_event = asyncio.Event()
+        self._db_factory: Any = None
+        # CR-03：记录本进程当前在途剧本运行绑定的 running_lease_seconds，防止缩租误杀在途运行
+        self._inflight_run_leases: dict[int, int] = {}
+
+    def set_db_factory(self, db_factory: Any) -> None:
+        self._db_factory = db_factory
+
+    def _get_db_factory(self, db_factory: Any = None) -> Any:
+        if db_factory is not None:
+            return db_factory
+        if self._db_factory is not None:
+            return self._db_factory
+        from app.db.session import async_session_factory
+
+        return async_session_factory
+
+    async def _resolve_playbook_engine_config(self, db_factory: Any = None) -> dict[str, Any]:
+        effective_factory = db_factory if db_factory is not None else self._db_factory
+        overrides = (
+            await SystemSettingService.get_cached_playbook_engine_overrides(effective_factory)
+            if effective_factory is not None
+            else {}
+        )
+        hb = overrides.get(
+            "playbook_heartbeat_interval_seconds", settings.PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS
+        )
+        lease = overrides.get(
+            "playbook_running_lease_seconds", settings.PLAYBOOK_RUNNING_LEASE_SECONDS
+        )
+        if overrides:
+            lease = max(int(lease), int(hb) * 3)
+        return {
+            "playbook_poll_interval_seconds": overrides.get(
+                "playbook_poll_interval_seconds", settings.PLAYBOOK_POLL_INTERVAL_SECONDS
+            ),
+            "playbook_heartbeat_interval_seconds": hb,
+            "playbook_running_lease_seconds": lease,
+            "playbook_drain_timeout_seconds": overrides.get(
+                "playbook_drain_timeout_seconds", settings.PLAYBOOK_DRAIN_TIMEOUT_SECONDS
+            ),
+            "regex_test_timeout_seconds": overrides.get(
+                "regex_test_timeout_seconds", settings.REGEX_TEST_TIMEOUT_SECONDS
+            ),
+        }
 
     def _now_wall(self) -> datetime:
         """可注入 UTC 挂钟时钟（用于 CR-05 公告 msg.date 迟读扣减）。"""
@@ -321,39 +370,54 @@ class PlaybookExecutor:
         logger.info("Playbook executor worker stopped")
 
     async def _maintenance_loop(self) -> None:
-        from app.db.session import async_session_factory
-
+        db_factory = self._get_db_factory()
         try:
-            await self.recover_stale_runs_and_locks(async_session_factory)
+            await self.recover_stale_runs_and_locks(db_factory)
         except Exception as exc:
             logger.exception(f"Initial playbook recovery error: {exc}")
 
         while not self._stopping:
+            poll_interval = float(settings.PLAYBOOK_POLL_INTERVAL_SECONDS)
             try:
+                cfg = await self._resolve_playbook_engine_config(db_factory)
+                poll_interval = float(cfg["playbook_poll_interval_seconds"])
                 await self._interruptible_sleep(
-                    max(settings.PLAYBOOK_POLL_INTERVAL_SECONDS * 5, 5.0),
+                    max(poll_interval * 5, 5.0),
                     self._stop_event,
                 )
                 if self._stopping:
                     break
-                await self.recover_stale_runs_and_locks(async_session_factory)
+                await self.recover_stale_runs_and_locks(db_factory)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.exception(f"Playbook maintenance loop error: {exc}")
 
     @staticmethod
-    async def recover_stale_runs_and_locks(
+    async def _recover_stale_runs_and_locks_core(
         db_factory,
         *,
         lease_seconds: Optional[int] = None,
+        inflight_leases: Optional[dict[int, int]] = None,
     ) -> dict[str, int]:
         """回收心跳超时的僵死 PlaybookRun 为 failed，同步收口在途 RUNNING 步骤（CR-C04），并清理关联及过期孤儿锁。"""
-        lease = (
-            lease_seconds
-            if lease_seconds is not None
-            else settings.PLAYBOOK_RUNNING_LEASE_SECONDS
-        )
+        if lease_seconds is not None:
+            lease = int(lease_seconds)
+        else:
+            overrides = await SystemSettingService.get_cached_playbook_engine_overrides(db_factory)
+            hb = overrides.get(
+                "playbook_heartbeat_interval_seconds", settings.PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS
+            )
+            latest_lease = int(
+                overrides.get(
+                    "playbook_running_lease_seconds", settings.PLAYBOOK_RUNNING_LEASE_SECONDS
+                )
+            )
+            if overrides:
+                latest_lease = max(latest_lease, int(hb) * 3)
+            # CR-03：僵死回收使用 max(新配置租期, 在途运行最大租期)，防止缩租误杀旧在途运行
+            extra_leases = list(inflight_leases.values()) if inflight_leases else []
+            lease = max([latest_lease, *extra_leases])
         now = datetime.now(timezone.utc)
         cutoff = now - timedelta(seconds=lease)
 
@@ -424,6 +488,29 @@ class PlaybookExecutor:
                 f"released_locks={released_locks}"
             )
         return {"recovered_runs": recovered_runs, "released_locks": released_locks}
+
+    class _RecoverStaleDescriptor:
+        """同时兼容 PlaybookExecutor.recover_stale_runs_and_locks(db_factory) 类调用与实例调用（自动启用在途租期上限保护）。"""
+
+        def __get__(self, instance, owner=None):
+            if instance is None:
+                async def _cls_call(db_factory, *, lease_seconds: Optional[int] = None):
+                    return await owner._recover_stale_runs_and_locks_core(
+                        db_factory,
+                        lease_seconds=lease_seconds,
+                        inflight_leases=None,
+                    )
+                return _cls_call
+
+            async def _inst_call(db_factory, *, lease_seconds: Optional[int] = None):
+                return await instance._recover_stale_runs_and_locks_core(
+                    db_factory,
+                    lease_seconds=lease_seconds,
+                    inflight_leases=instance._inflight_run_leases,
+                )
+            return _inst_call
+
+    recover_stale_runs_and_locks = _RecoverStaleDescriptor()
 
     @staticmethod
     def _build_snapshot(pb: Playbook, override_vars: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -761,8 +848,21 @@ class PlaybookExecutor:
         stop_event: asyncio.Event,
         abort_event: asyncio.Event,
         db_factory,
+        *,
+        heartbeat_interval: Optional[float] = None,
     ) -> None:
-        interval = max(float(settings.PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS), 1.0)
+        raw_interval = (
+            heartbeat_interval
+            if heartbeat_interval is not None
+            else settings.PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS
+        )
+        interval = max(float(raw_interval), 0.05)
+        # CR-CODE-01：独占锁模式下按本次 max_lock_ttl 夹紧续期间隔（<= lock_ttl / 3），
+        # 防止高全局心跳（如 30s）遇到短锁 TTL（如 30s）在首次续锁前即过期。
+        if exclusive_lock and lock_token and lock_ttl > 0:
+            interval = min(interval, max(float(lock_ttl) / 3.0, 0.05))
+        expected_lock_count = len({int(aid) for aid in account_ids if aid is not None})
+
         while True:
             completed = await self._interruptible_sleep(interval, stop_event, abort_event)
             if not completed or stop_event.is_set() or abort_event.is_set():
@@ -787,9 +887,16 @@ class PlaybookExecutor:
                             logger.warning(f"PlaybookRun {run_id}: exclusive lock lost in heartbeat")
                             abort_event.set()
                             return
-                        await AccountLockService.renew_locks_by_token(
+                        renewed_rows = await AccountLockService.renew_locks_by_token(
                             db, lock_token, lock_ttl
                         )
+                        if renewed_rows < expected_lock_count:
+                            logger.warning(
+                                f"PlaybookRun {run_id}: exclusive lock renew partial/lost "
+                                f"({renewed_rows}/{expected_lock_count})"
+                            )
+                            abort_event.set()
+                            return
             except Exception as exc:
                 logger.exception(f"PlaybookRun {run_id} heartbeat error: {exc}")
                 abort_event.set()
@@ -850,6 +957,13 @@ class PlaybookExecutor:
         heartbeat_task: Optional[asyncio.Task] = None
         lock_token: Optional[str] = None
         all_account_ids: list[int] = []
+
+        # CR-03：启动时捕获本次运行的不可变租期/心跳快照并登记在途保护
+        run_cfg = await self._resolve_playbook_engine_config(db_factory)
+        run_heartbeat_interval = float(run_cfg["playbook_heartbeat_interval_seconds"])
+        run_lease_seconds = int(run_cfg["playbook_running_lease_seconds"])
+        run_drain_timeout = float(run_cfg["playbook_drain_timeout_seconds"])
+        self._inflight_run_leases[run_id] = run_lease_seconds
 
         try:
             # 短事务 1：只读读取快照、校验群组与解析角色（不在同一未加条件事务里直接覆写并发 cancel）
@@ -1025,6 +1139,22 @@ class PlaybookExecutor:
                 if not bound or cancel_event.is_set() or self._stop_event.is_set():
                     return
 
+                # CR-CODE-01：锁绑定后立即启动心跳与锁续期保活，避免长排空等待跨过租期或短锁 TTL 被误判僵死
+                heartbeat_task = asyncio.create_task(
+                    self._heartbeat_run(
+                        run_id=run_id,
+                        execution_token=execution_token,
+                        lock_token=lock_token,
+                        lock_ttl=max_lock_ttl,
+                        exclusive_lock=exclusive_lock,
+                        account_ids=all_account_ids,
+                        stop_event=heartbeat_stop,
+                        abort_event=abort_event,
+                        db_factory=db_factory,
+                        heartbeat_interval=run_heartbeat_interval,
+                    )
+                )
+
                 if cancel_conflict_queued:
                     async with db_factory() as db:
                         await TaskQueueService.cancel_pending_conflict_for_accounts(
@@ -1035,15 +1165,24 @@ class PlaybookExecutor:
                     db_factory,
                     all_account_ids,
                     lock_token,
-                    timeout_seconds=settings.PLAYBOOK_DRAIN_TIMEOUT_SECONDS,
+                    timeout_seconds=run_drain_timeout,
                     poll_interval=0.1,
-                    check_cancelled=lambda: cancel_event.is_set() or self._stop_event.is_set(),
+                    check_cancelled=lambda: (
+                        cancel_event.is_set()
+                        or abort_event.is_set()
+                        or self._stop_event.is_set()
+                    ),
                 )
                 if not drained:
                     final_status = (
                         PlaybookRunStatus.CANCELLED
                         if cancel_event.is_set()
                         else PlaybookRunStatus.FAILED
+                    )
+                    effective_err = (
+                        "排空等待期间互斥锁或运行租约丢失，剧本已中止"
+                        if abort_event.is_set() and not cancel_event.is_set()
+                        else drain_err
                     )
                     await self._conditional_update_run(
                         db_factory,
@@ -1052,25 +1191,27 @@ class PlaybookExecutor:
                         values={
                             "status": final_status,
                             "completed_at": datetime.now(timezone.utc),
-                            "error_message": drain_err,
+                            "error_message": effective_err,
                         },
                     )
                     return
 
-            # 3. 启动后台心跳协程
-            heartbeat_task = asyncio.create_task(
-                self._heartbeat_run(
-                    run_id=run_id,
-                    execution_token=execution_token,
-                    lock_token=lock_token,
-                    lock_ttl=max_lock_ttl,
-                    exclusive_lock=exclusive_lock,
-                    account_ids=all_account_ids,
-                    stop_event=heartbeat_stop,
-                    abort_event=abort_event,
-                    db_factory=db_factory,
+            # 3. 非独占模式下启动后台心跳协程（独占模式已于锁绑定后提前启动）
+            if heartbeat_task is None:
+                heartbeat_task = asyncio.create_task(
+                    self._heartbeat_run(
+                        run_id=run_id,
+                        execution_token=execution_token,
+                        lock_token=lock_token,
+                        lock_ttl=max_lock_ttl,
+                        exclusive_lock=exclusive_lock,
+                        account_ids=all_account_ids,
+                        stop_event=heartbeat_stop,
+                        abort_event=abort_event,
+                        db_factory=db_factory,
+                        heartbeat_interval=run_heartbeat_interval,
+                    )
                 )
-            )
 
             still_active = await self._conditional_update_run(
                 db_factory,
@@ -1110,27 +1251,28 @@ class PlaybookExecutor:
                 "executed_steps_count": 0,
             }
             main_steps: list[dict[str, Any]] = list(snapshot.get("steps") or [])
-            main_result = await self._run_step_list(
-                steps=main_steps,
-                phase="main",
-                run_id=run_id,
-                owner_user_id=owner_user_id,
-                execution_token=execution_token,
-                group=group,
-                resolved_roles=resolved_roles,
-                all_account_ids=all_account_ids,
-                context_vars=context_vars,
-                playbook_vars=playbook_vars,
-                run_state=run_state,
-                bot_identifier=bot_identifier,
-                hv_keywords=hv_keywords,
-                normalize_dot_prefix=normalize_dot_prefix,
-                exclusive_lock=exclusive_lock,
-                lock_token=lock_token,
-                cancel_event=cancel_event,
-                abort_event=abort_event,
-                db_factory=db_factory,
-            )
+            with bind_message_engine_db_factory(db_factory), bind_telethon_db_factory(db_factory):
+                main_result = await self._run_step_list(
+                    steps=main_steps,
+                    phase="main",
+                    run_id=run_id,
+                    owner_user_id=owner_user_id,
+                    execution_token=execution_token,
+                    group=group,
+                    resolved_roles=resolved_roles,
+                    all_account_ids=all_account_ids,
+                    context_vars=context_vars,
+                    playbook_vars=playbook_vars,
+                    run_state=run_state,
+                    bot_identifier=bot_identifier,
+                    hv_keywords=hv_keywords,
+                    normalize_dot_prefix=normalize_dot_prefix,
+                    exclusive_lock=exclusive_lock,
+                    lock_token=lock_token,
+                    cancel_event=cancel_event,
+                    abort_event=abort_event,
+                    db_factory=db_factory,
+                )
 
             outcome_status = main_result["status"]  # completed | failed | cancelled | human_paused | lock_lost
             outcome_error = main_result.get("error")
@@ -1154,27 +1296,28 @@ class PlaybookExecutor:
                     },
                 )
                 if cleaning_ok:
-                    cleanup_res = await self._run_step_list(
-                        steps=cleanup_steps,
-                        phase="cleanup",
-                        run_id=run_id,
-                        owner_user_id=owner_user_id,
-                        execution_token=execution_token,
-                        group=group,
-                        resolved_roles=resolved_roles,
-                        all_account_ids=all_account_ids,
-                        context_vars=context_vars,
-                        playbook_vars=playbook_vars,
-                        run_state=run_state,
-                        bot_identifier=bot_identifier,
-                        hv_keywords=hv_keywords,
-                        normalize_dot_prefix=normalize_dot_prefix,
-                        exclusive_lock=exclusive_lock,
-                        lock_token=lock_token,
-                        cancel_event=cancel_event,
-                        abort_event=abort_event,
-                        db_factory=db_factory,
-                    )
+                    with bind_message_engine_db_factory(db_factory), bind_telethon_db_factory(db_factory):
+                        cleanup_res = await self._run_step_list(
+                            steps=cleanup_steps,
+                            phase="cleanup",
+                            run_id=run_id,
+                            owner_user_id=owner_user_id,
+                            execution_token=execution_token,
+                            group=group,
+                            resolved_roles=resolved_roles,
+                            all_account_ids=all_account_ids,
+                            context_vars=context_vars,
+                            playbook_vars=playbook_vars,
+                            run_state=run_state,
+                            bot_identifier=bot_identifier,
+                            hv_keywords=hv_keywords,
+                            normalize_dot_prefix=normalize_dot_prefix,
+                            exclusive_lock=exclusive_lock,
+                            lock_token=lock_token,
+                            cancel_event=cancel_event,
+                            abort_event=abort_event,
+                            db_factory=db_factory,
+                        )
                     if cleanup_res["status"] == "human_paused":
                         outcome_status = "human_paused"
                         outcome_error = cleanup_res.get("error") or outcome_error
@@ -1235,6 +1378,7 @@ class PlaybookExecutor:
             except Exception:
                 pass
         finally:
+            self._inflight_run_leases.pop(run_id, None)
             heartbeat_stop.set()
             if heartbeat_task:
                 heartbeat_task.cancel()

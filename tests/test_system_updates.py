@@ -1765,3 +1765,190 @@ async def test_cr_c08_c10_playbook_queue_close_gate_timeout_cancel_and_generatio
         await client.aclose()
         app.dependency_overrides.clear()
         await engine.dispose()
+
+
+def test_ac01_ac02_envless_compose_and_host_updater_dual_live_build_pipeline(tmp_path: Path):
+    """
+    AC01 / AC02 / CR-05：
+    1. 校验无 .env 生产与本地 Compose 解析分开断言（挂载、端口、非空默认值、合法可选空高敏项）；
+    2. 校验临时副本存在 .env 时覆盖解析生效；
+    3. 结合真实生产 Compose 文件，验证 HostUpdaterEngine 在「无 .env 活目录」与「有 .env 活目录」两种场景下
+       向「无 .env 目标 worktree」执行挂载隔离复核、双镜像（app/web）构建命令参数校验及坏挂载/构建失败零切换。
+    """
+    import shutil
+    import subprocess
+
+    # 1. 准备无 .env 的隔离 Compose 副本，并剥离测试 fixture 注入的环境变量模拟纯净宿主机
+    clean_env = {k: v for k, v in os.environ.items() if k != "SECRETS_FILE_PATH"}
+    envless_dir = tmp_path / "envless_compose"
+    envless_dir.mkdir()
+    for fname in ("docker-compose.yml", "docker-compose.prod.yml", "docker-compose.override.yml"):
+        shutil.copy2(REPO_ROOT / fname, envless_dir / fname)
+
+    # 生产解析（无 .env）
+    prod_res = subprocess.run(
+        ["docker", "compose", "-f", "docker-compose.yml", "-f", "docker-compose.prod.yml", "config", "--format", "json"],
+        cwd=str(envless_dir),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert prod_res.returncode == 0, f"prod compose config failed: {prod_res.stderr}"
+    prod_cfg = json.loads(prod_res.stdout)
+    prod_app = prod_cfg["services"]["app"]
+    assert not prod_app.get("env_file")
+    prod_targets = {v["target"] for v in prod_app.get("volumes", [])}
+    assert prod_targets == {"/app/sessions", "/var/run/telegram-updater"}
+    assert not prod_cfg["services"]["postgres"].get("ports")
+    assert not prod_cfg["services"]["redis"].get("ports")
+
+    prod_env = prod_app.get("environment", {})
+    assert prod_env["SECRETS_FILE_PATH"] == "/app/sessions/.secrets.json"
+    assert prod_env["DATABASE_URL"].startswith("postgresql+asyncpg://")
+    assert prod_env["REDIS_URL"].startswith("redis://")
+    assert prod_env["QUEUE_MAX_CONCURRENCY"] == "20"
+    assert prod_env["SYSTEM_UPDATE_ENABLED"] == "false"
+    # 高敏可选留空项允许为空串
+    for optional_empty_key in (
+        "SECRET_KEY",
+        "SESSION_ENCRYPT_KEY",
+        "TELEGRAM_API_HASH",
+        "SYSTEM_UPDATE_TOKEN",
+        "SYSTEM_UPDATE_ALLOWED_USERS",
+        "SYSTEM_UPDATE_URL",
+    ):
+        assert optional_empty_key in prod_env
+
+    # 本地开发解析（无 .env，自动合并 override）
+    dev_res = subprocess.run(
+        ["docker", "compose", "config", "--format", "json"],
+        cwd=str(envless_dir),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dev_res.returncode == 0, f"dev compose config failed: {dev_res.stderr}"
+    dev_cfg = json.loads(dev_res.stdout)
+    dev_app = dev_cfg["services"]["app"]
+    assert not dev_app.get("env_file")
+    dev_targets = {v["target"] for v in dev_app.get("volumes", [])}
+    assert {"/app/sessions", "/var/run/telegram-updater", "/app/app", "/app/alembic"}.issubset(dev_targets)
+    pg_ports = {str(p.get("published")) for p in dev_cfg["services"]["postgres"].get("ports", [])}
+    rd_ports = {str(p.get("published")) for p in dev_cfg["services"]["redis"].get("ports", [])}
+    assert "15432" in pg_ports and "16379" in rd_ports
+
+    # 2. 有 .env 临时副本覆盖解析
+    (envless_dir / ".env").write_text(
+        "APP_NAME=CustomEnvApp\nQUEUE_MAX_CONCURRENCY=42\nPOSTGRES_DB=custom_db\n",
+        encoding="utf-8",
+    )
+    override_res = subprocess.run(
+        ["docker", "compose", "-f", "docker-compose.yml", "-f", "docker-compose.prod.yml", "config", "--format", "json"],
+        cwd=str(envless_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert override_res.returncode == 0
+    override_cfg = json.loads(override_res.stdout)
+    assert override_cfg["services"]["app"]["environment"]["APP_NAME"] == "CustomEnvApp"
+    assert override_cfg["services"]["app"]["environment"]["QUEUE_MAX_CONCURRENCY"] == "42"
+    assert override_cfg["services"]["postgres"]["environment"]["POSTGRES_DB"] == "custom_db"
+
+    # 3. HostUpdaterEngine 双活目录（无 .env / 有 .env）→ 无 .env 目标 worktree 挂载复核 + 双镜像构建验证
+    for has_live_env in (False, True):
+        case_root = tmp_path / f"updater_live_env_{has_live_env}"
+        case_root.mkdir()
+        work, bare, sha1, sha2 = _init_git_repo_pair(case_root)
+        _git_cmd(work, "fetch", "origin", "main")
+        _git_cmd(work, "reset", "--hard", sha2)
+        # 将当前真实生产 Compose / Dockerfile / .dockerignore 提交到 v3，使目标 worktree 真实无 .env
+        for rel in (
+            "docker-compose.yml",
+            "docker-compose.prod.yml",
+            "docker-compose.override.yml",
+            "Dockerfile",
+            ".dockerignore",
+        ):
+            shutil.copy2(REPO_ROOT / rel, work / rel)
+        (work / "web").mkdir(exist_ok=True)
+        for rel in ("web/Dockerfile", "web/.dockerignore"):
+            shutil.copy2(REPO_ROOT / rel, work / rel)
+        _git_cmd(work, "add", ".")
+        _git_cmd(work, "commit", "-m", "sync real compose files")
+        _git_cmd(work, "push", "origin", "main")
+        sha_base = _git_cmd(work, "rev-parse", "HEAD")
+
+        # 推进远端到目标 sha_target，活目录停在 sha_base
+        (work / "app.txt").write_text("v3-real-compose\n", encoding="utf-8")
+        _git_cmd(work, "add", "app.txt")
+        _git_cmd(work, "commit", "-m", "v3")
+        _git_cmd(work, "push", "origin", "main")
+        sha_target = _git_cmd(work, "rev-parse", "HEAD")
+        _git_cmd(work, "reset", "--hard", sha_base)
+
+        if has_live_env:
+            (work / ".env").write_text("APP_NAME=LiveCustom\n", encoding="utf-8")
+        else:
+            assert not (work / ".env").exists()
+
+        (work / ".updater").mkdir(exist_ok=True)
+        build_cmds: list[list[str]] = []
+        compose_config_cwds: list[Path] = []
+        target_worktree_had_env: list[bool] = []
+
+        def _runner(args, cwd=None, timeout=60):
+            if args[0] == "git":
+                return host_updater.default_cmd_runner(args, cwd=cwd, timeout=timeout)
+            if args[:2] == ["docker", "compose"] and "config" in args:
+                # 真实调用宿主机 docker compose config 验证无 .env 目标 worktree 与活目录！
+                compose_config_cwds.append(Path(cwd))
+                return host_updater.default_cmd_runner(args, cwd=cwd, timeout=timeout)
+            if args[:2] == ["docker", "inspect"]:
+                return CmdResult(
+                    0,
+                    json.dumps([{"Mounts": [{"Destination": "/app/sessions"}, {"Destination": "/var/run/telegram-updater"}]}]),
+                    "",
+                )
+            if args[:2] == ["docker", "build"]:
+                build_cmds.append(list(args))
+                wt_ctx = Path(args[-1])
+                target_worktree_had_env.append((wt_ctx / ".env").exists())
+                # 模拟 web 镜像构建失败以校验双镜像命令都生成且失败后活目录零切换
+                if "web" in str(args[args.index("-t") + 1]):
+                    return CmdResult(1, "", "simulated web build error")
+                return CmdResult(0, "ok", "")
+            if args[:2] == ["docker", "rmi"]:
+                return CmdResult(0, "removed", "")
+            return CmdResult(0, "", "")
+
+        eng = HostUpdaterEngine(
+            repo_dir=work,
+            branch="main",
+            token="updater_test_token_1234567890abcdef",
+            state_file=work / ".updater" / "state.json",
+            lock_file=work / ".updater" / "updater.lock",
+            cmd_runner=_runner,
+        )
+        ok_live, live_err = eng.check_mount_isolation()
+        assert ok_live is True, f"live mount check failed (has_live_env={has_live_env}): {live_err}"
+
+        job = eng.start_apply(
+            job_id=f"upd_dual_{has_live_env}",
+            expected_target_sha=sha_target,
+            triggered_by="admin",
+            run_sync=True,
+        )
+        assert job["status"] == "failed" and job["failed_stage"] == "building"
+        # 确认真实对活目录和无 .env 目标 worktree 都跑了 docker compose config
+        assert len(compose_config_cwds) >= 2
+        # 确认生成了 app 与 web 两条 docker build 命令，且目标上下文无 .env
+        assert len(build_cmds) == 2
+        assert any("Dockerfile" in str(c) for c in build_cmds[0]) and "--build-arg" in build_cmds[0]
+        assert any("web/Dockerfile" in str(x) for x in build_cmds[1])
+        assert target_worktree_had_env == [False, False]
+        # 构建失败后活目录 HEAD 严格零切换
+        assert _git_cmd(work, "rev-parse", "HEAD") == sha_base
+

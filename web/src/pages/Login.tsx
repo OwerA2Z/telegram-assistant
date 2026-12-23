@@ -3,10 +3,12 @@ import { useNavigate } from "react-router-dom";
 import { Form, Input, Button, Card, message, Typography } from "antd";
 import { UserOutlined, LockOutlined } from "@ant-design/icons";
 import { useAuth } from "../contexts/AuthContext";
+import { useAppBranding } from "../hooks/useAppBranding";
 
 export function Login() {
   const [loading, setLoading] = useState(false);
   const { login } = useAuth();
+  const { appName } = useAppBranding();
   const navigate = useNavigate();
 
   const onFinish = async (vals: { username: string; password: string }) => {
@@ -34,7 +36,7 @@ export function Login() {
     >
       <Card style={{ width: 400 }}>
         <Typography.Title level={3} style={{ textAlign: "center", marginBottom: 32 }}>
-          凡人修仙助手
+          {appName}
         </Typography.Title>
         <Form layout="vertical" onFinish={onFinish} autoComplete="off">
           <Form.Item

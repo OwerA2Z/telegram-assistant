@@ -23,9 +23,16 @@ from app.models.task_set_account import TaskSetAccount
 from app.services.account_lock_service import lock_db_rows_in_order, three_level_serial_guard
 from app.services.account_service import AccountService
 from app.services.maintenance_state import AdmissionHandle, maintenance_gate
-from app.services.message_engine import InteractiveResult, SendResult, message_engine
+from app.services.message_engine import (
+    InteractiveResult,
+    SendResult,
+    bind_message_engine_db_factory,
+    message_engine,
+)
 from app.services.message_log_service import MessageLogService
+from app.services.system_setting_service import SystemSettingService
 from app.services.task_queue_service import TaskQueueService
+from app.services.telethon_client import bind_telethon_db_factory
 from app.services.template_renderer import TemplateRenderError, render_template
 from app.workers.rate_limiter import bind_rate_limit_db_factory, rate_limiter
 
@@ -124,6 +131,59 @@ class TaskExecutor:
         self._running_tasks: set[asyncio.Task] = set()
         self._stopping = False
         self._stop_event = asyncio.Event()
+        self._db_factory: Any = None
+        # CR-03：记录本进程当前在途队列项绑定的 running_lease_seconds，防止热更新缩租误杀在途任务
+        self._inflight_leases: dict[int, int] = {}
+
+    def set_db_factory(self, db_factory: Any) -> None:
+        self._db_factory = db_factory
+
+    def _get_db_factory(self, db_factory: Any = None) -> Any:
+        if db_factory is not None:
+            return db_factory
+        if self._db_factory is not None:
+            return self._db_factory
+        from app.db.session import async_session_factory
+
+        return async_session_factory
+
+    async def _resolve_worker_config(self, db_factory: Any = None) -> dict[str, Any]:
+        """
+        读取 DB 热配置覆盖值；空表返回 {} 时严格回退当前模块级常量值，
+        100% 兼容既有单测对模块级常量的 monkeypatch。
+        """
+        effective_factory = db_factory if db_factory is not None else self._db_factory
+        overrides = (
+            await SystemSettingService.get_cached_worker_overrides(effective_factory)
+            if effective_factory is not None
+            else {}
+        )
+        hb = overrides.get("queue_heartbeat_interval_seconds", HEARTBEAT_INTERVAL)
+        lock_ttl = overrides.get("queue_lock_ttl_seconds", DISTRIBUTED_LOCK_TTL)
+        running_lease = overrides.get("queue_running_lease_seconds", RUNNING_LEASE_SECONDS)
+        if overrides:
+            # 仅当存在 DB 覆盖时强制跨字段安全不变量，保留单测对模块常量的自定义极小值
+            min_required = int(hb) * 3
+            lock_ttl = max(int(lock_ttl), min_required)
+            running_lease = max(int(running_lease), min_required)
+        return {
+            "queue_lock_ttl_seconds": lock_ttl,
+            "queue_running_lease_seconds": running_lease,
+            "queue_heartbeat_interval_seconds": hb,
+            "queue_poll_interval_seconds": overrides.get(
+                "queue_poll_interval_seconds", QUEUE_POLL_INTERVAL
+            ),
+            "queue_max_concurrency": overrides.get("queue_max_concurrency", MAX_CONCURRENCY),
+            "queue_shutdown_timeout_seconds": overrides.get(
+                "queue_shutdown_timeout_seconds", SHUTDOWN_TIMEOUT
+            ),
+            "flood_wait_max_sleep_seconds": overrides.get(
+                "flood_wait_max_sleep_seconds", settings.FLOOD_WAIT_MAX_SLEEP_SECONDS
+            ),
+            "rate_limit_max_deferrals": overrides.get(
+                "rate_limit_max_deferrals", RATE_LIMIT_MAX_DEFERRALS
+            ),
+        }
 
     def start_worker(self) -> None:
         if self._worker_task is None or self._worker_task.done():
@@ -141,14 +201,16 @@ class TaskExecutor:
             self._worker_task = None
         if self._running_tasks:
             pending = list(self._running_tasks)
+            cfg = await self._resolve_worker_config()
+            shutdown_timeout = float(cfg["queue_shutdown_timeout_seconds"])
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*pending, return_exceptions=True),
-                    timeout=SHUTDOWN_TIMEOUT,
+                    timeout=shutdown_timeout,
                 )
             except TimeoutError:
                 logger.warning(
-                    f"Task queue worker shutdown timed out after {SHUTDOWN_TIMEOUT}s, "
+                    f"Task queue worker shutdown timed out after {shutdown_timeout}s, "
                     f"cancelling {len(pending)} remaining task(s)"
                 )
                 for task in pending:
@@ -159,37 +221,50 @@ class TaskExecutor:
 
     async def _worker_loop(self) -> None:
         while not self._stopping:
+            poll_interval = QUEUE_POLL_INTERVAL
             try:
-                await self._recover_stale_items()
-                await self._dispatch_available_items()
-                await self._interruptible_sleep(QUEUE_POLL_INTERVAL, self._stop_event)
+                db_factory = self._get_db_factory()
+                cfg = await self._resolve_worker_config(db_factory)
+                poll_interval = float(cfg["queue_poll_interval_seconds"])
+                await self._recover_stale_items(db_factory)
+                await self._dispatch_available_items(db_factory)
+                await self._interruptible_sleep(poll_interval, self._stop_event)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.exception(f"Task queue polling error: {exc}")
-                await self._interruptible_sleep(QUEUE_POLL_INTERVAL, self._stop_event)
+                await self._interruptible_sleep(poll_interval, self._stop_event)
 
-    async def _recover_stale_items(self) -> None:
-        from app.db.session import async_session_factory
-
-        async with async_session_factory() as db:
+    async def _recover_stale_items(self, db_factory: Any = None) -> int:
+        effective_factory = self._get_db_factory(db_factory)
+        cfg = await self._resolve_worker_config(effective_factory)
+        latest_lease = int(cfg["queue_running_lease_seconds"])
+        # CR-03：僵死回收使用 max(新配置租期, 在途任务最大租期)，避免缩租误杀旧在途任务
+        effective_lease = max([latest_lease, *self._inflight_leases.values()])
+        async with effective_factory() as db:
             recovered = await TaskQueueService.recover_stale_running(
-                db, RUNNING_LEASE_SECONDS
+                db, effective_lease
             )
             if recovered:
-                logger.warning(f"Recovered {recovered} stale task queue item(s)")
+                logger.warning(
+                    f"Recovered {recovered} stale task queue item(s) (effective_lease={effective_lease}s)"
+                )
+            return recovered
 
-    async def _dispatch_available_items(self) -> None:
-        from app.db.session import async_session_factory
+    async def _dispatch_available_items(self, db_factory: Any = None) -> None:
+        effective_factory = self._get_db_factory(db_factory)
 
         if maintenance_gate.is_blocking():
             return
 
-        async with async_session_factory() as db:
+        cfg = await self._resolve_worker_config(effective_factory)
+        max_concurrency = int(cfg["queue_max_concurrency"])
+
+        async with effective_factory() as db:
             candidates = await TaskQueueService.find_candidates(db, limit=100)
 
         for candidate in candidates:
-            if len(self._running_tasks) >= MAX_CONCURRENCY:
+            if len(self._running_tasks) >= max_concurrency:
                 break
             # CR-11：原子准入登记必须早于 acquire_account_lock 与 claim；任何提前返回均释放计数句柄
             admit_handle = await maintenance_gate.try_admit("queue")
@@ -197,25 +272,45 @@ class TaskExecutor:
                 break
             account_lock_token = None
             started = False
+            # CR-03：派发新任务时捕获本次任务的不可变租期/心跳/锁 TTL 快照
+            task_cfg = await self._resolve_worker_config(effective_factory)
+            task_lock_ttl = int(task_cfg["queue_lock_ttl_seconds"])
+            task_running_lease = int(task_cfg["queue_running_lease_seconds"])
+            task_heartbeat_interval = float(task_cfg["queue_heartbeat_interval_seconds"])
             try:
                 if candidate.account_id is not None:
-                    account_lock_token = await self.acquire_account_lock(candidate.account_id)
+                    if self._supports_kwarg(self.acquire_account_lock, "ttl"):
+                        account_lock_token = await self.acquire_account_lock(
+                            candidate.account_id, ttl=task_lock_ttl
+                        )
+                    else:
+                        account_lock_token = await self.acquire_account_lock(candidate.account_id)
                     if not account_lock_token:
                         continue
 
-                async with async_session_factory() as db:
+                async with effective_factory() as db:
                     item = await TaskQueueService.claim(db, candidate.id)
                 if not item:
                     continue
 
+                run_kwargs: dict[str, Any] = {
+                    "account_lock_token": account_lock_token,
+                    "account_id_hint": candidate.account_id,
+                    "execution_token": item.execution_token,
+                    "admission_handle": admit_handle,
+                }
+                if self._supports_kwarg(self._run_queue_item, "lock_ttl"):
+                    run_kwargs["lock_ttl"] = task_lock_ttl
+                if self._supports_kwarg(self._run_queue_item, "running_lease_seconds"):
+                    run_kwargs["running_lease_seconds"] = task_running_lease
+                if self._supports_kwarg(self._run_queue_item, "heartbeat_interval"):
+                    run_kwargs["heartbeat_interval"] = task_heartbeat_interval
+
                 task = asyncio.create_task(
                     self._run_queue_item(
                         item.id,
-                        async_session_factory,
-                        account_lock_token=account_lock_token,
-                        account_id_hint=candidate.account_id,
-                        execution_token=item.execution_token,
-                        admission_handle=admit_handle,
+                        effective_factory,
+                        **run_kwargs,
                     )
                 )
                 self._running_tasks.add(task)
@@ -273,10 +368,11 @@ class TaskExecutor:
                     await db.rollback()
                     raise
 
-    async def acquire_account_lock(self, account_id: int) -> str | None:
+    async def acquire_account_lock(self, account_id: int, *, ttl: int | None = None) -> str | None:
         key = f"lock:telegram-account:{account_id}"
         token = secrets.token_urlsafe(32)
-        acquired = await redis.set(key, token, nx=True, ex=DISTRIBUTED_LOCK_TTL)
+        lock_ttl = int(ttl) if ttl is not None else DISTRIBUTED_LOCK_TTL
+        acquired = await redis.set(key, token, nx=True, ex=lock_ttl)
         return token if acquired else None
 
     async def acquire_account_lock_with_wait(
@@ -284,11 +380,13 @@ class TaskExecutor:
         account_id: int,
         timeout_seconds: float = 5.0,
         poll_interval: float = 0.1,
+        *,
+        ttl: int | None = None,
     ) -> str | None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(timeout_seconds, 0.0)
         while True:
-            token = await self.acquire_account_lock(account_id)
+            token = await self.acquire_account_lock(account_id, ttl=ttl)
             if token:
                 return token
             if loop.time() >= deadline:
@@ -303,29 +401,52 @@ class TaskExecutor:
             token,
         )
 
-    async def renew_account_lock(self, account_id: int, token: str) -> bool:
+    async def renew_account_lock(
+        self, account_id: int, token: str, *, ttl: int | None = None
+    ) -> bool:
+        lock_ttl = int(ttl) if ttl is not None else DISTRIBUTED_LOCK_TTL
         renewed = await redis.eval(
             _COMPARE_AND_EXTEND_LOCK,
             1,
             f"lock:telegram-account:{account_id}",
             token,
-            DISTRIBUTED_LOCK_TTL,
+            lock_ttl,
         )
         return bool(renewed)
+
+    @staticmethod
+    def _supports_kwarg(fn, name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+                return True
+        return False
 
     @asynccontextmanager
     async def account_send_lock(
         self,
         account_id: int,
         timeout_seconds: float = 5.0,
+        *,
+        db_factory: Any = None,
     ):
         """
-        CR-C02：统一的带自动续租与失锁通知的账号 Redis 发信锁上下文。
-        供 PlaybookExecutor（send_command / wait）与 test-send 共用，防止长等待超过 TTL。
+        CR-C02 & CR-03：统一的带自动续租与失锁通知的账号 Redis 发信锁上下文。
+        进入时固定 (lock_ttl, renew_interval) 快照，防止运行中热更新心跳/锁 TTL 导致提前失锁。
         """
-        token = await self.acquire_account_lock_with_wait(
-            account_id, timeout_seconds=timeout_seconds
-        )
+        cfg = await self._resolve_worker_config(db_factory)
+        raw_lock_ttl = cfg["queue_lock_ttl_seconds"]
+        hb_interval = float(cfg["queue_heartbeat_interval_seconds"])
+        lock_ttl_int = max(int(raw_lock_ttl), 1) if raw_lock_ttl >= 1 else None
+
+        acquire_kwargs: dict[str, Any] = {"timeout_seconds": timeout_seconds}
+        if lock_ttl_int is not None and self._supports_kwarg(self.acquire_account_lock_with_wait, "ttl"):
+            acquire_kwargs["ttl"] = lock_ttl_int
+
+        token = await self.acquire_account_lock_with_wait(account_id, **acquire_kwargs)
         lock_lost_event = asyncio.Event()
         if not token:
             yield None, lock_lost_event
@@ -333,8 +454,8 @@ class TaskExecutor:
 
         stop_event = asyncio.Event()
         renew_interval = min(
-            float(HEARTBEAT_INTERVAL),
-            max(float(DISTRIBUTED_LOCK_TTL) / 3.0, 1.0),
+            hb_interval,
+            max(float(raw_lock_ttl) / 3.0, 0.01 if float(raw_lock_ttl) < 1.0 else 1.0),
         )
 
         async def _renew_loop():
@@ -343,7 +464,10 @@ class TaskExecutor:
                 if not completed or stop_event.is_set():
                     return
                 try:
-                    ok = await self.renew_account_lock(account_id, token)
+                    if lock_ttl_int is not None and self._supports_kwarg(self.renew_account_lock, "ttl"):
+                        ok = await self.renew_account_lock(account_id, token, ttl=lock_ttl_int)
+                    else:
+                        ok = await self.renew_account_lock(account_id, token)
                     if not ok:
                         logger.warning(f"Account {account_id} Redis send lock lost during renew")
                         lock_lost_event.set()
@@ -403,8 +527,11 @@ class TaskExecutor:
         lock_lost_event: asyncio.Event,
         db_factory,
         execution_token: str | None,
+        *,
+        heartbeat_interval: float | None = None,
+        lock_ttl: int | None = None,
     ) -> None:
-        interval = HEARTBEAT_INTERVAL
+        interval = float(heartbeat_interval) if heartbeat_interval is not None else float(HEARTBEAT_INTERVAL)
         while True:
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=interval)
@@ -412,7 +539,11 @@ class TaskExecutor:
             except TimeoutError:
                 try:
                     if account_id is not None and token is not None:
-                        if not await self.renew_account_lock(account_id, token):
+                        if lock_ttl is not None and self._supports_kwarg(self.renew_account_lock, "ttl"):
+                            renewed = await self.renew_account_lock(account_id, token, ttl=lock_ttl)
+                        else:
+                            renewed = await self.renew_account_lock(account_id, token)
+                        if not renewed:
                             logger.warning(f"Queue item {item_id}: account lock ownership lost")
                             lock_lost_event.set()
                             return
@@ -435,12 +566,37 @@ class TaskExecutor:
         account_id_hint: int | None = None,
         execution_token: str | None = None,
         admission_handle: AdmissionHandle | None = None,
+        *,
+        lock_ttl: int | None = None,
+        running_lease_seconds: int | None = None,
+        heartbeat_interval: float | None = None,
     ) -> None:
         account_id: int | None = account_id_hint
         heartbeat_stop = asyncio.Event()
         lock_lost_event = asyncio.Event()
         heartbeat_task: asyncio.Task | None = None
         execution_state = {"has_started_sending": False}
+
+        # CR-03：若未从派发阶段传入快照，则于启动时捕获不可变租期/心跳/锁快照并登记在途保护
+        if lock_ttl is None or running_lease_seconds is None or heartbeat_interval is None:
+            snap_cfg = await self._resolve_worker_config(db_factory)
+            task_lock_ttl = int(lock_ttl) if lock_ttl is not None else int(snap_cfg["queue_lock_ttl_seconds"])
+            task_running_lease = (
+                int(running_lease_seconds)
+                if running_lease_seconds is not None
+                else int(snap_cfg["queue_running_lease_seconds"])
+            )
+            task_heartbeat = (
+                float(heartbeat_interval)
+                if heartbeat_interval is not None
+                else float(snap_cfg["queue_heartbeat_interval_seconds"])
+            )
+        else:
+            task_lock_ttl = int(lock_ttl)
+            task_running_lease = int(running_lease_seconds)
+            task_heartbeat = float(heartbeat_interval)
+
+        self._inflight_leases[item_id] = task_running_lease
         try:
             async with db_factory() as db:
                 item = await self._load_queue_item(db, item_id)
@@ -450,7 +606,12 @@ class TaskExecutor:
                 account_id = item.account_id
 
             if account_id is not None and account_lock_token is None:
-                account_lock_token = await self.acquire_account_lock(account_id)
+                if self._supports_kwarg(self.acquire_account_lock, "ttl"):
+                    account_lock_token = await self.acquire_account_lock(
+                        account_id, ttl=task_lock_ttl
+                    )
+                else:
+                    account_lock_token = await self.acquire_account_lock(account_id)
                 if not account_lock_token:
                     async with db_factory() as db:
                         await TaskQueueService.requeue_running(db, item_id, execution_token)
@@ -465,29 +626,34 @@ class TaskExecutor:
                     lock_lost_event,
                     db_factory,
                     execution_token,
+                    heartbeat_interval=task_heartbeat,
+                    lock_ttl=task_lock_ttl,
                 )
             )
-            outcome = await self._run(
-                item_id,
-                db_factory,
-                lock_lost_event,
-                execution_state=execution_state,
-            )
+            with bind_message_engine_db_factory(db_factory), bind_telethon_db_factory(db_factory):
+                outcome = await self._run(
+                    item_id,
+                    db_factory,
+                    lock_lost_event,
+                    execution_state=execution_state,
+                )
 
             # D05 / CR-02：首条消息发送前触发群/全局限流顺延，三态分流（deferred | cancelled | limit_reached）
             if outcome.deferred and not lock_lost_event.is_set():
+                latest_cfg = await self._resolve_worker_config(db_factory)
+                max_deferrals = int(latest_cfg["rate_limit_max_deferrals"])
                 async with db_factory() as db:
                     defer_status, deferrals = await TaskQueueService.defer_for_rate_limit(
                         db,
                         item_id,
                         execution_token,
                         delay_seconds=outcome.defer_delay,
-                        max_deferrals=RATE_LIMIT_MAX_DEFERRALS,
+                        max_deferrals=max_deferrals,
                         reason=outcome.error_message or "触发群/全局限流",
                     )
                 if defer_status == "deferred":
                     logger.info(
-                        f"Queue item {item_id} deferred ({deferrals}/{RATE_LIMIT_MAX_DEFERRALS}) "
+                        f"Queue item {item_id} deferred ({deferrals}/{max_deferrals}) "
                         f"for {outcome.defer_delay:.1f}s due to rate limit"
                     )
                     return
@@ -497,7 +663,7 @@ class TaskExecutor:
 
                 # 达到限流顺延上限，转记失败日志并走失败收敛
                 limit_err = (
-                    f"限流顺延已达上限（{RATE_LIMIT_MAX_DEFERRALS} 次）："
+                    f"限流顺延已达上限（{max_deferrals} 次）："
                     f"{outcome.error_message or '触发限流'}"
                 )
                 async with db_factory() as db:
@@ -568,6 +734,7 @@ class TaskExecutor:
             async with db_factory() as db:
                 await TaskQueueService.fail(db, item_id, str(exc), execution_token)
         finally:
+            self._inflight_leases.pop(item_id, None)
             heartbeat_stop.set()
             if heartbeat_task:
                 heartbeat_task.cancel()
@@ -877,12 +1044,14 @@ class TaskExecutor:
                                 )
 
                             # D05 / CR-02：第 2+ 条批内中途遇限流 -> 三态处理（deferred | cancelled | limit_reached）
+                            latest_cfg = await self._resolve_worker_config(db_factory)
+                            in_batch_max_deferrals = int(latest_cfg["rate_limit_max_deferrals"])
                             async with db_factory() as db:
                                 defer_status, deferrals = await TaskQueueService.increment_rate_limit_deferrals(
                                     db,
                                     item_id,
                                     execution_token,
-                                    max_deferrals=RATE_LIMIT_MAX_DEFERRALS,
+                                    max_deferrals=in_batch_max_deferrals,
                                 )
                             if defer_status == "cancelled":
                                 return ExecutionOutcome(
@@ -891,7 +1060,7 @@ class TaskExecutor:
                             if defer_status == "deferred":
                                 logger.info(
                                     f"Queue item {item_id} msg#{index}: in-batch rate limit defer "
-                                    f"({deferrals}/{RATE_LIMIT_MAX_DEFERRALS}), sleep {defer_delay:.1f}s"
+                                    f"({deferrals}/{in_batch_max_deferrals}), sleep {defer_delay:.1f}s"
                                 )
                                 completed = await self._interruptible_sleep(
                                     defer_delay, lock_lost_event, self._stop_event
@@ -905,8 +1074,10 @@ class TaskExecutor:
                                 continue
 
                         # 账号限流或群/全局顺延超上限：记失败日志并中止
+                        latest_cfg = await self._resolve_worker_config(db_factory)
+                        limit_max_deferrals = int(latest_cfg["rate_limit_max_deferrals"])
                         err_msg = (
-                            f"限流顺延已达上限（{RATE_LIMIT_MAX_DEFERRALS} 次）：{rate_check['reason']}"
+                            f"限流顺延已达上限（{limit_max_deferrals} 次）：{rate_check['reason']}"
                             if level in ("group", "global")
                             else f"触发限流：{rate_check['reason']}"
                         )

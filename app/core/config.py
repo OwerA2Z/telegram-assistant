@@ -1,15 +1,59 @@
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import ValidationInfo, field_validator
 from pydantic_settings import BaseSettings
+
+_BLANK_FALLBACK_FIELDS = (
+    # int / float / bool fields (excluding SECRET_KEY & SESSION_ENCRYPT_KEY)
+    "DEBUG",
+    "API_PORT",
+    "SKIP_STARTUP_DB_PREPARE",
+    "TELEGRAM_API_ID",
+    "GLOBAL_RATE_LIMIT",
+    "ACCOUNT_RATE_LIMIT",
+    "GROUP_RATE_LIMIT",
+    "RATE_WINDOW_SECONDS",
+    "QUEUE_LOCK_TTL_SECONDS",
+    "QUEUE_RUNNING_LEASE_SECONDS",
+    "QUEUE_HEARTBEAT_INTERVAL_SECONDS",
+    "QUEUE_POLL_INTERVAL_SECONDS",
+    "QUEUE_MAX_CONCURRENCY",
+    "QUEUE_SHUTDOWN_TIMEOUT_SECONDS",
+    "FLOOD_WAIT_MAX_SLEEP_SECONDS",
+    "RATE_LIMIT_MAX_DEFERRALS",
+    "PLAYBOOK_POLL_INTERVAL_SECONDS",
+    "PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS",
+    "PLAYBOOK_RUNNING_LEASE_SECONDS",
+    "PLAYBOOK_DRAIN_TIMEOUT_SECONDS",
+    "REGEX_TEST_TIMEOUT_SECONDS",
+    "LOG_RETENTION_DAYS",
+    "SYSTEM_UPDATE_ENABLED",
+    "SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS",
+    # non-secret critical string fields
+    "APP_NAME",
+    "APP_TIMEZONE",
+    "API_HOST",
+    "CORS_ORIGINS",
+    "DATABASE_URL",
+    "DATABASE_URL_SYNC",
+    "REDIS_URL",
+    "LOG_LEVEL",
+    "ADMIN_USERNAME",
+    "ADMIN_PASSWORD",
+    "SYSTEM_UPDATE_SOCKET_PATH",
+    "SYSTEM_UPDATE_BRANCH",
+)
 
 
 class Settings(BaseSettings):
     # ── App ──────────────────────────
     APP_NAME: str = "凡人修仙助手"
     DEBUG: bool = False
+    # 严格保留原始字节（严禁 strip），以区分省略缺省、显式空串与含空格自定义密钥
     SECRET_KEY: str = "change-me-in-production"
+    # Deprecated: kept for backward-compatible env parsing only
     API_HOST: str = "0.0.0.0"
+    # Deprecated: kept for backward-compatible env parsing only
     API_PORT: int = 8000
     CORS_ORIGINS: str = "*"
     SKIP_STARTUP_DB_PREPARE: bool = False
@@ -17,6 +61,7 @@ class Settings(BaseSettings):
 
     # ── Database ──────────────────────
     DATABASE_URL: str = "postgresql+asyncpg://telegram:telegram_secret@postgres:5432/telegram_auto"
+    # Deprecated: kept for backward-compatible env parsing only
     DATABASE_URL_SYNC: str = "postgresql://telegram:telegram_secret@postgres:5432/telegram_auto"
 
     # ── Redis ─────────────────────────
@@ -26,8 +71,10 @@ class Settings(BaseSettings):
     TELEGRAM_API_ID: int = 0
     TELEGRAM_API_HASH: str = ""
 
-    # ── Encryption ────────────────────
+    # ── Encryption & Secrets Persistence ──
+    # 严格保留原始字节（严禁 strip）
     SESSION_ENCRYPT_KEY: str = ""
+    SECRETS_FILE_PATH: str = ""
 
     # ── Rate Limiting ─────────────────
     GLOBAL_RATE_LIMIT: int = 30
@@ -71,6 +118,15 @@ class Settings(BaseSettings):
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
+    @field_validator(*_BLANK_FALLBACK_FIELDS, mode="before")
+    @classmethod
+    def _fallback_blank_env_to_default(cls, v, info: ValidationInfo):
+        if isinstance(v, str) and v.strip() == "":
+            field = cls.model_fields.get(info.field_name or "")
+            if field is not None:
+                return field.default
+        return v
+
     @field_validator("SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS")
     @classmethod
     def validate_drain_timeout(cls, v: int) -> int:
@@ -86,8 +142,11 @@ class Settings(BaseSettings):
     @field_validator("TELEGRAM_API_ID", mode="before")
     @classmethod
     def parse_api_id(cls, v):
-        if isinstance(v, str) and not v.isdigit():
-            return 0
+        if isinstance(v, str):
+            stripped = v.strip()
+            if not stripped or not stripped.isdigit():
+                return 0
+            return int(stripped)
         return v
 
 

@@ -1,6 +1,8 @@
+from loguru import logger
 from sqlalchemy import inspect, text
 
 from app.core.config import get_settings
+from app.core.secrets_manager import bootstrap_runtime_secrets
 from app.db.base import Base, register_models
 from app.db.session import async_session_factory, engine
 from app.services.admin_user_service import AdminUserService
@@ -428,13 +430,21 @@ async def prepare_database() -> None:
         await conn.run_sync(_ensure_task_set_schema)
 
     async with async_session_factory() as db:
+        # 最早执行高敏密钥解析、老库密文验真与原子持久化；失败严格 Fail-Closed 阻断后续密文写入。
+        await bootstrap_runtime_secrets(db)
+
+        current_settings = get_settings()
         bootstrap_user = await AdminUserService.ensure_bootstrap_admin(
             db,
-            settings.ADMIN_USERNAME,
-            settings.ADMIN_PASSWORD,
+            current_settings.ADMIN_USERNAME,
+            current_settings.ADMIN_PASSWORD,
         )
         if bootstrap_user:
             await AdminUserService.backfill_owned_resources(db, bootstrap_user.id)
+            if AdminUserService.is_using_default_password(bootstrap_user):
+                logger.warning(
+                    f"安全告警：默认管理员账号 '{bootstrap_user.username}' 仍在使用内置默认弱密码，请尽快登录管理后台修改密码。"
+                )
         # 兼容旧 API 和发布窗口内写入的明文凭据，提交前统一加密并保持幂等。
         await AccountService.encrypt_existing_secrets(db)
         # 新增配置采用键值表，启动时幂等补齐，兼容旧数据库和首次部署。

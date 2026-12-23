@@ -91,8 +91,10 @@ async def create_playbook(
 async def test_playbook_regex(
     body: TestRegexRequest,
     current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
 ):
     _ = current_user
+    pb_cfg = await SystemSettingService.get_playbook_engine_settings(db)
     res = await test_regex_in_subprocess(
         body.sample_text,
         extract_vars=body.extract_vars,
@@ -100,6 +102,7 @@ async def test_playbook_regex(
         success_keywords=body.success_keywords,
         failure_keywords=body.failure_keywords,
         human_verify_keywords=body.human_verify_keywords,
+        timeout_seconds=pb_cfg.regex_test_timeout_seconds,
     )
     return success_response(TestRegexResponse(**res).model_dump())
 

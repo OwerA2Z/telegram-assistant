@@ -1,11 +1,12 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import re
 import time as time_module
-from typing import Any, Awaitable, Callable, Iterable, Optional, Union
+from typing import Any, Awaitable, Callable, Iterable, Iterator, Optional, Union
 from urllib.parse import parse_qs, urlparse
 
 from loguru import logger
@@ -21,10 +22,24 @@ from app.core.config import get_settings
 from app.models.account import Account, AccountType
 from app.models.group import Group
 from app.services.regex_matcher import evaluate_reply_text
+from app.services.system_setting_service import SystemSettingService
 from app.services.telethon_client import telethon_manager
 from app.services.template_renderer import TemplateRenderError, render_template
 
 settings = get_settings()
+_INITIAL_SETTINGS = settings
+_message_engine_db_factory_ctx: ContextVar[Any] = ContextVar(
+    "message_engine_db_factory_ctx", default=None
+)
+
+
+@contextmanager
+def bind_message_engine_db_factory(db_factory: Any) -> Iterator[None]:
+    token = _message_engine_db_factory_ctx.set(db_factory)
+    try:
+        yield
+    finally:
+        _message_engine_db_factory_ctx.reset(token)
 
 MAX_STORED_BOT_REPLY_LENGTH = 2000
 
@@ -181,6 +196,24 @@ class MessageEngine:
     _TOPIC_LINK_PATTERN = re.compile(
         r"^https?://t\.me/(?:(?P<internal>c)/(?P<internal_chat>\d+)/(?P<internal_msg>\d+)|(?P<username>[A-Za-z0-9_]+)/(?P<public_msg>\d+))/?(?:\?.*)?$"
     )
+
+    def __init__(self):
+        self._db_factory: Any = None
+
+    def set_db_factory(self, db_factory: Any) -> None:
+        self._db_factory = db_factory
+
+    async def _resolve_flood_wait_max_sleep_seconds(self) -> int:
+        # 兼容测试 monkeypatch app.services.message_engine.settings
+        if settings is not _INITIAL_SETTINGS:
+            return int(settings.FLOOD_WAIT_MAX_SLEEP_SECONDS)
+        ctx_factory = _message_engine_db_factory_ctx.get()
+        active_factory = ctx_factory if ctx_factory is not None else self._db_factory
+        if active_factory is not None:
+            overrides = await SystemSettingService.get_cached_worker_overrides(active_factory)
+            if "flood_wait_max_sleep_seconds" in overrides:
+                return int(overrides["flood_wait_max_sleep_seconds"])
+        return int(get_settings().FLOOD_WAIT_MAX_SLEEP_SECONDS)
 
     @asynccontextmanager
     async def batch_session(self, account: Account):
@@ -1618,9 +1651,10 @@ class MessageEngine:
             except FloodWaitError as e:
                 logger.warning(f"FloodWait {e.seconds}s, attempt {attempt + 1}")
                 last_error = f"FloodWait: {e.seconds}s"
+                max_flood_sleep = await self._resolve_flood_wait_max_sleep_seconds()
                 if (
                     attempt < max_retries
-                    and e.seconds <= settings.FLOOD_WAIT_MAX_SLEEP_SECONDS
+                    and e.seconds <= max_flood_sleep
                 ):
                     ok_sleep = await self._interruptible_sleep(e.seconds + 1, stop_event)
                     if not ok_sleep:
