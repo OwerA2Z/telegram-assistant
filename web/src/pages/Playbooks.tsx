@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import {
   Alert,
   Button,
@@ -259,11 +260,28 @@ function buildDirtyRunVarsOverride(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function isAllRateLimitDisabled(
+  cap: PlaybookCapacityCheck | null | undefined
+): boolean {
+  if (!cap) return false;
+  if (cap.rate_limit_enabled === false) return true;
+  return (
+    cap.group_rate_limit <= 0 &&
+    cap.global_rate_limit <= 0 &&
+    cap.account_rate_limit <= 0
+  );
+}
+
+function formatRateLimit(limit: number): string {
+  return limit <= 0 ? "不限" : String(limit);
+}
+
 function isStaticUnknownOnlyTaskSet(
   record: Playbook | null,
   cap: PlaybookCapacityCheck | null | undefined
 ): boolean {
   if (!record || !cap) return false;
+  if (isAllRateLimitDisabled(cap)) return false;
   const hasTaskSetRole = Object.values(record.roles ?? {}).some(
     (r) => r?.selector?.mode === "by_task_set"
   );
@@ -272,8 +290,11 @@ function isStaticUnknownOnlyTaskSet(
   const grpPeak = cap.estimated_peak_group_messages;
   const accPeak = cap.estimated_peak_account_messages;
   const grpExceeded =
-    grpPeak != null && (grpPeak > cap.group_rate_limit || grpPeak > cap.global_rate_limit);
-  const accExceeded = accPeak != null && accPeak > cap.account_rate_limit;
+    grpPeak != null &&
+    ((cap.group_rate_limit > 0 && grpPeak > cap.group_rate_limit) ||
+      (cap.global_rate_limit > 0 && grpPeak > cap.global_rate_limit));
+  const accExceeded =
+    accPeak != null && cap.account_rate_limit > 0 && accPeak > cap.account_rate_limit;
   return !grpExceeded && !accExceeded;
 }
 
@@ -1015,16 +1036,31 @@ export function Playbooks() {
               {Object.keys(record.roles ?? {}).length} 角色 / {record.steps?.length ?? 0} 步
             </span>
             {cap &&
-              (cap.is_sufficient ? (
+              (isAllRateLimitDisabled(cap) ? (
+                <Tag color="default">限流已关闭</Tag>
+              ) : cap.is_sufficient ? (
                 <Tag color="green">
-                  容量充足（{cap.estimated_peak_group_messages ?? 0}/{cap.group_rate_limit}）
+                  容量充足（{cap.estimated_peak_group_messages ?? 0}/
+                  {formatRateLimit(cap.group_rate_limit)}）
                 </Tag>
               ) : (
                 <Tooltip title={cap.warning || "容量预检未通过"}>
                   <Tag color="volcano" icon={<WarningOutlined />}>
                     {cap.count_unknown_roles.length > 0
                       ? `人数未知(${cap.count_unknown_roles.join(",")})`
-                      : `预计 ${cap.estimated_peak_group_messages}/${cap.group_rate_limit} 超限`}
+                      : cap.group_rate_limit > 0 &&
+                          cap.estimated_peak_group_messages != null &&
+                          cap.estimated_peak_group_messages > cap.group_rate_limit
+                        ? `预计群 ${cap.estimated_peak_group_messages}/${cap.group_rate_limit} 超限`
+                        : cap.global_rate_limit > 0 &&
+                            cap.estimated_peak_group_messages != null &&
+                            cap.estimated_peak_group_messages > cap.global_rate_limit
+                          ? `预计全局 ${cap.estimated_peak_group_messages}/${cap.global_rate_limit} 超限`
+                          : cap.account_rate_limit > 0 &&
+                              cap.estimated_peak_account_messages != null &&
+                              cap.estimated_peak_account_messages > cap.account_rate_limit
+                            ? `预计单号 ${cap.estimated_peak_account_messages}/${cap.account_rate_limit} 超限`
+                            : `预计 ${cap.estimated_peak_group_messages ?? "-"}/${formatRateLimit(cap.group_rate_limit)} 超限`}
                   </Tag>
                 </Tooltip>
               ))}
@@ -1740,9 +1776,9 @@ export function Playbooks() {
                   <div>{runModalBlockedMsg || runModalCapacity.warning}</div>
                   <div style={{ marginTop: 6, fontSize: 12 }}>
                     当前限流（{runModalCapacity.rate_window_seconds}s 滑窗）：
-                    群 {runModalCapacity.group_rate_limit} / 全局{" "}
-                    {runModalCapacity.global_rate_limit} / 单号{" "}
-                    {runModalCapacity.account_rate_limit}
+                    群 {formatRateLimit(runModalCapacity.group_rate_limit)} / 全局{" "}
+                    {formatRateLimit(runModalCapacity.global_rate_limit)} / 单号{" "}
+                    {formatRateLimit(runModalCapacity.account_rate_limit)}
                     {runModalCapacity.estimated_peak_group_messages != null && (
                       <>
                         {" ｜ "}预计峰值：群 {runModalCapacity.estimated_peak_group_messages} 条，单号{" "}
@@ -1754,6 +1790,13 @@ export function Playbooks() {
                         {" ｜ "}人数未知角色：{runModalCapacity.count_unknown_roles.join(", ")}
                       </>
                     )}
+                  </div>
+                  <div style={{ marginTop: 6, fontSize: 12 }}>
+                    可前往{" "}
+                    <Link to="/system-settings" onClick={() => setRunModalRecord(null)}>
+                      系统设置 → 发送限流
+                    </Link>{" "}
+                    即时调高阈值或将单层设为 0（不限），保存即刻生效无需重启。
                   </div>
                 </div>
               }

@@ -33,6 +33,7 @@ from app.services.account_service import AccountService
 from app.services.maintenance_state import AdmissionHandle, MaintenanceBlockedError, maintenance_gate
 from app.services.message_engine import InteractiveResult, message_engine
 from app.services.message_log_service import MessageLogService
+from app.services.system_setting_service import SystemSettingService
 from app.services.task_queue_service import TaskQueueService
 from app.services.template_renderer import (
     TemplateRenderError,
@@ -40,7 +41,7 @@ from app.services.template_renderer import (
     parse_json_list,
     render_template,
 )
-from app.workers.rate_limiter import rate_limiter
+from app.workers.rate_limiter import bind_rate_limit_db_factory, rate_limiter
 from app.workers.task_executor import task_executor
 
 settings = get_settings()
@@ -571,11 +572,13 @@ class PlaybookExecutor:
                             ):
                                 resolved_counts[r_name] = max(len(matched), min_cnt)
 
+                    rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
                     cap = PlaybookService.estimate_rate_capacity(
                         roles_cfg,
                         snapshot.get("steps") or [],
                         vars_map=snapshot.get("vars") or {},
                         resolved_role_counts=resolved_counts,
+                        **rl_overrides,
                     )
                     if not cap.is_sufficient:
                         raise PlaybookCapacityBlockedError(
@@ -880,6 +883,7 @@ class PlaybookExecutor:
                 resolved_roles: dict[str, list[int]] = {}
                 selected_ids: set[int] = set()
                 role_error: Optional[str] = None
+                rl_overrides: dict[str, Any] = {}
                 for role_name, role_def in roles_cfg.items():
                     selector = role_def.get("selector") or {}
                     min_count = int(role_def.get("min_count", 1) or 1)
@@ -904,6 +908,8 @@ class PlaybookExecutor:
                     role_ids = [acc.id for acc in accounts]
                     resolved_roles[role_name] = role_ids
                     selected_ids.update(role_ids)
+                if not role_error:
+                    rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
 
             # CR-CODE-R1-01：短事务重查确定实际执行名单后、加锁发信前，对未强放的集合剧本按真实人数复核三层容量
             if not role_error:
@@ -930,6 +936,7 @@ class PlaybookExecutor:
                         snapshot.get("steps") or [],
                         vars_map=snapshot.get("vars") or {},
                         resolved_role_counts=actual_counts,
+                        **rl_overrides,
                     )
                     if not cap.is_sufficient:
                         role_error = (
@@ -1819,7 +1826,8 @@ class PlaybookExecutor:
                         deadline_error = f"步骤 {step_id}: 限流检查前已超过批次截止时间窗"
                         break
 
-                    rc = await rate_limiter.check_all(account.id, group.id)
+                    with bind_rate_limit_db_factory(db_factory):
+                        rc = await rate_limiter.check_all(account.id, group.id)
                     if rc["allowed"]:
                         rate_allowed = True
                         break

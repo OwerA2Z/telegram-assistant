@@ -191,6 +191,7 @@ PlaybookStepSchema.model_rebuild()
 class PlaybookCapacityCheck(BaseModel):
     estimated_peak_group_messages: Optional[int] = None
     estimated_peak_account_messages: Optional[int] = None
+    rate_limit_enabled: bool = True
     group_rate_limit: int
     global_rate_limit: int
     account_rate_limit: int
@@ -199,6 +200,7 @@ class PlaybookCapacityCheck(BaseModel):
     is_sufficient: bool = True
     suggested_min_group_limit: Optional[int] = None
     suggested_min_global_limit: Optional[int] = None
+    suggested_min_account_limit: Optional[int] = None
     warning: Optional[str] = None
 
 

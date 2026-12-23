@@ -27,7 +27,7 @@ from app.services.message_engine import InteractiveResult, SendResult, message_e
 from app.services.message_log_service import MessageLogService
 from app.services.task_queue_service import TaskQueueService
 from app.services.template_renderer import TemplateRenderError, render_template
-from app.workers.rate_limiter import rate_limiter
+from app.workers.rate_limiter import bind_rate_limit_db_factory, rate_limiter
 
 settings = get_settings()
 
@@ -854,7 +854,8 @@ class TaskExecutor:
                         failure_reason = str(exc)
                         break
 
-                    rate_check = await rate_limiter.check_all(account.id, group.id)
+                    with bind_rate_limit_db_factory(db_factory):
+                        rate_check = await rate_limiter.check_all(account.id, group.id)
                     if not rate_check["allowed"]:
                         level = rate_limiter.infer_level(rate_check)
                         if level in ("group", "global"):

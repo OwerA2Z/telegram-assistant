@@ -129,6 +129,7 @@ export interface PlaybookStep {
 export interface PlaybookCapacityCheck {
   estimated_peak_group_messages?: number | null;
   estimated_peak_account_messages?: number | null;
+  rate_limit_enabled?: boolean;
   group_rate_limit: number;
   global_rate_limit: number;
   account_rate_limit: number;
@@ -137,6 +138,7 @@ export interface PlaybookCapacityCheck {
   is_sufficient: boolean;
   suggested_min_group_limit?: number | null;
   suggested_min_global_limit?: number | null;
+  suggested_min_account_limit?: number | null;
   warning?: string | null;
 }
 

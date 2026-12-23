@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictBool, StrictInt, model_validator
 
 
 class TelegramTaskQueueSettingsUpdate(BaseModel):
@@ -15,3 +15,23 @@ class TelegramTaskQueueSettingsUpdate(BaseModel):
 class TelegramTaskQueueSettingsOut(BaseModel):
     queue_delay_min: float
     queue_delay_max: float
+
+
+class RateLimitConfigValues(BaseModel):
+    enabled: bool = True
+    global_limit: int = Field(default=30, ge=0, le=100000)
+    account_limit: int = Field(default=10, ge=0, le=100000)
+    group_limit: int = Field(default=5, ge=0, le=100000)
+    window_seconds: int = Field(default=60, ge=1, le=86400)
+
+
+class RateLimitSettingsUpdate(BaseModel):
+    enabled: StrictBool
+    global_limit: StrictInt = Field(ge=0, le=100000)
+    account_limit: StrictInt = Field(ge=0, le=100000)
+    group_limit: StrictInt = Field(ge=0, le=100000)
+    window_seconds: StrictInt = Field(ge=1, le=86400)
+
+
+class RateLimitSettingsOut(RateLimitConfigValues):
+    env_defaults: RateLimitConfigValues

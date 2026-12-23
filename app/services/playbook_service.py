@@ -21,6 +21,12 @@ from app.schemas.playbook import (
     PlaybookRunStepOut,
 )
 from app.services.regex_matcher import RegexValidationError, validate_regex_pattern
+from app.services.system_setting_service import (
+    normalize_rate_limit_bool,
+    normalize_rate_limit_from_env,
+    normalize_rate_limit_value,
+    normalize_rate_window_seconds,
+)
 from app.services.template_renderer import (
     TEMPLATE_PATTERN,
     parse_json_dict,
@@ -1113,6 +1119,7 @@ class PlaybookService:
         *,
         vars_map: Optional[dict[str, Any]] = None,
         resolved_role_counts: Optional[dict[str, int]] = None,
+        rate_limit_enabled: Optional[bool] = None,
         group_rate_limit: Optional[int] = None,
         global_rate_limit: Optional[int] = None,
         account_rate_limit: Optional[int] = None,
@@ -1123,14 +1130,58 @@ class PlaybookService:
         - 完整展开所有有界 loop 全部轮次（不截断为 2 轮）；
         - 识别同层相邻互补 when 条件互斥分支并取窗口峰值 max（绝不叠算互斥分支）；
         - 跟踪动态参与名单（save_success_accounts_to / append_success_accounts_to）人数上界；
-        - by_tags / by_task_set 且 limit=None 且无实查人数时计入 count_unknown_roles 并强制 is_sufficient=False；
-        - 严格对齐 rate_limiter.py 60s 滑动窗口（<= now - window 过期）同时核验群/全局/单账号三层上限。
+        - by_tags / by_task_set 且 limit=None 且无实查人数时计入 count_unknown_roles（若仍有限流启用层则强制 is_sufficient=False；全关/全0遵循 D05 放行）；
+        - 严格对齐 rate_limiter.py 滑动窗口（<= now - window 过期）及统一合法化规则（CR-04），同时核验群/全局/单账号三层上限（0=该层不限制）。
         """
-        cfg = get_settings()
-        grp_limit = int(group_rate_limit if group_rate_limit is not None else cfg.GROUP_RATE_LIMIT)
-        glb_limit = int(global_rate_limit if global_rate_limit is not None else cfg.GLOBAL_RATE_LIMIT)
-        acc_limit = int(account_rate_limit if account_rate_limit is not None else cfg.ACCOUNT_RATE_LIMIT)
-        win_secs = int(rate_window_seconds if rate_window_seconds is not None else cfg.RATE_WINDOW_SECONDS)
+        env_defaults = normalize_rate_limit_from_env(get_settings())
+        enabled = (
+            env_defaults.enabled
+            if rate_limit_enabled is None
+            else normalize_rate_limit_bool(
+                rate_limit_enabled,
+                fallback=env_defaults.enabled,
+                source="estimate_rate_capacity.rate_limit_enabled",
+            )
+        )
+        grp_limit = (
+            env_defaults.group_limit
+            if group_rate_limit is None
+            else normalize_rate_limit_value(
+                group_rate_limit,
+                fallback=env_defaults.group_limit,
+                source="estimate_rate_capacity.group_rate_limit",
+            )
+        )
+        glb_limit = (
+            env_defaults.global_limit
+            if global_rate_limit is None
+            else normalize_rate_limit_value(
+                global_rate_limit,
+                fallback=env_defaults.global_limit,
+                source="estimate_rate_capacity.global_rate_limit",
+            )
+        )
+        acc_limit = (
+            env_defaults.account_limit
+            if account_rate_limit is None
+            else normalize_rate_limit_value(
+                account_rate_limit,
+                fallback=env_defaults.account_limit,
+                source="estimate_rate_capacity.account_rate_limit",
+            )
+        )
+        win_secs = (
+            env_defaults.window_seconds
+            if rate_window_seconds is None
+            else normalize_rate_window_seconds(
+                rate_window_seconds,
+                fallback=env_defaults.window_seconds,
+                source="estimate_rate_capacity.rate_window_seconds",
+            )
+        )
+        all_unlimited = (not enabled) or (
+            grp_limit == 0 and glb_limit == 0 and acc_limit == 0
+        )
 
         roles_dict = _to_plain_dict(roles)
         steps_list = _to_plain_list(steps)
@@ -1505,6 +1556,25 @@ class PlaybookService:
         peak_account = max((st[4] for st in final_frontier), default=0)
         unknown_in_steps = any(st[5] for st in final_frontier)
 
+        if all_unlimited:
+            est_grp = None if unknown_in_steps else peak_group
+            est_acc = None if unknown_in_steps else peak_account
+            return PlaybookCapacityCheck(
+                estimated_peak_group_messages=est_grp,
+                estimated_peak_account_messages=est_acc,
+                rate_limit_enabled=enabled,
+                group_rate_limit=grp_limit,
+                global_rate_limit=glb_limit,
+                account_rate_limit=acc_limit,
+                rate_window_seconds=win_secs,
+                count_unknown_roles=count_unknown_roles,
+                is_sufficient=True,
+                suggested_min_group_limit=None,
+                suggested_min_global_limit=None,
+                suggested_min_account_limit=None,
+                warning=None,
+            )
+
         if count_unknown_roles or unknown_in_steps:
             est_grp: Optional[int] = None if unknown_in_steps else peak_group
             est_acc: Optional[int] = None if unknown_in_steps else peak_account
@@ -1513,69 +1583,102 @@ class PlaybookService:
                 reasons.append(
                     f"角色 {', '.join(count_unknown_roles)} 未设置人数上限 limit，静态无法确认限流容量"
                 )
-            if est_grp is not None and est_grp > grp_limit:
+            if grp_limit > 0 and est_grp is not None and est_grp > grp_limit:
                 reasons.append(
                     f"已知部分 {win_secs}s 群峰值 {est_grp} 条已超群限流 {grp_limit}"
                 )
-            if est_grp is not None and est_grp > glb_limit:
+            if glb_limit > 0 and est_grp is not None and est_grp > glb_limit:
                 reasons.append(
                     f"已知部分 {win_secs}s 峰值 {est_grp} 条已超全局限流 {glb_limit}"
                 )
-            if est_acc is not None and est_acc > acc_limit:
+            if acc_limit > 0 and est_acc is not None and est_acc > acc_limit:
                 reasons.append(
                     f"已知部分 {win_secs}s 单号峰值 {est_acc} 条已超账号限流 {acc_limit}"
                 )
             return PlaybookCapacityCheck(
                 estimated_peak_group_messages=est_grp,
                 estimated_peak_account_messages=est_acc,
+                rate_limit_enabled=enabled,
                 group_rate_limit=grp_limit,
                 global_rate_limit=glb_limit,
                 account_rate_limit=acc_limit,
                 rate_window_seconds=win_secs,
                 count_unknown_roles=count_unknown_roles,
                 is_sufficient=False,
-                suggested_min_group_limit=max(est_grp, grp_limit) if est_grp is not None else None,
-                suggested_min_global_limit=max(est_grp, glb_limit) if est_grp is not None else None,
-                warning="；".join(reasons) if reasons else "存在未限制人数上限的角色，无法确认容量充足",
+                suggested_min_group_limit=(
+                    max(est_grp, grp_limit)
+                    if grp_limit > 0 and est_grp is not None and est_grp > grp_limit
+                    else None
+                ),
+                suggested_min_global_limit=(
+                    max(est_grp, glb_limit)
+                    if glb_limit > 0 and est_grp is not None and est_grp > glb_limit
+                    else None
+                ),
+                suggested_min_account_limit=(
+                    max(est_acc, acc_limit)
+                    if acc_limit > 0 and est_acc is not None and est_acc > acc_limit
+                    else None
+                ),
+                warning=(
+                    "；".join(reasons)
+                    + "。可前往后台「系统设置 → 发送限流」实时调整对应阈值（支持设为 0 不限）"
+                    if reasons
+                    else "存在未限制人数上限的角色，无法确认容量充足"
+                ),
             )
 
         exceeds: list[str] = []
-        if peak_group > grp_limit:
+        suggestions: list[str] = []
+        grp_exceeded = grp_limit > 0 and peak_group > grp_limit
+        glb_exceeded = glb_limit > 0 and peak_group > glb_limit
+        acc_exceeded = acc_limit > 0 and peak_account > acc_limit
+
+        if grp_exceeded:
             exceeds.append(
                 f"预计 {win_secs}s 群峰值 {peak_group} 条超过当前群限流 {grp_limit} 条"
             )
-        if peak_group > glb_limit:
+            suggestions.append(f"单群限流 >= {peak_group}（或设为 0 不限）")
+        if glb_exceeded:
             exceeds.append(
                 f"预计 {win_secs}s 总峰值 {peak_group} 条超过当前全局限流 {glb_limit} 条"
             )
-        if peak_account > acc_limit:
+            suggestions.append(f"全局限流 >= {peak_group}（或设为 0 不限）")
+        if acc_exceeded:
             exceeds.append(
                 f"预计 {win_secs}s 单账号峰值 {peak_account} 条超过当前单号限流 {acc_limit} 条"
             )
+            suggestions.append(f"单账号限流 >= {peak_account}（或设为 0 不限）")
 
         is_sufficient = len(exceeds) == 0
         warning = (
             "；".join(exceeds)
-            + f"。建议调整 .env 中 GROUP_RATE_LIMIT>={max(peak_group, grp_limit)}、GLOBAL_RATE_LIMIT>={max(peak_group, glb_limit)} 后重启，或确认后强制放行（运行期仍严格受真实限流保护）"
+            + f"。请前往后台「系统设置 → 发送限流」即时调整（建议{'、'.join(suggestions)}），保存后立即生效免重启；或确认后强制放行（运行期仍严格受真实限流保护）"
             if not is_sufficient
             else None
         )
         return PlaybookCapacityCheck(
             estimated_peak_group_messages=peak_group,
             estimated_peak_account_messages=peak_account,
+            rate_limit_enabled=enabled,
             group_rate_limit=grp_limit,
             global_rate_limit=glb_limit,
             account_rate_limit=acc_limit,
             rate_window_seconds=win_secs,
             count_unknown_roles=[],
             is_sufficient=is_sufficient,
-            suggested_min_group_limit=peak_group if peak_group > grp_limit else None,
-            suggested_min_global_limit=peak_group if peak_group > glb_limit else None,
+            suggested_min_group_limit=peak_group if grp_exceeded else None,
+            suggested_min_global_limit=peak_group if glb_exceeded else None,
+            suggested_min_account_limit=peak_account if acc_exceeded else None,
             warning=warning,
         )
 
     @staticmethod
-    def build_playbook_out(pb: Playbook) -> PlaybookOut:
+    def build_playbook_out(
+        pb: Playbook,
+        *,
+        rate_limit_overrides: Optional[dict[str, Any]] = None,
+    ) -> PlaybookOut:
         pb_vars = parse_json_dict(pb.vars_json)
         pb_roles = parse_json_dict(pb.roles_json)
         pb_steps = parse_json_list(pb.steps_json)
@@ -1583,7 +1686,10 @@ class PlaybookService:
         cap_check: Optional[PlaybookCapacityCheck] = None
         try:
             cap_check = PlaybookService.estimate_rate_capacity(
-                pb_roles, pb_steps, vars_map=pb_vars
+                pb_roles,
+                pb_steps,
+                vars_map=pb_vars,
+                **(rate_limit_overrides or {}),
             )
         except Exception as exc:
             logger.debug(f"Playbook {pb.id} capacity check skipped: {exc}")

@@ -31,6 +31,7 @@ from app.services.system_update_service import system_update_service
 from app.services.task_set_schedule import parse_iso_datetime
 from app.services.template_renderer import get_app_timezone
 from app.workers.playbook_executor import playbook_executor
+from app.workers.rate_limiter import rate_limiter
 from app.workers.scheduler import (
     _is_task_schedulable,
     add_playbook_job,
@@ -105,6 +106,7 @@ async def lifespan(app: FastAPI):
     logger.info(f"{settings.APP_NAME} starting...")
     if not settings.SKIP_STARTUP_DB_PREPARE:
         await prepare_database()
+    rate_limiter.set_db_factory(async_session_factory)
     # CR-12：先于 worker 与 scheduler 启动核查宿主机更新器状态，区分新容器就绪与旧容器未知阻断
     await system_update_service.reconcile_startup_maintenance()
     task_executor.start_worker()

@@ -18,6 +18,7 @@ from app.schemas.playbook import (
 from app.services.group_service import GroupService
 from app.services.playbook_service import PlaybookService
 from app.services.regex_matcher import test_regex_in_subprocess
+from app.services.system_setting_service import SystemSettingService
 from app.utils.response import error_response, success_response
 from app.workers.playbook_executor import PlaybookCapacityBlockedError, playbook_executor
 
@@ -33,9 +34,13 @@ async def list_playbooks(
 ):
     items = await PlaybookService.get_all(db, current_user.id, skip=skip, limit=limit)
     total = await PlaybookService.count(db, current_user.id)
+    rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
     return success_response(
         PlaybookListResponse(
-            items=[PlaybookService.build_playbook_out(pb) for pb in items],
+            items=[
+                PlaybookService.build_playbook_out(pb, rate_limit_overrides=rl_overrides)
+                for pb in items
+            ],
             total=total,
         ).model_dump()
     )
@@ -73,7 +78,12 @@ async def create_playbook(
 
     await PlaybookService.sync_scheduler_job(pb)
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
-    return success_response(PlaybookService.build_playbook_out(fresh or pb).model_dump())
+    rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    return success_response(
+        PlaybookService.build_playbook_out(
+            fresh or pb, rate_limit_overrides=rl_overrides
+        ).model_dump()
+    )
 
 
 # R08：以下静态/运行子路由必须注册在 /{playbook_id} 之前
@@ -156,7 +166,10 @@ async def get_playbook(
     pb = await PlaybookService.get_by_id(db, playbook_id, current_user.id)
     if not pb:
         return error_response("Playbook not found")
-    return success_response(PlaybookService.build_playbook_out(pb).model_dump())
+    rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    return success_response(
+        PlaybookService.build_playbook_out(pb, rate_limit_overrides=rl_overrides).model_dump()
+    )
 
 
 @router.put("/{playbook_id}")
@@ -200,7 +213,12 @@ async def update_playbook(
 
     await PlaybookService.sync_scheduler_job(pb)
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
-    return success_response(PlaybookService.build_playbook_out(fresh or pb).model_dump())
+    rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    return success_response(
+        PlaybookService.build_playbook_out(
+            fresh or pb, rate_limit_overrides=rl_overrides
+        ).model_dump()
+    )
 
 
 @router.delete("/{playbook_id}")
@@ -266,7 +284,12 @@ async def pause_playbook(
     if not pb:
         return error_response("Playbook not found")
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
-    return success_response(PlaybookService.build_playbook_out(fresh or pb).model_dump())
+    rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    return success_response(
+        PlaybookService.build_playbook_out(
+            fresh or pb, rate_limit_overrides=rl_overrides
+        ).model_dump()
+    )
 
 
 @router.post("/{playbook_id}/resume")
@@ -279,4 +302,9 @@ async def resume_playbook(
     if not pb:
         return error_response("Playbook not found")
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
-    return success_response(PlaybookService.build_playbook_out(fresh or pb).model_dump())
+    rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    return success_response(
+        PlaybookService.build_playbook_out(
+            fresh or pb, rate_limit_overrides=rl_overrides
+        ).model_dump()
+    )
