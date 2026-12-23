@@ -331,6 +331,11 @@ class CommandSetService:
                     roles=roles_dumped,
                     steps=[s.model_dump() for s in pb_item.steps],
                     on_failure_steps=[s.model_dump() for s in pb_item.on_failure_steps],
+                    vars=dict(pb_item.vars),
+                    quota_period=pb_item.quota_period,
+                    quota_max_runs=pb_item.quota_max_runs,
+                    quota_reset_time=pb_item.quota_reset_time,
+                    quota_week_start_day=pb_item.quota_week_start_day,
                 )
             except ValueError as exc:
                 raise CommandSetValidationError(f"{label}: {exc}") from exc
@@ -385,6 +390,10 @@ class CommandSetService:
                 "trigger_config": trigger_cfg_str,
                 "daily_window_start": pb_item.daily_window_start,
                 "daily_window_end": pb_item.daily_window_end,
+                "quota_period": pb_item.quota_period,
+                "quota_max_runs": pb_item.quota_max_runs,
+                "quota_reset_time": pb_item.quota_reset_time,
+                "quota_week_start_day": pb_item.quota_week_start_day,
                 "is_active": pb_item.is_active,
                 "exclusive_lock": pb_item.exclusive_lock,
                 "max_lock_ttl_seconds": pb_item.max_lock_ttl_seconds,
@@ -629,6 +638,10 @@ class CommandSetService:
                 "trigger_config": trig_cfg,
                 "daily_window_start": pb.daily_window_start,
                 "daily_window_end": pb.daily_window_end,
+                "quota_period": str(getattr(pb, "quota_period", None) or "none"),
+                "quota_max_runs": getattr(pb, "quota_max_runs", None),
+                "quota_reset_time": str(getattr(pb, "quota_reset_time", None) or "00:00"),
+                "quota_week_start_day": int(getattr(pb, "quota_week_start_day", None) or 1),
                 "is_active": bool(pb.is_active),
                 "exclusive_lock": bool(pb.exclusive_lock),
                 "max_lock_ttl_seconds": int(pb.max_lock_ttl_seconds or 600),

@@ -58,7 +58,42 @@ function AppRoutes() {
 
 export function App() {
   return (
-    <ConfigProvider locale={zhCN}>
+    <ConfigProvider
+      locale={zhCN}
+      theme={{
+        token: {
+          colorPrimary: "#2563eb",
+          colorBgLayout: "#f5f7fa",
+          borderRadius: 8,
+          fontFamily:
+            '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif',
+        },
+        components: {
+          Layout: {
+            siderBg: "#0f172a",
+            triggerBg: "#1e293b",
+            headerBg: "#ffffff",
+            bodyBg: "#f5f7fa",
+          },
+          Menu: {
+            darkItemBg: "#0f172a",
+            darkSubMenuItemBg: "#0f172a",
+            darkItemSelectedBg: "#2563eb",
+            darkItemHoverBg: "rgba(148, 163, 184, 0.14)",
+            darkItemColor: "#cbd5e1",
+            darkItemSelectedColor: "#ffffff",
+          },
+          Card: {
+            borderRadiusLG: 12,
+          },
+          Table: {
+            headerBg: "#f8fafc",
+            headerColor: "#475569",
+            borderColor: "#e2e8f0",
+          },
+        },
+      }}
+    >
       <BrowserRouter>
         <AuthProvider>
           <AppRoutes />

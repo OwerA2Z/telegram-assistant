@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
-import { Alert, Button, Layout, Menu } from "antd";
+import { Alert, Avatar, Button, Dropdown, Layout, Menu, Space, Typography, message } from "antd";
+import type { MenuProps } from "antd";
 import {
   DashboardOutlined,
   UserOutlined,
@@ -12,67 +13,191 @@ import {
   SettingOutlined,
   ApartmentOutlined,
   AppstoreOutlined,
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
+  LogoutOutlined,
+  KeyOutlined,
+  DownOutlined,
 } from "@ant-design/icons";
 import { useAuth } from "../contexts/AuthContext";
 import { useAppBranding } from "../hooks/useAppBranding";
 
-const { Sider, Content } = Layout;
+const { Sider, Header, Content } = Layout;
 
-const menuItems = [
-  { key: "/dashboard", icon: <DashboardOutlined />, label: "总览" },
+const ROUTE_TITLES: Record<string, string> = {
+  "/dashboard": "运营总览",
+  "/playbooks": "协同剧本",
+  "/tasks": "任务管理",
+  "/task-sets": "任务集合",
+  "/accounts": "账号管理",
+  "/groups": "群组管理",
+  "/task-queue": "任务队列",
+  "/logs": "发送日志",
+  "/system-settings": "系统设置",
+  "/admin-users": "管理员管理",
+};
+
+const groupedMenuItems: MenuProps["items"] = [
+  {
+    type: "group",
+    label: "概览",
+    children: [{ key: "/dashboard", icon: <DashboardOutlined />, label: "运营总览" }],
+  },
+  {
+    type: "group",
+    label: "自动化调度",
+    children: [
+      { key: "/playbooks", icon: <ApartmentOutlined />, label: "协同剧本" },
+      { key: "/tasks", icon: <ClockCircleOutlined />, label: "任务管理" },
+      { key: "/task-sets", icon: <AppstoreOutlined />, label: "任务集合" },
+    ],
+  },
+  {
+    type: "group",
+    label: "资源与队列",
+    children: [
+      { key: "/accounts", icon: <UserOutlined />, label: "账号管理" },
+      { key: "/groups", icon: <TeamOutlined />, label: "群组管理" },
+      { key: "/task-queue", icon: <UnorderedListOutlined />, label: "任务队列" },
+      { key: "/logs", icon: <FileTextOutlined />, label: "发送日志" },
+    ],
+  },
+  {
+    type: "group",
+    label: "系统与安全",
+    children: [
+      { key: "/system-settings", icon: <SettingOutlined />, label: "系统设置" },
+      { key: "/admin-users", icon: <SafetyCertificateOutlined />, label: "管理员管理" },
+    ],
+  },
+];
+
+const flatMenuItems: MenuProps["items"] = [
+  { key: "/dashboard", icon: <DashboardOutlined />, label: "运营总览" },
+  { key: "/playbooks", icon: <ApartmentOutlined />, label: "协同剧本" },
+  { key: "/tasks", icon: <ClockCircleOutlined />, label: "任务管理" },
+  { key: "/task-sets", icon: <AppstoreOutlined />, label: "任务集合" },
   { key: "/accounts", icon: <UserOutlined />, label: "账号管理" },
   { key: "/groups", icon: <TeamOutlined />, label: "群组管理" },
-  { key: "/task-sets", icon: <AppstoreOutlined />, label: "任务集合" },
-  { key: "/tasks", icon: <ClockCircleOutlined />, label: "任务管理" },
-  { key: "/playbooks", icon: <ApartmentOutlined />, label: "协同剧本" },
-  { key: "/logs", icon: <FileTextOutlined />, label: "发送日志" },
   { key: "/task-queue", icon: <UnorderedListOutlined />, label: "任务队列" },
-  { key: "/admin-users", icon: <SafetyCertificateOutlined />, label: "管理员管理" },
+  { key: "/logs", icon: <FileTextOutlined />, label: "发送日志" },
   { key: "/system-settings", icon: <SettingOutlined />, label: "系统设置" },
+  { key: "/admin-users", icon: <SafetyCertificateOutlined />, label: "管理员管理" },
 ];
 
 export function AppLayout() {
   const [collapsed, setCollapsed] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
-  const { isDefaultPassword } = useAuth();
+  const { username, isDefaultPassword, logout } = useAuth();
   const { appName, shortName } = useAppBranding();
 
+  const currentTitle = ROUTE_TITLES[location.pathname] ?? appName;
+  const isCanvasLayoutPage =
+    location.pathname === "/dashboard" || location.pathname === "/playbooks";
+
+  const handleLogout = () => {
+    logout();
+    message.success("已退出登录");
+    navigate("/login", { replace: true });
+  };
+
+  const userMenuItems: MenuProps["items"] = [
+    {
+      key: "admin-users",
+      icon: <KeyOutlined />,
+      label: "修改密码 / 管理员设置",
+      onClick: () => navigate("/admin-users"),
+    },
+    { type: "divider" },
+    {
+      key: "logout",
+      icon: <LogoutOutlined />,
+      label: "退出登录",
+      danger: true,
+      onClick: handleLogout,
+    },
+  ];
+
   return (
-    <Layout style={{ minHeight: "100vh" }}>
+    <Layout className="app-layout-root">
       <Sider
         collapsible
         collapsed={collapsed}
         onCollapse={setCollapsed}
+        trigger={null}
+        width={224}
+        collapsedWidth={68}
         theme="dark"
+        style={{
+          position: "sticky",
+          top: 0,
+          height: "100vh",
+          overflowY: "auto",
+          borderRight: "1px solid rgba(255, 255, 255, 0.06)",
+        }}
       >
         <div
+          className={`app-sider-brand${collapsed ? " collapsed" : ""}`}
           title={appName}
-          style={{
-            height: 64,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: "0 12px",
-            color: "#fff",
-            fontSize: collapsed ? 14 : 17,
-            fontWeight: 700,
-            whiteSpace: "nowrap",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-          }}
+          style={{ cursor: "pointer" }}
+          onClick={() => navigate("/dashboard")}
         >
-          {collapsed ? shortName : appName}
+          <span className="app-sider-brand-badge">
+            {(shortName || appName || "TG").slice(0, 2).toUpperCase()}
+          </span>
+          {!collapsed && <span className="app-sider-brand-title">{appName}</span>}
         </div>
         <Menu
           theme="dark"
           mode="inline"
           selectedKeys={[location.pathname]}
-          items={menuItems}
+          items={collapsed ? flatMenuItems : groupedMenuItems}
           onClick={({ key }) => navigate(key)}
+          style={{ borderInlineEnd: "none", padding: "6px 0 16px" }}
         />
       </Sider>
-      <Layout>
+      <Layout style={{ minWidth: 0 }}>
+        <Header className="app-top-header">
+          <Space size={12} align="center">
+            <Button
+              type="text"
+              aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"}
+              icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+              onClick={() => setCollapsed((prev) => !prev)}
+              style={{ fontSize: 16, width: 34, height: 34 }}
+            />
+            <Typography.Text strong style={{ fontSize: 15, color: "#0f172a" }}>
+              {currentTitle}
+            </Typography.Text>
+          </Space>
+
+          <Space size={12} align="center">
+            <Dropdown menu={{ items: userMenuItems }} placement="bottomRight" trigger={["click"]}>
+              <Button
+                type="text"
+                style={{
+                  height: 36,
+                  padding: "0 10px",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <Avatar
+                  size={26}
+                  icon={<UserOutlined />}
+                  style={{ backgroundColor: "#2563eb" }}
+                />
+                <Typography.Text style={{ color: "#334155", fontWeight: 500 }}>
+                  {username || "管理员"}
+                </Typography.Text>
+                <DownOutlined style={{ fontSize: 11, color: "#94a3b8" }} />
+              </Button>
+            </Dropdown>
+          </Space>
+        </Header>
+
         {isDefaultPassword && (
           <Alert
             type="warning"
@@ -91,8 +216,15 @@ export function AppLayout() {
             }
           />
         )}
-        <Content style={{ margin: 16, padding: 24, background: "#fff", borderRadius: 8 }}>
-          <Outlet />
+
+        <Content className="app-main-content">
+          {isCanvasLayoutPage ? (
+            <Outlet />
+          ) : (
+            <div className="app-page-surface">
+              <Outlet />
+            </div>
+          )}
         </Content>
       </Layout>
     </Layout>

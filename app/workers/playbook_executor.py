@@ -6,8 +6,9 @@ import random
 import re
 import secrets
 import time
+import weakref
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from loguru import logger
 from sqlalchemy import or_, select, update
@@ -26,7 +27,7 @@ from app.models.playbook_run_step import PlaybookRunStep, PlaybookStepStatus
 from app.models.task import Task
 from app.models.task_set import TaskSet
 from app.models.task_set_account import TaskSetAccount
-from app.schemas.playbook import PlaybookCapacityCheck
+from app.schemas.playbook import PlaybookCapacityCheck, PlaybookQuotaStatus
 from app.services.account_lock_service import AccountLockService, three_level_serial_guard
 from app.services.account_selector_service import AccountSelectorService, TaskSetSelectorError
 from app.services.account_service import AccountService
@@ -37,6 +38,7 @@ from app.services.message_engine import (
     message_engine,
 )
 from app.services.message_log_service import MessageLogService
+from app.services.playbook_quota import get_playbook_quota_status
 from app.services.system_setting_service import SystemSettingService
 from app.services.task_queue_service import TaskQueueService
 from app.services.telethon_client import bind_telethon_db_factory
@@ -64,6 +66,33 @@ class PlaybookCapacityBlockedError(ValueError):
     def __init__(self, message: str, capacity_check: PlaybookCapacityCheck):
         super().__init__(message)
         self.capacity_check = capacity_check
+
+
+class PlaybookAlreadyRunningError(ValueError):
+    """同剧本已有在途运行实例，阻止并发重入（R02）。"""
+
+    def __init__(self, active_run_id: int, message: Optional[str] = None):
+        super().__init__(
+            message or f"该剧本当前已有运行中的实例 #{active_run_id}，请等待其完成或先中止后再触发"
+        )
+        self.active_run_id = active_run_id
+
+
+class PlaybookQuotaExceededError(ValueError):
+    """周期执行次数配额已用尽（R01 / R02 / R03）。"""
+
+    def __init__(self, quota_status: PlaybookQuotaStatus, message: Optional[str] = None):
+        period_label = (
+            "今日"
+            if quota_status.quota_period == "daily"
+            else ("本周" if quota_status.quota_period == "weekly" else "本周期")
+        )
+        default_msg = (
+            f"该剧本{period_label}已执行 {quota_status.used_count}/{quota_status.quota_max_runs} 次，"
+            f"已达周期配额上限"
+        )
+        super().__init__(message or default_msg)
+        self.quota_status = quota_status
 
 
 def _format_step_id(raw_id: str) -> str:
@@ -264,6 +293,22 @@ class PlaybookExecutor:
         self._db_factory: Any = None
         # CR-03：记录本进程当前在途剧本运行绑定的 running_lease_seconds，防止缩租误杀在途运行
         self._inflight_run_leases: dict[int, int] = {}
+        # R02：按事件循环与 playbook_id 隔离的触发临界区锁，防止并发触发重入与配额超发
+        self._playbook_trigger_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]]" = (
+            weakref.WeakKeyDictionary()
+        )
+
+    def _get_playbook_trigger_lock(self, playbook_id: int) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        bucket = self._playbook_trigger_locks.get(loop)
+        if bucket is None:
+            bucket = {}
+            self._playbook_trigger_locks[loop] = bucket
+        lock = bucket.get(playbook_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            bucket[playbook_id] = lock
+        return lock
 
     def set_db_factory(self, db_factory: Any) -> None:
         self._db_factory = db_factory
@@ -547,148 +592,194 @@ class PlaybookExecutor:
         wait_completion: bool = False,
         enforce_rate_limit_check: bool = False,
         ignore_rate_limit_check: bool = False,
+        trigger_source: Literal["manual", "scheduled"] = "manual",
+        enforce_quota_check: bool = True,
+        ignore_quota_check: bool = False,
     ) -> Optional[PlaybookRun]:
         """
         创建 PlaybookRun 快照并异步执行；测试可设 wait_completion=True 同步等待结束。
         CR-11：原子准入登记在首行 DB 查询前执行；剧本不存在或预检阻断或移交前任何异常均立即释放计数句柄。
+        R02：按 playbook_id 进程锁 + 事务内串行完成“在途防重入 -> 周期配额校验 -> 任务集合与限流预检 -> 创建 Run 占位”。
         CR-03 / D6=B：enforce_rate_limit_check=True 且未 ignore 时，建 Run 前执行三层容量预检（无 limit 标签池实查 DB 人数）。
         """
         admit_handle = await maintenance_gate.try_admit("playbook")
         if admit_handle is None:
             raise MaintenanceBlockedError("系统正在维护排空或更新中，暂不接受新的剧本运行")
 
+        # 定时调度绝不允许忽略周期配额
+        effective_source: Literal["manual", "scheduled"] = (
+            "scheduled" if trigger_source == "scheduled" else "manual"
+        )
+        effective_ignore_quota = bool(ignore_quota_check) and effective_source != "scheduled"
+
         handed_off = False
         try:
-            now = self._now_wall()
             execution_token = secrets.token_urlsafe(32)
 
-            async with db_factory() as db:
-                res = await db.execute(
-                    select(Playbook).where(
+            async with self._get_playbook_trigger_lock(playbook_id):
+                now = self._now_wall()
+                async with db_factory() as db:
+                    pb_stmt = select(Playbook).where(
                         Playbook.id == playbook_id,
                         Playbook.owner_user_id == owner_user_id,
                     )
-                )
-                pb = res.scalar_one_or_none()
-                if not pb:
-                    return None
+                    try:
+                        bind = db.get_bind()
+                        if bind is not None and bind.dialect.name != "sqlite":
+                            pb_stmt = pb_stmt.with_for_update()
+                    except Exception:
+                        pass
+                    res = await db.execute(pb_stmt)
+                    pb = res.scalar_one_or_none()
+                    if not pb:
+                        return None
 
-                snapshot = self._build_snapshot(pb, override_vars=override_vars)
-                snapshot["enforce_rate_limit_check"] = bool(enforce_rate_limit_check)
-                snapshot["ignore_rate_limit_check"] = bool(ignore_rate_limit_check)
-                roles_cfg: dict[str, Any] = snapshot.get("roles") or {}
-
-                # 步骤 A：集合有效性前置检查（不受 ignore_rate_limit_check 跳过，D2/D4）
-                ts_refs: list[tuple[str, int]] = []
-                for r_name, r_def in roles_cfg.items():
-                    if not isinstance(r_def, dict):
-                        continue
-                    sel = r_def.get("selector") or {}
-                    if str(sel.get("mode") or "by_tags").strip().lower() == "by_task_set":
-                        raw_tid = sel.get("task_set_id")
-                        if type(raw_tid) is not int or raw_tid < 1:
-                            raise TaskSetSelectorError(
-                                f"角色 '{r_name}' 引用的 task_set_id 无效",
-                                task_set_id=0,
-                                reason="not_found_or_forbidden",
-                            )
-                        ts_refs.append((str(r_name), raw_tid))
-
-                if ts_refs:
-                    ts_ids = sorted({tid for _, tid in ts_refs})
-                    ts_res = await db.execute(
-                        select(TaskSet).where(
-                            TaskSet.id.in_(ts_ids),
-                            TaskSet.owner_user_id == owner_user_id,
+                    # 步骤 0a：同剧本在途运行防重入（无论手动还是定时均严格禁止并发重入）
+                    active_res = await db.execute(
+                        select(PlaybookRun.id)
+                        .where(
+                            PlaybookRun.playbook_id == pb.id,
+                            PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
                         )
+                        .order_by(PlaybookRun.id.desc())
+                        .limit(1)
                     )
-                    ts_map = {ts.id: ts for ts in ts_res.scalars().all()}
-                    for r_name, tid in ts_refs:
-                        ts = ts_map.get(tid)
-                        if not ts:
-                            raise TaskSetSelectorError(
-                                f"角色 '{r_name}' 引用的任务集合 #{tid} 不存在或无权访问",
-                                task_set_id=tid,
-                                reason="not_found_or_forbidden",
-                            )
-                        if not ts.is_active:
-                            raise TaskSetSelectorError(
-                                f"角色 '{r_name}' 引用的任务集合 '{ts.name}' (#{ts.id}) 已停用",
-                                task_set_id=ts.id,
-                                reason="inactive",
-                            )
+                    active_run_id = active_res.scalar_one_or_none()
+                    if active_run_id is not None:
+                        raise PlaybookAlreadyRunningError(int(active_run_id))
 
-                # 步骤 B：限流动态实查（覆盖 by_tags 与 by_task_set 无 limit 动态角色，D5）
-                if enforce_rate_limit_check and not ignore_rate_limit_check:
-                    from app.services.playbook_service import PlaybookService
+                    # 步骤 0b：周期次数配额校验（统计当期 completed + active）
+                    if enforce_quota_check and not effective_ignore_quota:
+                        quota_status = await get_playbook_quota_status(db, pb, now=now)
+                        if quota_status.is_exhausted:
+                            raise PlaybookQuotaExceededError(quota_status)
 
-                    has_unbounded_dynamic_role = any(
-                        str((r_def.get("selector") or {}).get("mode") or "by_tags")
-                        .strip()
-                        .lower()
-                        in ("by_tags", "by_task_set")
-                        and (r_def.get("selector") or {}).get("limit") is None
-                        for r_def in roles_cfg.values()
-                        if isinstance(r_def, dict)
-                    )
-                    resolved_counts: Optional[dict[str, int]] = None
-                    if has_unbounded_dynamic_role:
-                        resolved_counts = {}
-                        exclude_ids: set[int] = set()
-                        for r_name, r_def in roles_cfg.items():
-                            if not isinstance(r_def, dict):
-                                continue
-                            selector = r_def.get("selector") or {}
-                            min_cnt = max(1, int(r_def.get("min_count") or 1))
-                            matched = await AccountSelectorService.resolve(
-                                db,
-                                owner_user_id,
-                                selector,
-                                exclude_account_ids=exclude_ids,
-                                enforce_active=True,
-                                require_logged_in=True,
-                                allow_task_set=True,
-                            )
-                            exclude_ids.update(acc.id for acc in matched)
-                            sel_mode = (
-                                str(selector.get("mode") or "by_tags").strip().lower()
-                            )
-                            if (
-                                sel_mode in ("by_tags", "by_task_set")
-                                and selector.get("limit") is None
-                            ):
-                                resolved_counts[r_name] = max(len(matched), min_cnt)
+                    snapshot = self._build_snapshot(pb, override_vars=override_vars)
+                    snapshot["enforce_rate_limit_check"] = bool(enforce_rate_limit_check)
+                    snapshot["ignore_rate_limit_check"] = bool(ignore_rate_limit_check)
+                    snapshot["trigger_source"] = effective_source
+                    snapshot["ignore_quota_check"] = effective_ignore_quota
+                    roles_cfg: dict[str, Any] = snapshot.get("roles") or {}
 
-                    rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
-                    cap = PlaybookService.estimate_rate_capacity(
-                        roles_cfg,
-                        snapshot.get("steps") or [],
-                        vars_map=snapshot.get("vars") or {},
-                        resolved_role_counts=resolved_counts,
-                        **rl_overrides,
-                    )
-                    if not cap.is_sufficient:
-                        raise PlaybookCapacityBlockedError(
-                            cap.warning or "当前限流配置容量不足，已阻止启动剧本",
-                            cap,
+                    # 步骤 A：集合有效性前置检查（不受 ignore_rate_limit_check 跳过，D2/D4）
+                    ts_refs: list[tuple[str, int]] = []
+                    for r_name, r_def in roles_cfg.items():
+                        if not isinstance(r_def, dict):
+                            continue
+                        sel = r_def.get("selector") or {}
+                        if str(sel.get("mode") or "by_tags").strip().lower() == "by_task_set":
+                            raw_tid = sel.get("task_set_id")
+                            if type(raw_tid) is not int or raw_tid < 1:
+                                raise TaskSetSelectorError(
+                                    f"角色 '{r_name}' 引用的 task_set_id 无效",
+                                    task_set_id=0,
+                                    reason="not_found_or_forbidden",
+                                )
+                            ts_refs.append((str(r_name), raw_tid))
+
+                    if ts_refs:
+                        ts_ids = sorted({tid for _, tid in ts_refs})
+                        ts_res = await db.execute(
+                            select(TaskSet).where(
+                                TaskSet.id.in_(ts_ids),
+                                TaskSet.owner_user_id == owner_user_id,
+                            )
                         )
+                        ts_map = {ts.id: ts for ts in ts_res.scalars().all()}
+                        for r_name, tid in ts_refs:
+                            ts = ts_map.get(tid)
+                            if not ts:
+                                raise TaskSetSelectorError(
+                                    f"角色 '{r_name}' 引用的任务集合 #{tid} 不存在或无权访问",
+                                    task_set_id=tid,
+                                    reason="not_found_or_forbidden",
+                                )
+                            if not ts.is_active:
+                                raise TaskSetSelectorError(
+                                    f"角色 '{r_name}' 引用的任务集合 '{ts.name}' (#{ts.id}) 已停用",
+                                    task_set_id=ts.id,
+                                    reason="inactive",
+                                )
 
-                run = PlaybookRun(
-                    playbook_id=pb.id,
-                    owner_user_id=owner_user_id,
-                    snapshot_json=json.dumps(snapshot, ensure_ascii=False),
-                    resolved_roles_json="{}",
-                    context_vars_json=json.dumps(snapshot["vars"], ensure_ascii=False),
-                    current_step_index=0,
-                    status=PlaybookRunStatus.PENDING,
-                    execution_token=execution_token,
-                    heartbeat_at=now,
-                    started_at=now,
-                )
-                pb.last_run_at = now
-                db.add(run)
-                await db.commit()
-                run_id = run.id
+                    # 步骤 B：限流动态实查（覆盖 by_tags 与 by_task_set 无 limit 动态角色，D5）
+                    if enforce_rate_limit_check and not ignore_rate_limit_check:
+                        from app.services.playbook_service import PlaybookService
+
+                        has_unbounded_dynamic_role = any(
+                            str((r_def.get("selector") or {}).get("mode") or "by_tags")
+                            .strip()
+                            .lower()
+                            in ("by_tags", "by_task_set")
+                            and (r_def.get("selector") or {}).get("limit") is None
+                            for r_def in roles_cfg.values()
+                            if isinstance(r_def, dict)
+                        )
+                        resolved_counts: Optional[dict[str, int]] = None
+                        if has_unbounded_dynamic_role:
+                            resolved_counts = {}
+                            exclude_ids: set[int] = set()
+                            for r_name, r_def in roles_cfg.items():
+                                if not isinstance(r_def, dict):
+                                    continue
+                                selector = r_def.get("selector") or {}
+                                min_cnt = max(1, int(r_def.get("min_count") or 1))
+                                matched = await AccountSelectorService.resolve(
+                                    db,
+                                    owner_user_id,
+                                    selector,
+                                    exclude_account_ids=exclude_ids,
+                                    enforce_active=True,
+                                    require_logged_in=True,
+                                    allow_task_set=True,
+                                )
+                                exclude_ids.update(acc.id for acc in matched)
+                                sel_mode = (
+                                    str(selector.get("mode") or "by_tags").strip().lower()
+                                )
+                                if (
+                                    sel_mode in ("by_tags", "by_task_set")
+                                    and selector.get("limit") is None
+                                ):
+                                    resolved_counts[r_name] = max(len(matched), min_cnt)
+
+                        rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+                        cap = PlaybookService.estimate_rate_capacity(
+                            roles_cfg,
+                            snapshot.get("steps") or [],
+                            vars_map=snapshot.get("vars") or {},
+                            resolved_role_counts=resolved_counts,
+                            **rl_overrides,
+                        )
+                        if not cap.is_sufficient:
+                            raise PlaybookCapacityBlockedError(
+                                cap.warning or "当前限流配置容量不足，已阻止启动剧本",
+                                cap,
+                            )
+
+                    run = PlaybookRun(
+                        playbook_id=pb.id,
+                        owner_user_id=owner_user_id,
+                        snapshot_json=json.dumps(snapshot, ensure_ascii=False),
+                        resolved_roles_json="{}",
+                        context_vars_json=json.dumps(snapshot["vars"], ensure_ascii=False),
+                        current_step_index=0,
+                        status=PlaybookRunStatus.PENDING,
+                        trigger_source=effective_source,
+                        ignore_quota_check=effective_ignore_quota,
+                        execution_token=execution_token,
+                        heartbeat_at=now,
+                        started_at=now,
+                        created_at=now,
+                    )
+                    pb.last_run_at = now
+                    db.add(run)
+                    await db.flush()
+                    if effective_source == "scheduled":
+                        pb.last_schedule_status = "triggered"
+                        pb.last_schedule_message = f"已定时触发运行 #{run.id}"
+                        pb.last_schedule_checked_at = now
+                    await db.commit()
+                    run_id = run.id
 
             cancel_event = asyncio.Event()
             self._cancel_events[run_id] = cancel_event

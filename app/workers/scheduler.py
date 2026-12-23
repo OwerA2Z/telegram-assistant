@@ -336,10 +336,34 @@ async def resume_task_job(task_id: int) -> bool:
 
 
 async def add_playbook_job(playbook: Playbook) -> bool:
-    if playbook.trigger_type == PlaybookTriggerType.MANUAL:
+    if not playbook.is_active or playbook.trigger_type == PlaybookTriggerType.MANUAL:
         await remove_playbook_job(playbook.id)
         return False
-    trigger = build_trigger(playbook)
+    from app.services.playbook_quota import validate_playbook_trigger_config
+
+    tz = get_app_timezone()
+    try:
+        _, validated_cfg = validate_playbook_trigger_config(
+            playbook.trigger_type, playbook.trigger_config, tz=tz
+        )
+    except ValueError as exc:
+        await remove_playbook_job(playbook.id)
+        logger.warning(
+            f"Playbook job playbook_{playbook.id} skipped because trigger config is invalid: {exc}"
+        )
+        return False
+    if playbook.trigger_type == PlaybookTriggerType.DATE and is_date_task_expired(
+        playbook.trigger_type, validated_cfg, tz=tz
+    ):
+        await remove_playbook_job(playbook.id)
+        logger.info(f"Playbook job playbook_{playbook.id} skipped because date trigger expired")
+        return False
+    trigger = build_apscheduler_trigger(
+        playbook.trigger_type,
+        validated_cfg,
+        allow_interval_start_date=False,
+        tz=tz,
+    )
     job_id = f"playbook_{playbook.id}"
     scheduler.add_job(
         _execute_playbook,
@@ -351,6 +375,159 @@ async def add_playbook_job(playbook: Playbook) -> bool:
     )
     logger.info(f"Playbook job {job_id} added with trigger {playbook.trigger_type}")
     return True
+
+
+def get_playbook_next_run_at(
+    playbook: Playbook,
+    *,
+    quota_status=None,
+    now: Optional[datetime] = None,
+) -> Optional[datetime]:
+    """计算剧本下次预计触发时间（综合启用状态、配置有效性、过期 date、每日活跃窗口与满额跳至下期重置）。"""
+    if not playbook.is_active or playbook.trigger_type == PlaybookTriggerType.MANUAL:
+        return None
+
+    from app.services.playbook_quota import validate_playbook_trigger_config
+
+    tz = get_app_timezone()
+    if now is None:
+        now_utc = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now_utc = now.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now.astimezone(timezone.utc)
+    now_tz = now_utc.astimezone(tz)
+
+    try:
+        _, validated_cfg = validate_playbook_trigger_config(
+            playbook.trigger_type, playbook.trigger_config, tz=tz
+        )
+    except ValueError:
+        return None
+
+    if playbook.trigger_type == PlaybookTriggerType.DATE and is_date_task_expired(
+        playbook, now=now_utc, tz=tz
+    ):
+        return None
+
+    search_from = now_tz
+    is_exhausted = bool(getattr(quota_status, "is_exhausted", False))
+    next_reset_at = getattr(quota_status, "next_reset_at", None)
+    if is_exhausted and next_reset_at is not None:
+        reset_tz = (
+            next_reset_at.replace(tzinfo=tz)
+            if next_reset_at.tzinfo is None
+            else next_reset_at.astimezone(tz)
+        )
+        if reset_tz > search_from:
+            search_from = reset_tz
+
+    has_window = bool(playbook.daily_window_start and playbook.daily_window_end)
+
+    # CR-02：一次性 date 触发器直接比对唯一 run_date 与 search_from（含满额后的 next_reset_at）及每日窗口
+    if playbook.trigger_type == PlaybookTriggerType.DATE:
+        run_dt = parse_iso_datetime(validated_cfg["run_date"], tz=tz)
+        if run_dt < search_from:
+            return None
+        if has_window and not is_within_daily_window(
+            playbook.daily_window_start,
+            playbook.daily_window_end,
+            now=run_dt,
+            tz_name=getattr(tz, "key", None),
+        ):
+            return None
+        return run_dt
+
+    job = scheduler.get_job(f"playbook_{playbook.id}") if now is None else None
+    if job is not None and not is_exhausted and not has_window:
+        nrt = getattr(job, "next_run_time", None)
+        if nrt is not None:
+            nrt_tz = nrt.astimezone(tz)
+            return nrt_tz if nrt_tz >= search_from else None
+
+    try:
+        if job is not None and getattr(job, "trigger", None) is not None:
+            trigger = job.trigger
+        elif playbook.trigger_type == PlaybookTriggerType.INTERVAL:
+            seconds = validated_cfg["seconds"]
+            if validated_cfg.get("start_date"):
+                start_dt = parse_iso_datetime(validated_cfg["start_date"], tz=tz)
+            else:
+                start_dt = now_tz + timedelta(seconds=seconds)
+            trigger = IntervalTrigger(seconds=seconds, start_date=start_dt, timezone=tz)
+        else:
+            trigger = build_apscheduler_trigger(
+                playbook.trigger_type,
+                validated_cfg,
+                allow_interval_start_date=False,
+                tz=tz,
+            )
+
+        next_dt, _ = compute_next_windowed_fire_time(
+            trigger,
+            now_tz=search_from,
+            window_start=playbook.daily_window_start,
+            window_end=playbook.daily_window_end,
+            tz=tz,
+        )
+        if next_dt is not None and next_dt < search_from:
+            return None
+        return next_dt
+    except Exception as exc:
+        logger.debug(f"Compute next_run_at failed for playbook {playbook.id}: {exc}")
+        return None
+
+
+async def reload_all_active_playbook_jobs(db_factory=async_session_factory) -> dict[str, int]:
+    """时区变更后尽力重载所有已启用的定时剧本 Job（Best-Effort）。"""
+    from app.services.playbook_quota import validate_playbook_trigger_config
+
+    reloaded = 0
+    skipped_expired = 0
+    skipped_invalid = 0
+    failed = 0
+    tz = get_app_timezone()
+    async with db_factory() as db:
+        res = await db.execute(
+            select(Playbook).where(
+                Playbook.is_active == True,
+                Playbook.trigger_type != PlaybookTriggerType.MANUAL,
+            )
+        )
+        playbooks = list(res.scalars().all())
+
+    for pb in playbooks:
+        try:
+            try:
+                validate_playbook_trigger_config(pb.trigger_type, pb.trigger_config, tz=tz)
+            except ValueError as exc:
+                await remove_playbook_job(pb.id)
+                await _record_playbook_schedule_status(
+                    pb.id,
+                    "invalid_config",
+                    f"触发器配置无效，已跳过调度：{exc}",
+                    db_factory=db_factory,
+                )
+                skipped_invalid += 1
+                continue
+            if pb.trigger_type == PlaybookTriggerType.DATE and is_date_task_expired(pb):
+                await remove_playbook_job(pb.id)
+                skipped_expired += 1
+                continue
+            added = await add_playbook_job(pb)
+            if added:
+                reloaded += 1
+        except Exception as exc:
+            failed += 1
+            logger.warning(f"Reload playbook job {pb.id} failed after timezone update: {exc}")
+
+    return {
+        "total": len(playbooks),
+        "reloaded": reloaded,
+        "skipped_expired": skipped_expired,
+        "skipped_invalid": skipped_invalid,
+        "failed": failed,
+    }
 
 
 async def remove_playbook_job(playbook_id: int) -> bool:
@@ -588,20 +765,47 @@ async def _execute_task(
             logger.error(f"Task {task_id} enqueue error: {e}")
 
 
-async def _execute_playbook(playbook_id: int) -> None:
+async def _record_playbook_schedule_status(
+    playbook_id: int,
+    status: str,
+    message: str,
+    *,
+    db_factory=async_session_factory,
+) -> None:
+    """尽力记录最近一次定时调度检查/跳过状态与原因（Best-Effort）。"""
+    try:
+        async with db_factory() as db:
+            pb = await db.get(Playbook, playbook_id)
+            if pb is None:
+                return
+            pb.last_schedule_status = status
+            pb.last_schedule_message = message
+            pb.last_schedule_checked_at = datetime.now(timezone.utc)
+            await db.commit()
+    except Exception as exc:
+        logger.debug(f"Record schedule status failed for playbook {playbook_id}: {exc}")
+
+
+async def _execute_playbook(
+    playbook_id: int,
+    *,
+    db_factory=async_session_factory,
+) -> None:
     try:
         from app.services.maintenance_state import maintenance_gate
 
         if maintenance_gate.is_blocking():
-            logger.info(
-                f"Playbook {playbook_id} skipped because maintenance state is {maintenance_gate.state}"
+            msg = f"系统正在维护中（{maintenance_gate.state}），已跳过本次定时触发"
+            logger.info(f"Playbook {playbook_id} skipped: {msg}")
+            await _record_playbook_schedule_status(
+                playbook_id, "skipped_maintenance", msg, db_factory=db_factory
             )
             return
     except ImportError:
         pass
 
     owner_user_id: Optional[int] = None
-    async with async_session_factory() as db:
+    async with db_factory() as db:
         try:
             playbook = await db.get(Playbook, playbook_id)
             if not playbook or not playbook.is_active:
@@ -609,7 +813,15 @@ async def _execute_playbook(playbook_id: int) -> None:
             if not is_within_daily_window(
                 playbook.daily_window_start, playbook.daily_window_end
             ):
+                msg = (
+                    f"当前不在每日活跃窗口（{playbook.daily_window_start}~{playbook.daily_window_end}）内，"
+                    f"已跳过本次定时触发"
+                )
                 logger.info(f"Playbook {playbook_id} outside daily active window, skip")
+                playbook.last_schedule_status = "skipped_window"
+                playbook.last_schedule_message = msg
+                playbook.last_schedule_checked_at = datetime.now(timezone.utc)
+                await db.commit()
                 return
             owner_user_id = playbook.owner_user_id
         except Exception as exc:
@@ -618,29 +830,59 @@ async def _execute_playbook(playbook_id: int) -> None:
 
     if owner_user_id is not None:
         from app.services.account_selector_service import TaskSetSelectorError
+        from app.services.maintenance_state import MaintenanceBlockedError
 
         try:
             from app.workers.playbook_executor import (
+                PlaybookAlreadyRunningError,
                 PlaybookCapacityBlockedError,
+                PlaybookQuotaExceededError,
                 playbook_executor,
             )
 
             await playbook_executor.trigger_run(
                 playbook_id=playbook_id,
                 owner_user_id=owner_user_id,
-                db_factory=async_session_factory,
+                db_factory=db_factory,
+                trigger_source="scheduled",
+                enforce_quota_check=True,
+                ignore_quota_check=False,
                 enforce_rate_limit_check=True,
+            )
+        except PlaybookAlreadyRunningError as exc:
+            logger.info(f"Playbook {playbook_id} scheduled trigger skipped (running): {exc}")
+            await _record_playbook_schedule_status(
+                playbook_id, "skipped_running", str(exc), db_factory=db_factory
+            )
+        except PlaybookQuotaExceededError as exc:
+            logger.info(f"Playbook {playbook_id} scheduled trigger skipped (quota): {exc}")
+            await _record_playbook_schedule_status(
+                playbook_id, "skipped_quota", str(exc), db_factory=db_factory
             )
         except PlaybookCapacityBlockedError as exc:
             logger.warning(
                 f"Playbook {playbook_id} scheduled trigger blocked by rate-limit capacity check: {exc}"
             )
+            await _record_playbook_schedule_status(
+                playbook_id, "skipped_rate_limit", str(exc), db_factory=db_factory
+            )
         except TaskSetSelectorError as exc:
             logger.warning(
                 f"Playbook {playbook_id} scheduled trigger blocked by invalid task_set selector: {exc}"
             )
+            await _record_playbook_schedule_status(
+                playbook_id, "skipped_selector", str(exc), db_factory=db_factory
+            )
+        except MaintenanceBlockedError as exc:
+            logger.info(f"Playbook {playbook_id} scheduled trigger skipped (maintenance): {exc}")
+            await _record_playbook_schedule_status(
+                playbook_id, "skipped_maintenance", str(exc), db_factory=db_factory
+            )
         except Exception as exc:
             logger.error(f"Playbook {playbook_id} scheduled trigger error: {exc}")
+            await _record_playbook_schedule_status(
+                playbook_id, "trigger_error", f"定时触发异常: {exc}", db_factory=db_factory
+            )
 
 
 def start_scheduler():

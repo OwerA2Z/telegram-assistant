@@ -1,5 +1,6 @@
 import { type Key, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { PageHeader } from "../components/PageHeader";
 import {
   Button,
   Card,
@@ -609,10 +610,10 @@ export function Tasks() {
 
   return (
     <div>
-      <h2>任务管理</h2>
-      <div style={{ marginBottom: 12, color: "#666" }}>
-        支持传统单账号任务，以及按「标签池 / 多账号」错峰入队、每日活跃窗口、副本互斥避让、防重复入队与群限流自动顺延。任务集合派生的受管任务默认隔离显示，如需修改请前往「任务集合」。
-      </div>
+      <PageHeader
+        title="任务管理"
+        subtitle="支持单账号与按标签池多账号错峰调度、每日活跃窗口与防重复入队；任务集合派生任务默认隔离展示。"
+      />
       <Space
         style={{ marginBottom: 16, width: "100%", justifyContent: "space-between" }}
         wrap

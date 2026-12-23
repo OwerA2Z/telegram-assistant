@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { PageHeader } from "../components/PageHeader";
 import {
   Alert,
   Button,
@@ -303,12 +304,9 @@ export function Accounts() {
 
   return (
     <div>
-      <h2>发送账号管理</h2>
-      <Alert
-        type="info"
-        showIcon
-        style={{ marginBottom: 12 }}
-        message="可为每个账号维护标签池（如“大号”“挂机号”“元婴小号”）与自定义变量（在命令中用 {{account.变量名}} 引用），协同剧本执行期间会自动加互斥锁屏蔽日常任务。"
+      <PageHeader
+        title="账号管理"
+        subtitle="维护发送账号、标签池与自定义变量（{{account.变量名}}），协同剧本执行期间自动互斥保护。"
       />
       {disabledAccounts.length > 0 && (
         <Alert

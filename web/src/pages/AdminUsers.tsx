@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { PageHeader } from "../components/PageHeader";
 import {
   Button,
   Form,
@@ -148,21 +149,22 @@ export function AdminUsers() {
 
   return (
     <div>
-      <h2>管理员管理</h2>
-      <div style={{ marginBottom: 12, color: "#666" }}>
-        管理后台登录账号、密码与启停状态。当前登录账号允许改密码，但不能把自己禁用。
-      </div>
-      <Button
-        type="primary"
-        icon={<PlusOutlined />}
-        style={{ marginBottom: 16 }}
-        onClick={() => {
-          createForm.resetFields();
-          setCreateOpen(true);
-        }}
-      >
-        新增管理员
-      </Button>
+      <PageHeader
+        title="管理员管理"
+        subtitle="管理后台登录账号、密码与启停状态；当前登录账号允许改密码但不可禁用自身。"
+        extra={
+          <Button
+            type="primary"
+            icon={<PlusOutlined />}
+            onClick={() => {
+              createForm.resetFields();
+              setCreateOpen(true);
+            }}
+          >
+            新增管理员
+          </Button>
+        }
+      />
       <Table
         rowKey="id"
         columns={columns}

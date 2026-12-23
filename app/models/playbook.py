@@ -17,6 +17,12 @@ class PlaybookTriggerType(StrEnum):
     DATE = "date"
 
 
+class PlaybookQuotaPeriod(StrEnum):
+    NONE = "none"
+    DAILY = "daily"
+    WEEKLY = "weekly"
+
+
 class Playbook(Base, TimestampMixin):
     __tablename__ = "playbooks"
     __table_args__ = (
@@ -41,6 +47,23 @@ class Playbook(Base, TimestampMixin):
     trigger_config: Mapped[str] = mapped_column(Text, default="{}", server_default="{}", nullable=False)
     daily_window_start: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)
     daily_window_end: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)
+
+    quota_period: Mapped[str] = mapped_column(
+        String(16), default=PlaybookQuotaPeriod.NONE, server_default="none", nullable=False
+    )
+    quota_max_runs: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    quota_reset_time: Mapped[str] = mapped_column(
+        String(5), default="00:00", server_default="00:00", nullable=False
+    )
+    quota_week_start_day: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+
+    last_schedule_status: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    last_schedule_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    last_schedule_checked_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true(), nullable=False)
     exclusive_lock: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true(), nullable=False)

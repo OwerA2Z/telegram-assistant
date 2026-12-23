@@ -204,6 +204,30 @@ class PlaybookCapacityCheck(BaseModel):
     warning: Optional[str] = None
 
 
+class PlaybookQuotaStatus(BaseModel):
+    quota_period: Literal["none", "daily", "weekly"] = "none"
+    quota_max_runs: Optional[int] = None
+    quota_reset_time: str = "00:00"
+    quota_week_start_day: int = 1
+    used_count: int = 0
+    completed_count: int = 0
+    active_count: int = 0
+    remaining_count: Optional[int] = None
+    is_exhausted: bool = False
+    window_start: Optional[datetime] = None
+    window_end: Optional[datetime] = None
+    next_reset_at: Optional[datetime] = None
+    timezone: str = "Asia/Shanghai"
+
+
+def _reject_bool_int(v: Any, field_label: str) -> Any:
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        raise ValueError(f"{field_label} 不能为布尔值")
+    return v
+
+
 class PlaybookCreate(BaseModel):
     code: str = Field(min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=200)
@@ -214,6 +238,10 @@ class PlaybookCreate(BaseModel):
     trigger_config: str | dict[str, Any] = Field(default="{}")
     daily_window_start: Optional[str] = None
     daily_window_end: Optional[str] = None
+    quota_period: Literal["none", "daily", "weekly"] = "none"
+    quota_max_runs: Optional[int] = Field(default=None, ge=1, le=10000)
+    quota_reset_time: str = Field(default="00:00")
+    quota_week_start_day: int = Field(default=1, ge=1, le=7)
     is_active: bool = True
     exclusive_lock: bool = True
     max_lock_ttl_seconds: int = Field(default=600, ge=30, le=86400)
@@ -238,6 +266,28 @@ class PlaybookCreate(BaseModel):
     def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
         return _validate_hhmm(v)
 
+    @field_validator("quota_reset_time")
+    @classmethod
+    def check_quota_reset_time(cls, v: Optional[str]) -> str:
+        validated = _validate_hhmm(v)
+        return validated or "00:00"
+
+    @field_validator("quota_max_runs", mode="before")
+    @classmethod
+    def check_quota_max_runs_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "quota_max_runs")
+
+    @field_validator("quota_week_start_day", mode="before")
+    @classmethod
+    def check_quota_week_start_day_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "quota_week_start_day")
+
+    @model_validator(mode="after")
+    def validate_quota_fields(self) -> "PlaybookCreate":
+        if self.quota_period in ("daily", "weekly") and self.quota_max_runs is None:
+            raise ValueError("启用按日或按周周期配额时必须填写周期最大执行次数")
+        return self
+
 
 class PlaybookUpdate(BaseModel):
     code: Optional[str] = Field(default=None, min_length=1, max_length=100)
@@ -249,6 +299,10 @@ class PlaybookUpdate(BaseModel):
     trigger_config: Optional[str | dict[str, Any]] = None
     daily_window_start: Optional[str] = None
     daily_window_end: Optional[str] = None
+    quota_period: Optional[Literal["none", "daily", "weekly"]] = None
+    quota_max_runs: Optional[int] = Field(default=None, ge=1, le=10000)
+    quota_reset_time: Optional[str] = None
+    quota_week_start_day: Optional[int] = Field(default=None, ge=1, le=7)
     is_active: Optional[bool] = None
     exclusive_lock: Optional[bool] = None
     max_lock_ttl_seconds: Optional[int] = Field(default=None, ge=30, le=86400)
@@ -275,6 +329,24 @@ class PlaybookUpdate(BaseModel):
     def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
         return _validate_hhmm(v)
 
+    @field_validator("quota_reset_time")
+    @classmethod
+    def check_quota_reset_time(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        validated = _validate_hhmm(v)
+        return validated or "00:00"
+
+    @field_validator("quota_max_runs", mode="before")
+    @classmethod
+    def check_quota_max_runs_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "quota_max_runs")
+
+    @field_validator("quota_week_start_day", mode="before")
+    @classmethod
+    def check_quota_week_start_day_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "quota_week_start_day")
+
 
 class PlaybookOut(BaseModel):
     id: int
@@ -288,6 +360,18 @@ class PlaybookOut(BaseModel):
     trigger_config: str
     daily_window_start: Optional[str] = None
     daily_window_end: Optional[str] = None
+    quota_period: str = "none"
+    quota_max_runs: Optional[int] = None
+    quota_reset_time: str = "00:00"
+    quota_week_start_day: int = 1
+    quota_status: Optional[PlaybookQuotaStatus] = None
+    next_run_at: Optional[datetime] = None
+    active_run_id: Optional[int] = None
+    last_run_status: Optional[str] = None
+    last_schedule_status: Optional[str] = None
+    last_schedule_message: Optional[str] = None
+    last_schedule_checked_at: Optional[datetime] = None
+    app_timezone: Optional[str] = None
     is_active: bool
     exclusive_lock: bool
     max_lock_ttl_seconds: int
@@ -307,6 +391,7 @@ class PlaybookOut(BaseModel):
 class PlaybookListResponse(BaseModel):
     items: list[PlaybookOut]
     total: int
+    app_timezone: str = "Asia/Shanghai"
 
 
 class PlaybookRunStepOut(BaseModel):
@@ -337,6 +422,8 @@ class PlaybookRunOut(BaseModel):
     playbook_name: Optional[str] = None
     playbook_code: Optional[str] = None
     status: str
+    trigger_source: str = "manual"
+    ignore_quota_check: bool = False
     current_step_index: int
     resolved_roles: dict[str, list[int]] = Field(default_factory=dict)
     context_vars: dict[str, Any] = Field(default_factory=dict)
@@ -356,9 +443,25 @@ class PlaybookRunListResponse(BaseModel):
     total: int
 
 
+class PlaybookStatsOut(BaseModel):
+    total_playbooks: int = 0
+    active_playbooks: int = 0
+    scheduled_playbooks: int = 0
+    active_scheduled_playbooks: int = 0
+    quota_enabled_playbooks: int = 0
+    quota_exhausted_playbooks: int = 0
+    running_runs: int = 0
+    today_completed_runs: int = 0
+    today_failed_runs: int = 0
+    today_total_runs: int = 0
+    recent_runs: list[PlaybookRunOut] = Field(default_factory=list)
+    app_timezone: str = "Asia/Shanghai"
+
+
 class PlaybookRunNowRequest(BaseModel):
     vars: Optional[dict[str, Any]] = None
     ignore_rate_limit_check: bool = False
+    ignore_quota_check: bool = False
 
 
 class TestRegexRequest(BaseModel):

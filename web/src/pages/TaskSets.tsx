@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { PageHeader } from "../components/PageHeader";
 import {
   Alert,
   Badge,
@@ -1351,20 +1352,15 @@ export function TaskSets() {
 
   return (
     <div>
-      <Space
-        style={{ width: "100%", justifyContent: "space-between", marginBottom: 12 }}
-        wrap
-      >
-        <div>
-          <h2 style={{ margin: 0 }}>任务集合（挂机方案）</h2>
-          <div style={{ color: "#666", marginTop: 4 }}>
-            统一维护共享命令模板，按标签或逐个勾选绑定多账号并自定义执行时间；编辑命令模板不会丢失单账号个性化时间，也不会误启风控停用账号。
-          </div>
-        </div>
-        <Button type="primary" icon={<PlusOutlined />} onClick={openCreateSetModal}>
-          新建任务集合
-        </Button>
-      </Space>
+      <PageHeader
+        title="任务集合"
+        subtitle="统一维护共享命令模板，按标签或勾选绑定多账号并支持单账号偏移与覆写时间。"
+        extra={
+          <Button type="primary" icon={<PlusOutlined />} onClick={openCreateSetModal}>
+            新建任务集合
+          </Button>
+        }
+      />
 
       <Card
         size="small"

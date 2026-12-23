@@ -54,6 +54,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         username: uname,
         is_default_password: isDefaultPassword = false,
       } = res.data.data;
+      // CR-03：切换/新登录前取消所有在途请求并彻底清空 React Query 缓存，杜绝跨管理员缓存串号
+      await queryClient.cancelQueries();
+      queryClient.clear();
       localStorage.setItem("token", token);
       localStorage.setItem("username", uname);
       setState({
@@ -61,7 +64,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         username: uname,
         isDefaultPasswordHint: Boolean(isDefaultPassword),
       });
-      queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
     },
     [queryClient],
   );
@@ -70,7 +72,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     localStorage.removeItem("token");
     localStorage.removeItem("username");
     setState({ token: null, username: null, isDefaultPasswordHint: false });
-    queryClient.removeQueries({ queryKey: ["auth", "me"] });
+    // CR-03：退出登录立即取消所有在途请求并清空全部私有缓存
+    void queryClient.cancelQueries();
+    queryClient.clear();
   }, [queryClient]);
 
   const refreshMe = useCallback(async () => {

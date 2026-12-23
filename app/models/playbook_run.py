@@ -2,7 +2,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Optional
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -20,6 +20,11 @@ class PlaybookRunStatus(StrEnum):
     HUMAN_PAUSED = "human_paused"
 
 
+class PlaybookRunTriggerSource(StrEnum):
+    MANUAL = "manual"
+    SCHEDULED = "scheduled"
+
+
 ACTIVE_PLAYBOOK_RUN_STATUSES = (
     PlaybookRunStatus.PENDING,
     PlaybookRunStatus.LOCKING,
@@ -28,9 +33,17 @@ ACTIVE_PLAYBOOK_RUN_STATUSES = (
     PlaybookRunStatus.CLEANING,
 )
 
+QUOTA_COUNTING_PLAYBOOK_RUN_STATUSES = (
+    PlaybookRunStatus.COMPLETED,
+    *ACTIVE_PLAYBOOK_RUN_STATUSES,
+)
+
 
 class PlaybookRun(Base, TimestampMixin):
     __tablename__ = "playbook_runs"
+    __table_args__ = (
+        Index("ix_playbook_runs_pb_status_created", "playbook_id", "status", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     playbook_id: Mapped[Optional[int]] = mapped_column(
@@ -45,6 +58,15 @@ class PlaybookRun(Base, TimestampMixin):
     current_step_index: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     status: Mapped[str] = mapped_column(
         String(30), default=PlaybookRunStatus.PENDING, server_default="pending", nullable=False, index=True
+    )
+    trigger_source: Mapped[str] = mapped_column(
+        String(16),
+        default=PlaybookRunTriggerSource.MANUAL,
+        server_default="manual",
+        nullable=False,
+    )
+    ignore_quota_check: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
     )
     execution_token: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     lock_token: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)

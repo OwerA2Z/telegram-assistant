@@ -1,20 +1,26 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   Alert,
+  Badge,
   Button,
   Card,
   Checkbox,
+  Col,
   Descriptions,
   Drawer,
+  Dropdown,
   Form,
   Input,
   InputNumber,
   Modal,
   Popconfirm,
+  Progress,
+  Row,
   Segmented,
   Select,
   Space,
+  Statistic,
   Switch,
   Table,
   Tabs,
@@ -24,14 +30,23 @@ import {
   Typography,
   message,
 } from "antd";
+import type { MenuProps } from "antd";
 import {
+  ApartmentOutlined,
+  CalendarOutlined,
+  ClockCircleOutlined,
   CodeOutlined,
   DeleteOutlined,
   DownloadOutlined,
+  EditOutlined,
+  EllipsisOutlined,
   HistoryOutlined,
+  PauseCircleOutlined,
   PlayCircleOutlined,
   PlusOutlined,
+  SearchOutlined,
   StopOutlined,
+  ToolOutlined,
   UploadOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
@@ -52,6 +67,7 @@ import {
   updatePlaybook,
   type Playbook,
   type PlaybookCapacityCheck,
+  type PlaybookQuotaStatus,
   type PlaybookRoleConfig,
   type PlaybookRun,
   type PlaybookStep,
@@ -65,6 +81,15 @@ import {
 import { fetchGroups, type Group } from "../api/groups";
 import { fetchAccounts, type Account } from "../api/accounts";
 import { fetchAllTaskSets, type TaskSetSummary } from "../api/taskSets";
+import { PageHeader } from "../components/PageHeader";
+import {
+  PlaybookScheduleEditor,
+  formatPlaybookScheduleSummary,
+  formatQuotaRuleSummary,
+  validateScheduleQuotaValue,
+  type ScheduleQuotaValue,
+} from "../components/PlaybookScheduleEditor";
+import { formatIsoInTimeZone } from "../utils/timezone";
 import {
   PlaybookStepEditor,
   checkStepsLossless,
@@ -125,6 +150,18 @@ const runStatusColor: Record<string, string> = {
   human_paused: "magenta",
 };
 
+const runStatusLabel: Record<string, string> = {
+  pending: "排队中",
+  locking: "申请锁",
+  running: "执行中",
+  waiting: "等待回复",
+  cleaning: "清理中",
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已中止",
+  human_paused: "人工暂停",
+};
+
 const stepStatusColor: Record<string, string> = {
   running: "blue",
   success: "green",
@@ -133,6 +170,54 @@ const stepStatusColor: Record<string, string> = {
   human_paused: "magenta",
   skipped: "default",
 };
+
+const stepStatusLabel: Record<string, string> = {
+  running: "执行中",
+  success: "成功",
+  failed: "失败",
+  timeout: "超时",
+  human_paused: "人工暂停",
+  skipped: "已跳过",
+};
+
+const stepTypeLabel: Record<string, string> = {
+  send_command: "发送命令",
+  wait: "等待",
+  map_var: "变量映射",
+  loop: "循环",
+};
+
+const scheduleSkipLabel: Record<string, string> = {
+  skipped_quota: "配额已满跳过",
+  skipped_running: "运行中防重入",
+  skipped_window: "非活跃窗口跳过",
+  skipped_rate_limit: "限流容量拦截",
+  skipped_selector: "任务集合异常跳过",
+  skipped_maintenance: "维护中跳过",
+  invalid_config: "触发配置无效",
+  expired: "一次性已过期",
+  trigger_error: "定时触发异常",
+};
+
+const DEFAULT_SCHEDULE_QUOTA: ScheduleQuotaValue = {
+  trigger_type: "manual",
+  trigger_config: "{}",
+  daily_window_start: null,
+  daily_window_end: null,
+  quota_period: "none",
+  quota_max_runs: null,
+  quota_reset_time: "00:00",
+  quota_week_start_day: 1,
+};
+
+function formatRunDuration(startedAt?: string | null, completedAt?: string | null): string {
+  if (!startedAt || !completedAt) return "-";
+  const diffSec = Math.max(0, dayjs(completedAt).diff(dayjs(startedAt), "second"));
+  if (diffSec < 60) return `${diffSec} 秒`;
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  return secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分钟`;
+}
 
 function canVarsBeRows(vars: Record<string, unknown>): boolean {
   return Object.values(vars).every(
@@ -305,6 +390,15 @@ export function Playbooks() {
   const [form] = Form.useForm();
   const watchedRoles = Form.useWatch("roles_list", form) as RoleRowForm[] | undefined;
 
+  // 列表搜索与多维筛选
+  const [searchText, setSearchText] = useState("");
+  const [triggerFilter, setTriggerFilter] = useState<"all" | "manual" | "scheduled">("all");
+  const [activeFilter, setActiveFilter] = useState<"all" | "active" | "paused">("all");
+  const [quotaFilter, setQuotaFilter] = useState<"all" | "enabled" | "exhausted">("all");
+
+  // 定时与周期配额编辑状态（独立于后台轮询，打开弹窗期间绝不被覆盖）
+  const [scheduleQuota, setScheduleQuota] = useState<ScheduleQuotaValue>(DEFAULT_SCHEDULE_QUOTA);
+
   // 变量键值行 / JSON 双模编辑状态（独立于列表查询，绝不被后台轮询覆盖）
   const [varsMode, setVarsMode] = useState<"form" | "json">("form");
   const [varsRows, setVarsRows] = useState<VarRowItem[]>([]);
@@ -322,12 +416,15 @@ export function Playbooks() {
   const [cleanupJsonText, setCleanupJsonText] = useState("[]");
   const [cleanupLockedReason, setCleanupLockedReason] = useState<string | null>(null);
 
-  // 执行参数 & 容量告警确认弹窗（D6=B / D7=A；无损保留类型并仅提交明确修改的参数）
+  // 执行参数、周期配额与容量告警确认弹窗（D02 / D6=B / D7=A；无损保留类型并仅提交明确修改的参数）
   const [runModalRecord, setRunModalRecord] = useState<Playbook | null>(null);
   const [runModalVars, setRunModalVars] = useState<RunVarRowItem[]>([]);
   const [runModalCapacity, setRunModalCapacity] = useState<PlaybookCapacityCheck | null>(null);
   const [runModalBlockedMsg, setRunModalBlockedMsg] = useState<string | null>(null);
   const [forceIgnoreRateLimit, setForceIgnoreRateLimit] = useState(false);
+  const [runModalQuotaStatus, setRunModalQuotaStatus] = useState<PlaybookQuotaStatus | null>(null);
+  const [runModalQuotaMsg, setRunModalQuotaMsg] = useState<string | null>(null);
+  const [forceIgnoreQuota, setForceIgnoreQuota] = useState(false);
 
   // 正则测试器弹窗
   const [regexOpen, setRegexOpen] = useState(false);
@@ -348,7 +445,8 @@ export function Playbooks() {
 
   const { data: playbooksData, isLoading } = useQuery({
     queryKey: ["playbooks"],
-    queryFn: () => fetchPlaybooks(0, 100),
+    queryFn: () => fetchPlaybooks(0, 200),
+    refetchInterval: editOpen || Boolean(runModalRecord) ? false : 15_000,
   });
 
   const { data: groupsData } = useQuery({
@@ -434,25 +532,61 @@ export function Playbooks() {
       record,
       vars,
       ignoreRateLimitCheck,
+      ignoreQuotaCheck,
     }: {
       record: Playbook;
       vars?: Record<string, unknown>;
       ignoreRateLimitCheck?: boolean;
-    }) => runPlaybookNow(record.id, vars, ignoreRateLimitCheck),
+      ignoreQuotaCheck?: boolean;
+    }) => runPlaybookNow(record.id, vars, ignoreRateLimitCheck, ignoreQuotaCheck),
     onSuccess: (res, variables) => {
       message.success(`剧本已启动（Run #${res.run_id}）`);
       setRunModalRecord(null);
       setRunModalBlockedMsg(null);
       setForceIgnoreRateLimit(false);
+      setRunModalQuotaStatus(null);
+      setRunModalQuotaMsg(null);
+      setForceIgnoreQuota(false);
       setFilterPlaybookId(variables.record.id);
       setSelectedRunId(res.run_id);
       setRunsDrawerOpen(true);
+      qc.invalidateQueries({ queryKey: ["playbooks"] });
       qc.invalidateQueries({ queryKey: ["playbook-runs"] });
     },
     onError: (err: ApiBusinessError, variables) => {
       const respData = err.responseData as
-        | { rate_limit_blocked?: boolean; capacity_check?: PlaybookCapacityCheck }
+        | {
+            rate_limit_blocked?: boolean;
+            capacity_check?: PlaybookCapacityCheck;
+            quota_blocked?: boolean;
+            quota_status?: PlaybookQuotaStatus;
+            already_running?: boolean;
+            active_run_id?: number;
+          }
         | undefined;
+      if (respData?.already_running) {
+        message.warning(err.message || "该剧本当前已有正在执行的实例");
+        if (respData.active_run_id) {
+          setFilterPlaybookId(variables.record.id);
+          setSelectedRunId(respData.active_run_id);
+          setRunsDrawerOpen(true);
+        }
+        qc.invalidateQueries({ queryKey: ["playbooks"] });
+        return;
+      }
+      if (respData?.quota_blocked) {
+        setRunModalRecord(variables.record);
+        setRunModalVars((prev) =>
+          runModalRecord?.id === variables.record.id && prev.length > 0
+            ? prev
+            : varsObjectToRunRows(variables.record.vars ?? {}, variables.vars)
+        );
+        setRunModalQuotaStatus(respData.quota_status ?? variables.record.quota_status ?? null);
+        setRunModalQuotaMsg(err.message || "该剧本已达到周期配额上限");
+        setForceIgnoreQuota(false);
+        qc.invalidateQueries({ queryKey: ["playbooks"] });
+        return;
+      }
       if (respData?.rate_limit_blocked) {
         // 后端实查 DB 后触发容量阻断 -> 打开/更新确认弹窗供人工显式勾选强制放行，并无损保留变量与改值标记
         setRunModalRecord(variables.record);
@@ -523,8 +657,6 @@ export function Playbooks() {
     setEditRecord(null);
     form.resetFields();
     form.setFieldsValue({
-      trigger_type: "manual",
-      trigger_config: "{}",
       is_active: true,
       exclusive_lock: true,
       max_lock_ttl_seconds: 600,
@@ -544,6 +676,7 @@ export function Playbooks() {
         },
       ],
     });
+    setScheduleQuota({ ...DEFAULT_SCHEDULE_QUOTA });
     setVarsMode("form");
     setVarsRows([]);
     setVarsJsonText("{}");
@@ -595,10 +728,6 @@ export function Playbooks() {
       description: record.description,
       group_id: record.group_id ?? undefined,
       bot_identifier: record.bot_identifier ?? undefined,
-      trigger_type: record.trigger_type,
-      trigger_config: record.trigger_config || "{}",
-      daily_window_start: record.daily_window_start ?? undefined,
-      daily_window_end: record.daily_window_end ?? undefined,
       is_active: record.is_active,
       exclusive_lock: record.exclusive_lock,
       max_lock_ttl_seconds: record.max_lock_ttl_seconds,
@@ -606,6 +735,16 @@ export function Playbooks() {
       normalize_dot_prefix: record.normalize_dot_prefix,
       human_verify_keywords: record.human_verify_keywords ?? ["自证", "验证码", "举报机器人"],
       roles_list: rolesList,
+    });
+    setScheduleQuota({
+      trigger_type: record.trigger_type,
+      trigger_config: record.trigger_config || "{}",
+      daily_window_start: record.daily_window_start ?? null,
+      daily_window_end: record.daily_window_end ?? null,
+      quota_period: record.quota_period || "none",
+      quota_max_runs: record.quota_max_runs ?? null,
+      quota_reset_time: record.quota_reset_time || "00:00",
+      quota_week_start_day: record.quota_week_start_day || 1,
     });
 
     const recVars = record.vars ?? {};
@@ -783,18 +922,31 @@ export function Playbooks() {
           ? JSON.parse(cleanupJsonText || "[]")
           : cleanupValue;
 
+      const scheduleErr = validateScheduleQuotaValue(scheduleQuota);
+      if (scheduleErr) {
+        message.error(scheduleErr);
+        return;
+      }
+
       const payload: Record<string, unknown> = {
         code: String(vals.code || "").trim(),
         name: String(vals.name || "").trim(),
         description: String(vals.description || ""),
         group_id: vals.group_id ?? null,
         bot_identifier: vals.bot_identifier ? String(vals.bot_identifier).trim() : null,
-        trigger_type: vals.trigger_type,
-        trigger_config: String(vals.trigger_config || "{}"),
-        daily_window_start: vals.daily_window_start
-          ? String(vals.daily_window_start).trim()
+        trigger_type: scheduleQuota.trigger_type,
+        trigger_config: String(scheduleQuota.trigger_config || "{}"),
+        daily_window_start: scheduleQuota.daily_window_start
+          ? String(scheduleQuota.daily_window_start).trim()
           : null,
-        daily_window_end: vals.daily_window_end ? String(vals.daily_window_end).trim() : null,
+        daily_window_end: scheduleQuota.daily_window_end
+          ? String(scheduleQuota.daily_window_end).trim()
+          : null,
+        quota_period: scheduleQuota.quota_period,
+        quota_max_runs:
+          scheduleQuota.quota_period === "none" ? null : Number(scheduleQuota.quota_max_runs),
+        quota_reset_time: scheduleQuota.quota_reset_time || "00:00",
+        quota_week_start_day: Number(scheduleQuota.quota_week_start_day || 1),
         is_active: Boolean(vals.is_active),
         exclusive_lock: Boolean(vals.exclusive_lock),
         max_lock_ttl_seconds: Number(vals.max_lock_ttl_seconds ?? 600),
@@ -818,9 +970,38 @@ export function Playbooks() {
   };
 
   const handleClickExecute = (record: Playbook) => {
+    if (record.active_run_id) {
+      message.warning(`该剧本当前已有运行中实例 #${record.active_run_id}，已为您打开运行时间线`);
+      setFilterPlaybookId(record.id);
+      setSelectedRunId(record.active_run_id);
+      setRunsDrawerOpen(true);
+      return;
+    }
+
     const hasVars = record.vars && Object.keys(record.vars).length > 0;
     const capInsufficient = record.capacity_check && !record.capacity_check.is_sufficient;
     const staticUnknownOnly = isStaticUnknownOnlyTaskSet(record, record.capacity_check);
+    const quotaExhausted = Boolean(record.quota_status?.is_exhausted);
+
+    if (quotaExhausted) {
+      const qs = record.quota_status!;
+      const periodText = qs.quota_period === "daily" ? "今日" : "本周";
+      setRunModalRecord(record);
+      setRunModalVars(varsObjectToRunRows(record.vars ?? {}));
+      setRunModalCapacity(record.capacity_check ?? null);
+      setRunModalBlockedMsg(
+        capInsufficient && !staticUnknownOnly
+          ? (record.capacity_check?.warning ?? "限流容量不足")
+          : null
+      );
+      setForceIgnoreRateLimit(false);
+      setRunModalQuotaStatus(qs);
+      setRunModalQuotaMsg(
+        `该剧本${periodText}已执行 ${qs.used_count}/${qs.quota_max_runs} 次，已达到周期配额上限。`
+      );
+      setForceIgnoreQuota(false);
+      return;
+    }
 
     // CR-01：仅含任务集合且静态人数未知（非已知超限）时，无变量直接首发正常请求交后端实查；有变量弹中性参数窗不预勾选强制放行
     if (staticUnknownOnly) {
@@ -830,6 +1011,9 @@ export function Playbooks() {
         setRunModalCapacity(record.capacity_check ?? null);
         setRunModalBlockedMsg(null);
         setForceIgnoreRateLimit(false);
+        setRunModalQuotaStatus(record.quota_status ?? null);
+        setRunModalQuotaMsg(null);
+        setForceIgnoreQuota(false);
         return;
       }
       runNowMut.mutate({ record });
@@ -844,6 +1028,9 @@ export function Playbooks() {
         capInsufficient ? (record.capacity_check?.warning ?? "限流容量不足") : null
       );
       setForceIgnoreRateLimit(false);
+      setRunModalQuotaStatus(record.quota_status ?? null);
+      setRunModalQuotaMsg(null);
+      setForceIgnoreQuota(false);
       return;
     }
     runNowMut.mutate({ record });
@@ -851,13 +1038,18 @@ export function Playbooks() {
 
   const handleConfirmRunModal = () => {
     if (!runModalRecord) return;
-    const needForce = Boolean(
+    const needForceRateLimit = Boolean(
       runModalBlockedMsg ||
         (runModalCapacity &&
           !runModalCapacity.is_sufficient &&
           !isStaticUnknownOnlyTaskSet(runModalRecord, runModalCapacity))
     );
-    if (needForce && !forceIgnoreRateLimit) {
+    const needForceQuota = Boolean(runModalQuotaMsg || runModalQuotaStatus?.is_exhausted);
+    if (needForceQuota && !forceIgnoreQuota) {
+      message.warning("当前剧本周期配额已满，请勾选「忽略周期配额强制执行」后再确认");
+      return;
+    }
+    if (needForceRateLimit && !forceIgnoreRateLimit) {
       message.warning("请先勾选确认强制放行限流预检，或前往「系统设置 → 限流与队列」调整限流阈值后重试");
       return;
     }
@@ -871,7 +1063,8 @@ export function Playbooks() {
     runNowMut.mutate({
       record: runModalRecord,
       vars: overrideVars,
-      ignoreRateLimitCheck: needForce ? forceIgnoreRateLimit : false,
+      ignoreRateLimitCheck: needForceRateLimit ? forceIgnoreRateLimit : false,
+      ignoreQuotaCheck: needForceQuota ? forceIgnoreQuota : false,
     });
   };
 
@@ -988,52 +1181,224 @@ export function Playbooks() {
     );
   };
 
+  const allPlaybooks = playbooksData?.items ?? [];
+  const defaultAppTimezone =
+    playbooksData?.app_timezone ||
+    allPlaybooks.find((p) => p.app_timezone)?.app_timezone ||
+    "Asia/Shanghai";
+
+  const kpiStats = useMemo(() => {
+    const total = allPlaybooks.length;
+    const activeCount = allPlaybooks.filter((p) => p.is_active).length;
+    const scheduledCount = allPlaybooks.filter((p) => p.trigger_type !== "manual").length;
+    const activeScheduledCount = allPlaybooks.filter(
+      (p) => p.is_active && p.trigger_type !== "manual"
+    ).length;
+    const runningCount = allPlaybooks.filter((p) => p.active_run_id != null).length;
+    const quotaEnabledCount = allPlaybooks.filter((p) => p.quota_period !== "none").length;
+    const quotaExhaustedCount = allPlaybooks.filter((p) => p.quota_status?.is_exhausted).length;
+    return {
+      total,
+      activeCount,
+      scheduledCount,
+      activeScheduledCount,
+      runningCount,
+      quotaEnabledCount,
+      quotaExhaustedCount,
+    };
+  }, [allPlaybooks]);
+
+  const filteredPlaybooks = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return allPlaybooks.filter((pb) => {
+      if (q) {
+        const hitName = pb.name.toLowerCase().includes(q);
+        const hitCode = pb.code.toLowerCase().includes(q);
+        const hitDesc = (pb.description || "").toLowerCase().includes(q);
+        if (!hitName && !hitCode && !hitDesc) return false;
+      }
+      if (triggerFilter === "manual" && pb.trigger_type !== "manual") return false;
+      if (triggerFilter === "scheduled" && pb.trigger_type === "manual") return false;
+      if (activeFilter === "active" && !pb.is_active) return false;
+      if (activeFilter === "paused" && pb.is_active) return false;
+      if (quotaFilter === "enabled" && pb.quota_period === "none") return false;
+      if (quotaFilter === "exhausted" && !pb.quota_status?.is_exhausted) return false;
+      return true;
+    });
+  }, [allPlaybooks, searchText, triggerFilter, activeFilter, quotaFilter]);
+
   const columns = [
-    { title: "ID", dataIndex: "id", width: 60 },
     {
       title: "剧本名称 / Code",
-      width: 210,
+      width: 195,
       render: (_: unknown, record: Playbook) => (
         <div>
-          <div style={{ fontWeight: 600 }}>{record.name}</div>
-          <Tag color="geekblue" style={{ marginTop: 2 }}>
-            {record.code}
-          </Tag>
+          <Space size={6} align="center" wrap>
+            <span style={{ fontWeight: 600, color: "#0f172a" }}>{record.name}</span>
+            {record.active_run_id && (
+              <Badge status="processing" text={<span style={{ fontSize: 12, color: "#2563eb" }}>运行中</span>} />
+            )}
+          </Space>
+          <div style={{ marginTop: 4 }}>
+            <Tag color="geekblue" style={{ marginInlineEnd: 4 }}>
+              {record.code}
+            </Tag>
+            <Tag color={record.is_active ? "green" : "default"}>
+              {record.is_active ? "启用" : "暂停"}
+            </Tag>
+          </div>
         </div>
       ),
     },
     {
       title: "目标群 / Bot",
-      width: 170,
+      width: 125,
       render: (_: unknown, record: Playbook) => (
         <div>
-          <div>{record.group_name || (record.group_id ? `群组 #${record.group_id}` : "-")}</div>
+          <div style={{ color: "#1e293b", fontWeight: 500 }}>
+            {record.group_name || (record.group_id ? `群组 #${record.group_id}` : "-")}
+          </div>
           {record.bot_identifier && (
-            <span style={{ fontSize: 12, color: "#666" }}>{record.bot_identifier}</span>
+            <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+              {record.bot_identifier}
+            </div>
           )}
         </div>
       ),
     },
     {
-      title: "触发与互斥",
-      width: 160,
-      render: (_: unknown, record: Playbook) => (
-        <Space size={4} wrap>
-          <Tag>{record.trigger_type}</Tag>
-          {record.exclusive_lock && <Tag color="purple">独占锁 {record.max_lock_ttl_seconds}s</Tag>}
-          {record.normalize_dot_prefix && <Tag color="gold">。→.</Tag>}
-        </Space>
-      ),
+      title: "定时调度与下次触发",
+      width: 205,
+      render: (_: unknown, record: Playbook) => {
+        const pbTz = record.app_timezone || defaultAppTimezone;
+        const summary = formatPlaybookScheduleSummary(record, pbTz);
+        const isScheduled = record.trigger_type !== "manual";
+        const skipLabel = record.last_schedule_status
+          ? scheduleSkipLabel[record.last_schedule_status]
+          : undefined;
+        return (
+          <Space direction="vertical" size={3} style={{ width: "100%" }}>
+            <Space size={4} wrap>
+              <Tag color={isScheduled ? "blue" : "default"}>{summary}</Tag>
+              {isScheduled && record.daily_window_start && record.daily_window_end && (
+                <Tag color="cyan">
+                  {record.daily_window_start}~{record.daily_window_end}
+                </Tag>
+              )}
+            </Space>
+            {isScheduled && (
+              <div style={{ fontSize: 12, color: "#475569" }}>
+                下次：
+                {record.next_run_at
+                  ? formatIsoInTimeZone(record.next_run_at, pbTz, "MM-DD HH:mm")
+                  : record.is_active
+                  ? "无有效触发"
+                  : "已暂停"}
+              </div>
+            )}
+            {skipLabel && (
+              <Tooltip
+                title={
+                  <div>
+                    <div>{record.last_schedule_message || skipLabel}</div>
+                    {record.last_schedule_checked_at && (
+                      <div style={{ marginTop: 4, opacity: 0.8 }}>
+                        检查时间：
+                        {formatIsoInTimeZone(
+                          record.last_schedule_checked_at,
+                          pbTz,
+                          "MM-DD HH:mm:ss"
+                        )}
+                      </div>
+                    )}
+                  </div>
+                }
+              >
+                <Tag color="orange" icon={<WarningOutlined />} style={{ cursor: "help" }}>
+                  {skipLabel}
+                </Tag>
+              </Tooltip>
+            )}
+          </Space>
+        );
+      },
     },
     {
-      title: "角色 / 步骤 / 容量",
-      width: 200,
+      title: "周期配额",
+      width: 140,
+      render: (_: unknown, record: Playbook) => {
+        const qs = record.quota_status;
+        const pbTz = qs?.timezone || record.app_timezone || defaultAppTimezone;
+        if (!record.quota_period || record.quota_period === "none" || !record.quota_max_runs) {
+          return <Typography.Text type="secondary">不限</Typography.Text>;
+        }
+        const used = qs?.used_count ?? 0;
+        const max = qs?.quota_max_runs ?? record.quota_max_runs;
+        const pct = Math.min(100, Math.round((used / Math.max(1, max)) * 100));
+        const exhausted = Boolean(qs?.is_exhausted);
+        const periodLabel = record.quota_period === "daily" ? "今日" : "本周";
+        const ruleDesc = formatQuotaRuleSummary(
+          record.quota_period,
+          record.quota_max_runs,
+          record.quota_reset_time,
+          record.quota_week_start_day
+        );
+        return (
+          <Tooltip
+            title={
+              <div>
+                <div>{ruleDesc}</div>
+                <div>
+                  已完成 {qs?.completed_count ?? 0} 次，在途 {qs?.active_count ?? 0} 次，剩余{" "}
+                  {qs?.remaining_count ?? Math.max(0, max - used)} 次
+                </div>
+                {qs?.next_reset_at && (
+                  <div>
+                    下次重置：{formatIsoInTimeZone(qs.next_reset_at, pbTz, "MM-DD HH:mm")}（{pbTz}）
+                  </div>
+                )}
+              </div>
+            }
+          >
+            <div style={{ minWidth: 130 }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  fontSize: 12,
+                  marginBottom: 2,
+                }}
+              >
+                <span style={{ color: exhausted ? "#d97706" : "#334155", fontWeight: 500 }}>
+                  {periodLabel} {used}/{max}
+                </span>
+                {exhausted && (
+                  <Tag color="warning" style={{ marginInlineEnd: 0, lineHeight: "16px", fontSize: 11 }}>
+                    已满
+                  </Tag>
+                )}
+              </div>
+              <Progress
+                percent={pct}
+                size="small"
+                showInfo={false}
+                strokeColor={exhausted ? "#f59e0b" : "#2563eb"}
+              />
+            </div>
+          </Tooltip>
+        );
+      },
+    },
+    {
+      title: "规模与容量",
+      width: 148,
       render: (_: unknown, record: Playbook) => {
         const cap = record.capacity_check;
         return (
-          <Space direction="vertical" size={2}>
-            <span>
-              {Object.keys(record.roles ?? {}).length} 角色 / {record.steps?.length ?? 0} 步
+          <Space direction="vertical" size={3}>
+            <span style={{ fontSize: 12, color: "#475569" }}>
+              {Object.keys(record.roles ?? {}).length} 角色 · {record.steps?.length ?? 0} 步骤
+              {record.exclusive_lock ? ` · 锁${record.max_lock_ttl_seconds}s` : ""}
             </span>
             {cap &&
               (isAllRateLimitDisabled(cap) ? (
@@ -1069,138 +1434,297 @@ export function Playbooks() {
       },
     },
     {
-      title: "状态",
-      width: 80,
-      render: (_: unknown, record: Playbook) => (
-        <Tag color={record.is_active ? "green" : "orange"}>
-          {record.is_active ? "启用" : "暂停"}
-        </Tag>
-      ),
-    },
-    {
       title: "上次运行",
       dataIndex: "last_run_at",
-      width: 145,
-      render: (v?: string | null) => (v ? dayjs(v).format("MM-DD HH:mm:ss") : "-"),
+      width: 105,
+      render: (v: string | null | undefined, record: Playbook) => (
+        <div>
+          <div style={{ fontSize: 12, color: "#334155" }}>
+            {v
+              ? formatIsoInTimeZone(v, record.app_timezone || defaultAppTimezone, "MM-DD HH:mm")
+              : "-"}
+          </div>
+          {record.last_run_status && (
+            <Tag
+              color={runStatusColor[record.last_run_status] ?? "default"}
+              style={{ marginTop: 3, fontSize: 11 }}
+            >
+              {runStatusLabel[record.last_run_status] ?? record.last_run_status}
+            </Tag>
+          )}
+        </div>
+      ),
     },
     {
       title: "操作",
       key: "actions",
-      width: 310,
-      render: (_: unknown, record: Playbook) => (
-        <Space wrap>
-          <Button
-            size="small"
-            type="primary"
-            icon={<PlayCircleOutlined />}
-            loading={runNowMut.isPending}
-            onClick={() => handleClickExecute(record)}
-          >
-            执行
-          </Button>
-          <Button
-            size="small"
-            icon={<HistoryOutlined />}
-            onClick={() => {
+      width: 168,
+      render: (_: unknown, record: Playbook) => {
+        const moreItems: MenuProps["items"] = [
+          {
+            key: "runs",
+            icon: <HistoryOutlined />,
+            label: "运行记录",
+            onClick: () => {
               setFilterPlaybookId(record.id);
-              setSelectedRunId(null);
+              setSelectedRunId(record.active_run_id ?? null);
               setRunsDrawerOpen(true);
-            }}
-          >
-            记录
-          </Button>
-          {record.is_active ? (
-            <Button size="small" onClick={() => pauseMut.mutate(record.id)}>
-              暂停
+            },
+          },
+          {
+            key: "toggle",
+            icon: record.is_active ? <PauseCircleOutlined /> : <PlayCircleOutlined />,
+            label: record.is_active ? "暂停调度" : "启用剧本",
+            onClick: () =>
+              record.is_active
+                ? pauseMut.mutate(record.id)
+                : resumeMut.mutate(record.id),
+          },
+          { type: "divider" },
+          {
+            key: "delete",
+            icon: <DeleteOutlined />,
+            label: "删除剧本",
+            danger: true,
+            onClick: () => {
+              Modal.confirm({
+                title: `确认删除协同剧本「${record.name}」？`,
+                content: "删除后将同步移除定时调度任务，历史运行记录中的剧本关联将置空。",
+                okText: "确认删除",
+                okButtonProps: { danger: true },
+                cancelText: "取消",
+                onOk: () => deleteMut.mutate(record.id),
+              });
+            },
+          },
+        ];
+
+        return (
+          <Space size={6}>
+            <Tooltip
+              title={
+                record.active_run_id
+                  ? `运行中（Run #${record.active_run_id}），点击查看时间线`
+                  : record.quota_status?.is_exhausted
+                  ? "本周期配额已满，点击可查看配额或强制执行"
+                  : "立即触发执行"
+              }
+            >
+              <Button
+                size="small"
+                type="primary"
+                ghost={Boolean(record.active_run_id || record.quota_status?.is_exhausted)}
+                icon={<PlayCircleOutlined />}
+                loading={runNowMut.isPending}
+                onClick={() => handleClickExecute(record)}
+              >
+                {record.active_run_id ? "查看" : "执行"}
+              </Button>
+            </Tooltip>
+            <Button
+              size="small"
+              icon={<EditOutlined />}
+              onClick={() => openEditModal(record)}
+            >
+              编辑
             </Button>
-          ) : (
-            <Button size="small" onClick={() => resumeMut.mutate(record.id)}>
-              启用
-            </Button>
-          )}
-          <Button size="small" onClick={() => openEditModal(record)}>
-            编辑
-          </Button>
-          <Popconfirm title="确认删除该协同剧本？" onConfirm={() => deleteMut.mutate(record.id)}>
-            <Button size="small" danger>
-              删除
-            </Button>
-          </Popconfirm>
-        </Space>
-      ),
+            <Dropdown menu={{ items: moreItems }} trigger={["click"]} placement="bottomRight">
+              <Button size="small" icon={<EllipsisOutlined />} aria-label="更多操作" />
+            </Dropdown>
+          </Space>
+        );
+      },
     },
   ];
 
-  const needForceConfirm = Boolean(
+  const needForceRateLimit = Boolean(
     runModalBlockedMsg ||
       (runModalCapacity &&
         !runModalCapacity.is_sufficient &&
         !isStaticUnknownOnlyTaskSet(runModalRecord, runModalCapacity))
   );
+  const needForceQuota = Boolean(runModalQuotaMsg || runModalQuotaStatus?.is_exhausted);
+  const needAnyForceConfirm = needForceRateLimit || needForceQuota;
+  const canConfirmRun =
+    (!needForceRateLimit || forceIgnoreRateLimit) &&
+    (!needForceQuota || forceIgnoreQuota);
+
+  const toolsMenuItems: MenuProps["items"] = [
+    {
+      key: "import",
+      icon: <UploadOutlined />,
+      label: "导入命令集 JSON",
+      onClick: () => {
+        setImportPreview(null);
+        setImportOpen(true);
+      },
+    },
+    {
+      key: "export",
+      icon: <DownloadOutlined />,
+      label: "导出命令集 JSON",
+      onClick: () => void handleExport(),
+    },
+    { type: "divider" },
+    {
+      key: "regex",
+      icon: <CodeOutlined />,
+      label: "在线正则测试器",
+      onClick: () => {
+        setRegexResult(null);
+        regexForm.setFieldsValue({
+          sample_text: "【副本】开启成功，房间号：AB-9021，请在60秒内加入",
+          extract_vars_json:
+            '{"room_id": "(?:房间[号ID]*|编号)[：:\\\\s#]*([A-Za-z0-9_-]+)"}',
+          required_vars: ["room_id"],
+          success_keywords: [],
+          failure_keywords: ["冷却", "不足"],
+          human_verify_keywords: ["自证", "验证码", "举报机器人"],
+        });
+        setRegexOpen(true);
+      },
+    },
+  ];
 
   return (
-    <div>
-      <h2>协同剧本与动态命令集</h2>
-      <Alert
-        type="info"
-        showIcon
-        style={{ marginBottom: 14 }}
-        message="与具体玩法完全解耦的通用多账号协同引擎：支持后台从零可视化配置多角色、动态参与名单、有界循环、公告游标续接与归属隔离、正则提取、条件分支、预设映射、时间窗约束与三层限流容量预检。"
+    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <PageHeader
+        title="协同剧本"
+        subtitle={`支持可视化多角色编排、定时调度与按日/按周周期配额控制（系统时区：${defaultAppTimezone}）`}
+        extra={
+          <>
+            <Dropdown menu={{ items: toolsMenuItems }} trigger={["click"]}>
+              <Button icon={<ToolOutlined />}>工具箱</Button>
+            </Dropdown>
+            <Button
+              icon={<HistoryOutlined />}
+              onClick={() => {
+                setFilterPlaybookId(undefined);
+                setSelectedRunId(null);
+                setRunsDrawerOpen(true);
+              }}
+            >
+              全部运行记录
+            </Button>
+            <Button type="primary" icon={<PlusOutlined />} onClick={openCreateModal}>
+              新建协同剧本
+            </Button>
+          </>
+        }
       />
 
-      <Space style={{ marginBottom: 16 }} wrap>
-        <Button type="primary" icon={<PlusOutlined />} onClick={openCreateModal}>
-          新建协同剧本
-        </Button>
-        <Button
-          icon={<UploadOutlined />}
-          onClick={() => {
-            setImportPreview(null);
-            setImportOpen(true);
-          }}
-        >
-          导入命令集 JSON
-        </Button>
-        <Button icon={<DownloadOutlined />} onClick={() => void handleExport()}>
-          导出命令集 JSON
-        </Button>
-        <Button
-          icon={<CodeOutlined />}
-          onClick={() => {
-            setRegexResult(null);
-            regexForm.setFieldsValue({
-              sample_text: "【副本】开启成功，房间号：AB-9021，请在60秒内加入",
-              extract_vars_json: '{"room_id": "(?:房间[号ID]*|编号)[：:\\\\s#]*([A-Za-z0-9_-]+)"}',
-              required_vars: ["room_id"],
-              success_keywords: [],
-              failure_keywords: ["冷却", "不足"],
-              human_verify_keywords: ["自证", "验证码", "举报机器人"],
-            });
-            setRegexOpen(true);
-          }}
-        >
-          在线正则测试器
-        </Button>
-        <Button
-          icon={<HistoryOutlined />}
-          onClick={() => {
-            setFilterPlaybookId(undefined);
-            setSelectedRunId(null);
-            setRunsDrawerOpen(true);
-          }}
-        >
-          全部运行记录
-        </Button>
-      </Space>
+      {/* KPI 摘要条 */}
+      <Row gutter={[14, 14]}>
+        <Col xs={12} lg={6}>
+          <Card className="app-kpi-card" styles={{ body: { padding: "14px 18px" } }}>
+            <Statistic
+              title="启用 / 剧本总数"
+              value={`${kpiStats.activeCount} / ${kpiStats.total}`}
+              prefix={<ApartmentOutlined style={{ color: "#2563eb" }} />}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} lg={6}>
+          <Card className="app-kpi-card" styles={{ body: { padding: "14px 18px" } }}>
+            <Statistic
+              title="定时启用 / 定时总数"
+              value={`${kpiStats.activeScheduledCount} / ${kpiStats.scheduledCount}`}
+              prefix={<ClockCircleOutlined style={{ color: "#0284c7" }} />}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} lg={6}>
+          <Card className="app-kpi-card" styles={{ body: { padding: "14px 18px" } }}>
+            <Statistic
+              title="当前运行中剧本"
+              value={kpiStats.runningCount}
+              prefix={<PlayCircleOutlined style={{ color: "#16a34a" }} />}
+              valueStyle={kpiStats.runningCount > 0 ? { color: "#16a34a" } : undefined}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} lg={6}>
+          <Card className="app-kpi-card" styles={{ body: { padding: "14px 18px" } }}>
+            <Statistic
+              title="配额已满 / 已设配额"
+              value={`${kpiStats.quotaExhaustedCount} / ${kpiStats.quotaEnabledCount}`}
+              prefix={
+                <CalendarOutlined
+                  style={{
+                    color: kpiStats.quotaExhaustedCount > 0 ? "#d97706" : "#64748b",
+                  }}
+                />
+              }
+              valueStyle={kpiStats.quotaExhaustedCount > 0 ? { color: "#d97706" } : undefined}
+            />
+          </Card>
+        </Col>
+      </Row>
 
-      <Table
-        rowKey="id"
-        columns={columns}
-        dataSource={playbooksData?.items ?? []}
-        loading={isLoading}
-        pagination={false}
-        scroll={{ x: 1380 }}
-      />
+      {/* 筛选栏 + 列表 */}
+      <Card className="app-section-card" styles={{ body: { padding: 16 } }}>
+        <Space
+          style={{ width: "100%", justifyContent: "space-between", marginBottom: 14 }}
+          wrap
+          size={10}
+        >
+          <Space wrap size={10}>
+            <Input
+              allowClear
+              prefix={<SearchOutlined style={{ color: "#94a3b8" }} />}
+              placeholder="搜索剧本名称、Code 或描述"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              style={{ width: 250 }}
+            />
+            <Select
+              value={triggerFilter}
+              onChange={setTriggerFilter}
+              style={{ width: 120 }}
+              options={[
+                { label: "全部触发", value: "all" },
+                { label: "定时调度", value: "scheduled" },
+                { label: "仅手动", value: "manual" },
+              ]}
+            />
+            <Select
+              value={activeFilter}
+              onChange={setActiveFilter}
+              style={{ width: 112 }}
+              options={[
+                { label: "全部状态", value: "all" },
+                { label: "已启用", value: "active" },
+                { label: "已暂停", value: "paused" },
+              ]}
+            />
+            <Select
+              value={quotaFilter}
+              onChange={setQuotaFilter}
+              style={{ width: 120 }}
+              options={[
+                { label: "全部配额", value: "all" },
+                { label: "已设配额", value: "enabled" },
+                { label: "配额已满", value: "exhausted" },
+              ]}
+            />
+          </Space>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {playbooksData && playbooksData.total > allPlaybooks.length
+              ? `共显示 ${filteredPlaybooks.length} / 已加载 ${allPlaybooks.length}（总计 ${playbooksData.total} 个）`
+              : `共显示 ${filteredPlaybooks.length} / ${allPlaybooks.length} 个剧本`}
+          </Typography.Text>
+        </Space>
+
+        <Table
+          rowKey="id"
+          size="middle"
+          columns={columns}
+          dataSource={filteredPlaybooks}
+          loading={isLoading}
+          pagination={false}
+          scroll={{ x: 1086 }}
+        />
+      </Card>
 
       {/* 新建 / 编辑剧本弹窗 */}
       <Modal
@@ -1254,27 +1778,6 @@ export function Playbooks() {
                       </Form.Item>
                       <Form.Item name="bot_identifier" label="目标 Bot (@username 或 ID)" style={{ flex: 1 }}>
                         <Input placeholder="@your_game_bot" />
-                      </Form.Item>
-                    </Space>
-                    <Space style={{ width: "100%" }} size="middle" align="start">
-                      <Form.Item name="trigger_type" label="触发方式" style={{ width: 160 }}>
-                        <Select
-                          options={[
-                            { label: "manual（手动）", value: "manual" },
-                            { label: "interval（间隔）", value: "interval" },
-                            { label: "cron（定时）", value: "cron" },
-                            { label: "date（一次性）", value: "date" },
-                          ]}
-                        />
-                      </Form.Item>
-                      <Form.Item name="trigger_config" label="触发器配置 JSON" style={{ flex: 1 }}>
-                        <Input placeholder='{} 或 {"hour": 20, "minute": 0}' />
-                      </Form.Item>
-                      <Form.Item name="daily_window_start" label="窗口开始" style={{ width: 110 }}>
-                        <Input placeholder="08:00" />
-                      </Form.Item>
-                      <Form.Item name="daily_window_end" label="窗口结束" style={{ width: 110 }}>
-                        <Input placeholder="23:30" />
                       </Form.Item>
                     </Space>
                     <Space size="large" wrap>
@@ -1444,6 +1947,18 @@ export function Playbooks() {
                       )}
                     </Card>
                   </>
+                ),
+              },
+              {
+                key: "schedule",
+                label: "定时与周期配额",
+                forceRender: true,
+                children: (
+                  <PlaybookScheduleEditor
+                    value={scheduleQuota}
+                    onChange={setScheduleQuota}
+                    appTimezone={editRecord?.app_timezone ?? defaultAppTimezone}
+                  />
                 ),
               },
               {
@@ -1746,26 +2261,60 @@ export function Playbooks() {
         </Form>
       </Modal>
 
-      {/* 执行参数与 D6 容量告警确认弹窗 */}
+      {/* 执行参数、周期配额与限流容量确认弹窗 */}
       <Modal
         title={`执行剧本：${runModalRecord?.name ?? ""}`}
         open={Boolean(runModalRecord)}
-        width={640}
+        width={660}
         onCancel={() => {
           setRunModalRecord(null);
           setRunModalBlockedMsg(null);
           setForceIgnoreRateLimit(false);
+          setRunModalQuotaStatus(null);
+          setRunModalQuotaMsg(null);
+          setForceIgnoreQuota(false);
         }}
         onOk={handleConfirmRunModal}
-        okText={needForceConfirm ? "确认强制放行并执行" : "开始执行"}
+        okText={needAnyForceConfirm ? "确认强制放行并执行" : "开始执行"}
         okButtonProps={{
-          danger: needForceConfirm,
-          disabled: needForceConfirm && !forceIgnoreRateLimit,
+          danger: needAnyForceConfirm,
+          disabled: !canConfirmRun,
           loading: runNowMut.isPending,
         }}
       >
+        {needForceQuota && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 14 }}
+            message="周期执行配额已满提醒"
+            description={
+              <div>
+                <div>{runModalQuotaMsg || "该剧本已达到本周期执行上限。"}</div>
+                {runModalQuotaStatus && (
+                  <div style={{ marginTop: 6, fontSize: 12 }}>
+                    当前进度：已完成 {runModalQuotaStatus.completed_count} 次，在途{" "}
+                    {runModalQuotaStatus.active_count} 次（上限 {runModalQuotaStatus.quota_max_runs} 次）
+                    {runModalQuotaStatus.next_reset_at && (
+                      <>
+                        {" ｜ "}下次重置：
+                        {formatIsoInTimeZone(
+                          runModalQuotaStatus.next_reset_at,
+                          runModalQuotaStatus.timezone || defaultAppTimezone,
+                          "MM-DD HH:mm"
+                        )}
+                        （{runModalQuotaStatus.timezone || defaultAppTimezone}）
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            }
+          />
+        )}
+
         {runModalCapacity && !runModalCapacity.is_sufficient && (
-          needForceConfirm ? (
+          needForceRateLimit ? (
             <Alert
               type="error"
               showIcon
@@ -1900,14 +2449,24 @@ export function Playbooks() {
           </Card>
         )}
 
-        {needForceConfirm && (
-          <Checkbox
-            checked={forceIgnoreRateLimit}
-            onChange={(e) => setForceIgnoreRateLimit(e.target.checked)}
-          >
-            我已知晓容量风险，本次跳过启动预检强制放行（运行期仍严格受真实 RateLimiter 保护，撞限将中止失败）
-          </Checkbox>
-        )}
+        <Space direction="vertical" size={8} style={{ width: "100%" }}>
+          {needForceQuota && (
+            <Checkbox
+              checked={forceIgnoreQuota}
+              onChange={(e) => setForceIgnoreQuota(e.target.checked)}
+            >
+              忽略本周期次数配额限制，本次强制手动执行（将记录强推留痕）
+            </Checkbox>
+          )}
+          {needForceRateLimit && (
+            <Checkbox
+              checked={forceIgnoreRateLimit}
+              onChange={(e) => setForceIgnoreRateLimit(e.target.checked)}
+            >
+              我已知晓容量风险，本次跳过启动预检强制放行（运行期仍严格受真实 RateLimiter 保护，撞限将中止失败）
+            </Checkbox>
+          )}
+        </Space>
       </Modal>
 
       {/* 在线正则测试器 */}
@@ -2095,7 +2654,7 @@ export function Playbooks() {
       <Drawer
         title="协同剧本运行记录与步骤时间线"
         open={runsDrawerOpen}
-        width={960}
+        width={980}
         onClose={() => setRunsDrawerOpen(false)}
       >
         <Table
@@ -2105,29 +2664,47 @@ export function Playbooks() {
           dataSource={runsData?.items ?? []}
           pagination={false}
           columns={[
-            { title: "Run ID", dataIndex: "id", width: 80 },
-            { title: "剧本", dataIndex: "playbook_name", width: 180 },
+            { title: "编号", dataIndex: "id", width: 72, render: (v: number) => `#${v}` },
+            { title: "剧本", dataIndex: "playbook_name", width: 170 },
+            {
+              title: "触发来源",
+              dataIndex: "trigger_source",
+              width: 120,
+              render: (v: string, r: PlaybookRun) => (
+                <Space size={4} wrap>
+                  <Tag color={v === "scheduled" ? "blue" : "default"}>
+                    {v === "scheduled" ? "定时调度" : "手动执行"}
+                  </Tag>
+                  {r.ignore_quota_check && <Tag color="orange">强推配额</Tag>}
+                </Space>
+              ),
+            },
             {
               title: "状态",
               dataIndex: "status",
-              width: 110,
-              render: (v: string) => <Tag color={runStatusColor[v] ?? "default"}>{v}</Tag>,
+              width: 96,
+              render: (v: string) => (
+                <Tag color={runStatusColor[v] ?? "default"}>
+                  {runStatusLabel[v] ?? v}
+                </Tag>
+              ),
             },
             {
-              title: "上下文变量",
-              dataIndex: "context_vars",
-              render: (v?: Record<string, unknown>) =>
-                v && Object.keys(v).length > 0 ? <code>{JSON.stringify(v)}</code> : "-",
+              title: "耗时",
+              width: 90,
+              render: (_: unknown, r: PlaybookRun) =>
+                formatRunDuration(r.started_at, r.completed_at),
             },
             {
               title: "开始时间",
               dataIndex: "started_at",
               width: 140,
-              render: (v?: string | null) => (v ? dayjs(v).format("MM-DD HH:mm:ss") : "-"),
+              render: (v?: string | null) =>
+                v ? formatIsoInTimeZone(v, defaultAppTimezone, "MM-DD HH:mm:ss") : "-",
             },
             {
               title: "操作",
-              width: 170,
+              width: 150,
               render: (_: unknown, r: PlaybookRun) => (
                 <Space>
                   <Button size="small" onClick={() => setSelectedRunId(r.id)}>
@@ -2153,9 +2730,17 @@ export function Playbooks() {
           <Card
             size="small"
             style={{ marginTop: 16 }}
-            title={`Run #${runDetail.id} - ${runDetail.playbook_name || ""} 详情`}
+            title={`Run #${runDetail.id} - ${runDetail.playbook_name || ""} 执行详情`}
             extra={
-              <Tag color={runStatusColor[runDetail.status] ?? "default"}>{runDetail.status}</Tag>
+              <Space size={6}>
+                <Tag color={runDetail.trigger_source === "scheduled" ? "blue" : "default"}>
+                  {runDetail.trigger_source === "scheduled" ? "定时调度" : "手动执行"}
+                </Tag>
+                {runDetail.ignore_quota_check && <Tag color="orange">已强推配额</Tag>}
+                <Tag color={runStatusColor[runDetail.status] ?? "default"}>
+                  {runStatusLabel[runDetail.status] ?? runDetail.status}
+                </Tag>
+              </Space>
             }
           >
             {runDetail.error_message && (
@@ -2167,10 +2752,21 @@ export function Playbooks() {
               />
             )}
             <Descriptions size="small" column={2} bordered style={{ marginBottom: 16 }}>
+              <Descriptions.Item label="开始 / 耗时">
+                {runDetail.started_at
+                  ? formatIsoInTimeZone(
+                      runDetail.started_at,
+                      defaultAppTimezone,
+                      "YYYY-MM-DD HH:mm:ss"
+                    )
+                  : "-"}
+                {" · "}
+                {formatRunDuration(runDetail.started_at, runDetail.completed_at)}
+              </Descriptions.Item>
               <Descriptions.Item label="解析角色">
                 <code>{JSON.stringify(runDetail.resolved_roles)}</code>
               </Descriptions.Item>
-              <Descriptions.Item label="上下文变量">
+              <Descriptions.Item label="上下文变量" span={2}>
                 <code>{JSON.stringify(runDetail.context_vars)}</code>
               </Descriptions.Item>
             </Descriptions>
@@ -2184,14 +2780,18 @@ export function Playbooks() {
                   children: (
                     <div>
                       <Space wrap>
-                        <Tag color={s.phase === "cleanup" ? "orange" : "blue"}>{s.phase}</Tag>
+                        <Tag color={s.phase === "cleanup" ? "orange" : "blue"}>
+                          {s.phase === "cleanup" ? "失败清理" : "主流程"}
+                        </Tag>
                         <strong style={isSkipped ? { color: "#8c8c8c" } : undefined}>
                           {s.step_id}
                         </strong>
-                        <Tag>{s.step_type}</Tag>
+                        <Tag>{stepTypeLabel[s.step_type] ?? s.step_type}</Tag>
                         {isLoopBreak && <Tag color="default">循环提前跳出</Tag>}
                         {s.account_name && <Tag color="cyan">{s.account_name}</Tag>}
-                        <Tag color={stepStatusColor[s.status] ?? "default"}>{s.status}</Tag>
+                        <Tag color={stepStatusColor[s.status] ?? "default"}>
+                          {stepStatusLabel[s.status] ?? s.status}
+                        </Tag>
                         {s.duration_ms != null && (
                           <span style={{ fontSize: 12, color: "#888" }}>
                             {s.duration_ms.toFixed(0)}ms
@@ -2236,6 +2836,6 @@ export function Playbooks() {
           </Card>
         )}
       </Drawer>
-    </div>
+    </Space>
   );
 }

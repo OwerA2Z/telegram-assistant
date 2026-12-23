@@ -16,11 +16,18 @@ from app.schemas.playbook import (
     TestRegexResponse,
 )
 from app.services.group_service import GroupService
+from app.services.playbook_quota import batch_get_playbook_runtime_meta
 from app.services.playbook_service import PlaybookService
 from app.services.regex_matcher import test_regex_in_subprocess
 from app.services.system_setting_service import SystemSettingService
+from app.services.template_renderer import get_app_timezone
 from app.utils.response import error_response, success_response
-from app.workers.playbook_executor import PlaybookCapacityBlockedError, playbook_executor
+from app.workers.playbook_executor import (
+    PlaybookAlreadyRunningError,
+    PlaybookCapacityBlockedError,
+    PlaybookQuotaExceededError,
+    playbook_executor,
+)
 
 router = APIRouter(prefix="/api/playbooks", tags=["Playbooks"])
 
@@ -35,13 +42,21 @@ async def list_playbooks(
     items = await PlaybookService.get_all(db, current_user.id, skip=skip, limit=limit)
     total = await PlaybookService.count(db, current_user.id)
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    runtime_meta_map = await batch_get_playbook_runtime_meta(db, items)
+    tz = get_app_timezone()
+    tz_label = str(getattr(tz, "key", None) or tz)
     return success_response(
         PlaybookListResponse(
             items=[
-                PlaybookService.build_playbook_out(pb, rate_limit_overrides=rl_overrides)
+                PlaybookService.build_playbook_out(
+                    pb,
+                    rate_limit_overrides=rl_overrides,
+                    runtime_meta=runtime_meta_map.get(pb.id),
+                )
                 for pb in items
             ],
             total=total,
+            app_timezone=tz_label,
         ).model_dump()
     )
 
@@ -78,15 +93,28 @@ async def create_playbook(
 
     await PlaybookService.sync_scheduler_job(pb)
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
+    target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
     return success_response(
         PlaybookService.build_playbook_out(
-            fresh or pb, rate_limit_overrides=rl_overrides
+            target_pb,
+            rate_limit_overrides=rl_overrides,
+            runtime_meta=runtime_meta_map.get(target_pb.id),
         ).model_dump()
     )
 
 
 # R08：以下静态/运行子路由必须注册在 /{playbook_id} 之前
+@router.get("/stats")
+async def get_playbook_stats(
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    stats = await PlaybookService.get_stats(db, current_user.id)
+    return success_response(stats.model_dump())
+
+
 @router.post("/test-regex")
 async def test_playbook_regex(
     body: TestRegexRequest,
@@ -170,8 +198,13 @@ async def get_playbook(
     if not pb:
         return error_response("Playbook not found")
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    runtime_meta_map = await batch_get_playbook_runtime_meta(db, [pb])
     return success_response(
-        PlaybookService.build_playbook_out(pb, rate_limit_overrides=rl_overrides).model_dump()
+        PlaybookService.build_playbook_out(
+            pb,
+            rate_limit_overrides=rl_overrides,
+            runtime_meta=runtime_meta_map.get(pb.id),
+        ).model_dump()
     )
 
 
@@ -216,10 +249,14 @@ async def update_playbook(
 
     await PlaybookService.sync_scheduler_job(pb)
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
+    target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
     return success_response(
         PlaybookService.build_playbook_out(
-            fresh or pb, rate_limit_overrides=rl_overrides
+            target_pb,
+            rate_limit_overrides=rl_overrides,
+            runtime_meta=runtime_meta_map.get(target_pb.id),
         ).model_dump()
     )
 
@@ -254,8 +291,27 @@ async def run_playbook_now(
             db_factory=make_session_factory(db),
             override_vars=body.vars if body else None,
             wait_completion=False,
+            trigger_source="manual",
+            enforce_quota_check=True,
+            ignore_quota_check=bool(body.ignore_quota_check) if body else False,
             enforce_rate_limit_check=True,
             ignore_rate_limit_check=bool(body.ignore_rate_limit_check) if body else False,
+        )
+    except PlaybookAlreadyRunningError as exc:
+        return error_response(
+            str(exc),
+            data={
+                "already_running": True,
+                "active_run_id": exc.active_run_id,
+            },
+        )
+    except PlaybookQuotaExceededError as exc:
+        return error_response(
+            str(exc),
+            data={
+                "quota_blocked": True,
+                "quota_status": exc.quota_status.model_dump(),
+            },
         )
     except PlaybookCapacityBlockedError as exc:
         return error_response(
@@ -287,10 +343,14 @@ async def pause_playbook(
     if not pb:
         return error_response("Playbook not found")
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
+    target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
     return success_response(
         PlaybookService.build_playbook_out(
-            fresh or pb, rate_limit_overrides=rl_overrides
+            target_pb,
+            rate_limit_overrides=rl_overrides,
+            runtime_meta=runtime_meta_map.get(target_pb.id),
         ).model_dump()
     )
 
@@ -305,9 +365,13 @@ async def resume_playbook(
     if not pb:
         return error_response("Playbook not found")
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
+    target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
     return success_response(
         PlaybookService.build_playbook_out(
-            fresh or pb, rate_limit_overrides=rl_overrides
+            target_pb,
+            rate_limit_overrides=rl_overrides,
+            runtime_meta=runtime_meta_map.get(target_pb.id),
         ).model_dump()
     )

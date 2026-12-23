@@ -419,6 +419,56 @@ def _ensure_task_set_schema(sync_conn) -> None:
         )
 
 
+def _ensure_playbook_quota_schedule_columns(sync_conn) -> None:
+    """幂等补齐协同剧本周期配额、调度跳过观测字段与运行统计复合索引（兼容 SQLite 与 PostgreSQL）。"""
+    inspector = inspect(sync_conn)
+    is_sqlite = sync_conn.dialect.name == "sqlite"
+    ts_type = "TIMESTAMP" if is_sqlite else "TIMESTAMPTZ"
+    table_columns = {
+        table_name: {column["name"] for column in inspector.get_columns(table_name)}
+        for table_name in inspector.get_table_names()
+    }
+
+    def add_missing(table_name: str, definitions: dict[str, str]) -> None:
+        if table_name not in table_columns:
+            return
+        existing = table_columns[table_name]
+        for col_name, col_def in definitions.items():
+            if col_name not in existing:
+                sync_conn.execute(
+                    text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+                )
+                existing.add(col_name)
+
+    add_missing(
+        "playbooks",
+        {
+            "quota_period": "VARCHAR(16) NOT NULL DEFAULT 'none'",
+            "quota_max_runs": "INTEGER",
+            "quota_reset_time": "VARCHAR(5) NOT NULL DEFAULT '00:00'",
+            "quota_week_start_day": "INTEGER NOT NULL DEFAULT 1",
+            "last_schedule_status": "VARCHAR(32)",
+            "last_schedule_message": "TEXT",
+            "last_schedule_checked_at": ts_type,
+        },
+    )
+
+    add_missing(
+        "playbook_runs",
+        {
+            "trigger_source": "VARCHAR(16) NOT NULL DEFAULT 'manual'",
+            "ignore_quota_check": "BOOLEAN NOT NULL DEFAULT FALSE",
+        },
+    )
+    if "playbook_runs" in table_columns:
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_playbook_runs_pb_status_created "
+                "ON playbook_runs (playbook_id, status, created_at)"
+            )
+        )
+
+
 async def prepare_database() -> None:
     # 每次启动都做一次轻量自检，确保新增表和关键列能自动补齐。
     register_models()
@@ -428,6 +478,7 @@ async def prepare_database() -> None:
         await conn.run_sync(_ensure_queue_columns)
         await conn.run_sync(_ensure_playbook_engine_columns)
         await conn.run_sync(_ensure_task_set_schema)
+        await conn.run_sync(_ensure_playbook_quota_schedule_columns)
 
     async with async_session_factory() as db:
         # 最早执行高敏密钥解析、老库密文验真与原子持久化；失败严格 Fail-Closed 阻断后续密文写入。

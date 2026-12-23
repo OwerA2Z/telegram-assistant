@@ -142,6 +142,22 @@ export interface PlaybookCapacityCheck {
   warning?: string | null;
 }
 
+export interface PlaybookQuotaStatus {
+  quota_period: "none" | "daily" | "weekly";
+  quota_max_runs?: number | null;
+  quota_reset_time: string;
+  quota_week_start_day: number;
+  used_count: number;
+  completed_count: number;
+  active_count: number;
+  remaining_count?: number | null;
+  is_exhausted: boolean;
+  window_start?: string | null;
+  window_end?: string | null;
+  next_reset_at?: string | null;
+  timezone: string;
+}
+
 export interface Playbook {
   id: number;
   code: string;
@@ -154,6 +170,18 @@ export interface Playbook {
   trigger_config: string;
   daily_window_start?: string | null;
   daily_window_end?: string | null;
+  quota_period: "none" | "daily" | "weekly";
+  quota_max_runs?: number | null;
+  quota_reset_time: string;
+  quota_week_start_day: number;
+  quota_status?: PlaybookQuotaStatus | null;
+  next_run_at?: string | null;
+  active_run_id?: number | null;
+  last_run_status?: string | null;
+  last_schedule_status?: string | null;
+  last_schedule_message?: string | null;
+  last_schedule_checked_at?: string | null;
+  app_timezone?: string | null;
   is_active: boolean;
   exclusive_lock: boolean;
   max_lock_ttl_seconds: number;
@@ -198,6 +226,8 @@ export interface PlaybookRun {
   playbook_name?: string | null;
   playbook_code?: string | null;
   status: string;
+  trigger_source: "manual" | "scheduled" | string;
+  ignore_quota_check: boolean;
   current_step_index: number;
   resolved_roles: Record<string, number[]>;
   context_vars: Record<string, unknown>;
@@ -206,6 +236,21 @@ export interface PlaybookRun {
   completed_at?: string | null;
   heartbeat_at?: string | null;
   created_at?: string | null;
+}
+
+export interface PlaybookStats {
+  total_playbooks: number;
+  active_playbooks: number;
+  scheduled_playbooks: number;
+  active_scheduled_playbooks: number;
+  quota_enabled_playbooks: number;
+  quota_exhausted_playbooks: number;
+  running_runs: number;
+  today_completed_runs: number;
+  today_failed_runs: number;
+  today_total_runs: number;
+  recent_runs: PlaybookRun[];
+  app_timezone: string;
 }
 
 export interface PlaybookRunDetail extends PlaybookRun {
@@ -231,7 +276,7 @@ export interface TestRegexResult {
 
 export async function fetchPlaybooks(skip = 0, limit = 50) {
   const res = await api.get("/api/playbooks", { params: { skip, limit } });
-  return res.data.data as { items: Playbook[]; total: number };
+  return res.data.data as { items: Playbook[]; total: number; app_timezone?: string };
 }
 
 export async function createPlaybook(data: Record<string, unknown>) {
@@ -249,10 +294,16 @@ export async function deletePlaybook(id: number) {
   return res.data;
 }
 
+export async function fetchPlaybookStats() {
+  const res = await api.get("/api/playbooks/stats");
+  return res.data.data as PlaybookStats;
+}
+
 export async function runPlaybookNow(
   id: number,
   vars?: Record<string, unknown>,
-  ignoreRateLimitCheck?: boolean
+  ignoreRateLimitCheck?: boolean,
+  ignoreQuotaCheck?: boolean
 ) {
   const payload: Record<string, unknown> = {};
   if (vars && Object.keys(vars).length > 0) {
@@ -260,6 +311,9 @@ export async function runPlaybookNow(
   }
   if (ignoreRateLimitCheck) {
     payload.ignore_rate_limit_check = true;
+  }
+  if (ignoreQuotaCheck) {
+    payload.ignore_quota_check = true;
   }
   const res = await api.post(`/api/playbooks/${id}/run-now`, payload);
   return res.data.data as { run_id: number; status: string };

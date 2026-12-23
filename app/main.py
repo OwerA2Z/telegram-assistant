@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from typing import Any
 
@@ -34,7 +34,7 @@ from app.models.task import TaskStatus, TriggerType
 from app.services.message_engine import message_engine
 from app.services.system_setting_service import SystemSettingService
 from app.services.system_update_service import system_update_service
-from app.services.task_set_schedule import parse_iso_datetime
+from app.services.task_set_schedule import is_date_task_expired, parse_iso_datetime
 from app.services.telethon_client import telethon_manager
 from app.services.template_renderer import get_app_timezone, set_runtime_app_timezone
 from app.utils.logger import configure_logging
@@ -91,22 +91,49 @@ async def _load_active_tasks(db_factory=async_session_factory):
         logger.info(f"Loaded {loaded}/{len(tasks)} active tasks into scheduler")
 
 
-async def _load_active_playbooks():
-    async with async_session_factory() as db:
+async def _load_active_playbooks(db_factory=async_session_factory):
+    from app.services.playbook_quota import validate_playbook_trigger_config
+
+    tz = get_app_timezone()
+    now_utc = datetime.now(timezone.utc)
+    async with db_factory() as db:
         result = await db.execute(
             select(PlaybookModel).where(
                 PlaybookModel.is_active == True,
                 PlaybookModel.trigger_type != PlaybookTriggerType.MANUAL,
             )
         )
-        playbooks = result.scalars().all()
+        playbooks = list(result.scalars().all())
         loaded = 0
+        dirty = False
         for pb in playbooks:
             try:
-                await add_playbook_job(pb)
-                loaded += 1
+                try:
+                    validate_playbook_trigger_config(pb.trigger_type, pb.trigger_config, tz=tz)
+                except ValueError as exc:
+                    pb.last_schedule_status = "invalid_config"
+                    pb.last_schedule_message = f"触发器配置无效，启动加载已跳过：{exc}"
+                    pb.last_schedule_checked_at = now_utc
+                    dirty = True
+                    logger.warning(
+                        f"Playbook {pb.id} ({pb.code}) has invalid trigger config, skipped on startup: {exc}"
+                    )
+                    continue
+                if pb.trigger_type == PlaybookTriggerType.DATE and is_date_task_expired(
+                    pb, now=now_utc, tz=tz
+                ):
+                    pb.last_schedule_status = "expired"
+                    pb.last_schedule_message = "一次性定时触发时间已过期，启动加载已跳过"
+                    pb.last_schedule_checked_at = now_utc
+                    dirty = True
+                    continue
+                added = await add_playbook_job(pb)
+                if added:
+                    loaded += 1
             except Exception as exc:
                 logger.error(f"Failed to load playbook {pb.id} ({pb.code}) into scheduler: {exc}")
+        if dirty:
+            await db.commit()
         logger.info(f"Loaded {loaded}/{len(playbooks)} active scheduled playbooks into scheduler")
 
 

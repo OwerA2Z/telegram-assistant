@@ -1666,8 +1666,32 @@ async def test_ac06_zero_code_third_activity_checkin_snapshot_early_exit_and_iso
             run1_start = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=False)
             await asyncio.wait_for(round2_entered.wait(), timeout=3.0)
 
-            # 独立验证并发互斥：Run #1 持锁运行中，同账号并发启动被拒绝
-            run_conflict = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+            # 同剧本运行中再次触发 -> R02 防重入直接拦截
+            with pytest.raises(pe_module.PlaybookAlreadyRunningError):
+                await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
+
+            # 独立验证跨剧本同账号并发互斥：Run #1 持锁运行中，另一共享账号剧本并发启动被互斥锁拒绝
+            async with raw_factory() as db:
+                pb_orig = await db.get(Playbook, pb_id)
+                pb_conflict = Playbook(
+                    owner_user_id=pb_orig.owner_user_id,
+                    code=f"{pb_orig.code}_peer",
+                    name=f"{pb_orig.name}（互斥测试）",
+                    group_id=pb_orig.group_id,
+                    bot_identifier=pb_orig.bot_identifier,
+                    trigger_type="manual",
+                    exclusive_lock=True,
+                    max_lock_ttl_seconds=pb_orig.max_lock_ttl_seconds,
+                    vars_json=pb_orig.vars_json,
+                    roles_json=pb_orig.roles_json,
+                    steps_json=pb_orig.steps_json,
+                    on_failure_steps_json=pb_orig.on_failure_steps_json,
+                )
+                db.add(pb_conflict)
+                await db.commit()
+                pb_conflict_id = pb_conflict.id
+
+            run_conflict = await executor.trigger_run(pb_conflict_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
             assert run_conflict is not None and run_conflict.status == PlaybookRunStatus.FAILED
             assert "互斥锁" in (run_conflict.error_message or "") or "占用" in (run_conflict.error_message or "") or "锁" in (run_conflict.error_message or "")
 

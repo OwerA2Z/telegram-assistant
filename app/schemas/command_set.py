@@ -70,6 +70,10 @@ class CommandSetPlaybookItem(BaseModel):
     trigger_config: dict[str, Any] | str = Field(default_factory=dict)
     daily_window_start: Optional[str] = None
     daily_window_end: Optional[str] = None
+    quota_period: Literal["none", "daily", "weekly"] = "none"
+    quota_max_runs: Optional[int] = Field(default=None, ge=1, le=10000)
+    quota_reset_time: str = "00:00"
+    quota_week_start_day: int = Field(default=1, ge=1, le=7)
     is_active: bool = True
     exclusive_lock: bool = True
     max_lock_ttl_seconds: int = Field(default=600, ge=30, le=86400)
@@ -93,6 +97,12 @@ class CommandSetPlaybookItem(BaseModel):
     @classmethod
     def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
         return _validate_hhmm(v)
+
+    @field_validator("quota_reset_time")
+    @classmethod
+    def check_quota_reset_time(cls, v: Optional[str]) -> str:
+        validated = _validate_hhmm(v)
+        return validated or "00:00"
 
 
 class CommandSetBundleV1(BaseModel):

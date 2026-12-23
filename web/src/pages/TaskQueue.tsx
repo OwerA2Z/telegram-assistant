@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { PageHeader } from "../components/PageHeader";
 import { Button, Popconfirm, Select, Space, Table, Tag, Typography, message } from "antd";
 import { ReloadOutlined } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -157,10 +158,10 @@ export function TaskQueue() {
 
   return (
     <div>
-      <h2>任务队列</h2>
-      <div style={{ marginBottom: 12, color: "#666" }}>
-        同一账号按入队顺序串行执行，前一个任务完成后按系统等待配置调度下一个任务。
-      </div>
+      <PageHeader
+        title="任务队列"
+        subtitle="同一账号按入队顺序串行执行，支持按状态筛选、重试或取消待发队列。"
+      />
       <Space style={{ marginBottom: 16 }} wrap>
         <Select
           allowClear

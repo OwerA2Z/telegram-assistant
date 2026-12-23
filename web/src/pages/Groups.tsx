@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { PageHeader } from "../components/PageHeader";
 import {
   Button, Table, Tag, Space, Modal, Form, Input, InputNumber, Popconfirm, Switch, Select, message,
 } from "antd";
@@ -125,14 +126,23 @@ export function Groups() {
 
   return (
     <div>
-      <h2>群组管理</h2>
-      <Button type="primary" icon={<PlusOutlined />} onClick={() => {
-        setEditRecord(null);
-        form.resetFields();
-        setOpen(true);
-      }} style={{ marginBottom: 16 }}>
-        添加群组
-      </Button>
+      <PageHeader
+        title="群组管理"
+        subtitle="管理发送目标群组、频道与话题（Topic）配置，并支持群组可用性校验与测试发送。"
+        extra={
+          <Button
+            type="primary"
+            icon={<PlusOutlined />}
+            onClick={() => {
+              setEditRecord(null);
+              form.resetFields();
+              setOpen(true);
+            }}
+          >
+            添加群组
+          </Button>
+        }
+      />
       <Table rowKey="id" columns={columns} dataSource={data?.items ?? []} loading={isLoading} pagination={false} />
 
       <Modal

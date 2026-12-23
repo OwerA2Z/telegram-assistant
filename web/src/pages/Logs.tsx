@@ -1,4 +1,5 @@
 import { type Key, useMemo, useState } from "react";
+import { PageHeader } from "../components/PageHeader";
 import {
   Button,
   InputNumber,
@@ -220,10 +221,10 @@ export function Logs() {
 
   return (
     <div>
-      <h2>发送日志</h2>
-      <div style={{ marginBottom: 12, color: "#666" }}>
-        页面每 5 秒自动刷新一次，展示任务、协同剧本的发送内容、Bot 回复摘要与提取变量。
-      </div>
+      <PageHeader
+        title="发送日志"
+        subtitle="每 5 秒自动刷新，查看定时任务与协同剧本的发送记录、Bot 回复摘要与提取变量。"
+      />
       <Space style={{ marginBottom: 16 }} wrap>
         <Select
           placeholder="筛选状态"

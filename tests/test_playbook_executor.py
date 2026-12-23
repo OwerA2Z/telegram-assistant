@@ -288,7 +288,7 @@ async def test_ac09_five_player_success_member_shortage_cleanup_lock_race_and_ze
         async with raw_factory() as db:
             assert len((await db.execute(select(AccountExclusiveLock))).scalars().all()) == 0
 
-        # 3. 真实锁竞争：2 个同批剧本并发触发，仅 1 个加锁执行成功，另 1 个失败且零发信
+        # 3. 同剧本防重入拦截 + 跨剧本共享账号真实锁竞争：仅 1 个加锁执行成功，同剧本重入直接阻断，跨剧本抢锁失败且零发信
         first_in_wait = asyncio.Event()
         release_wait = asyncio.Event()
 
@@ -300,11 +300,23 @@ async def test_ac09_five_player_success_member_shortage_cleanup_lock_race_and_ze
         monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", fake_send_and_wait)
         monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", blocking_wait_bot)
 
+        async with raw_factory() as db:
+            pb_peer = _sample_dungeon_playbook(1)
+            pb_peer.code = "dungeon_xiaojigong_peer"
+            pb_peer.name = "北冥小极宫 并发抢锁测试"
+            db.add(pb_peer)
+            await db.commit()
+            pb_peer_id = pb_peer.id
+
         run_r1 = await executor.trigger_run(pb_id, 1, raw_factory, wait_completion=False)
         await asyncio.wait_for(first_in_wait.wait(), timeout=2.0)
 
-        # 第 1 个运行持有全员锁期间触发第 2 个运行 -> 必因锁竞争或无空闲账号失败
-        run_r2 = await executor.trigger_run(pb_id, 1, raw_factory, wait_completion=True)
+        # 同剧本运行中再次触发 -> 触发 R02 防重入拦截（不创建第二条 Run）
+        with pytest.raises(pe_module.PlaybookAlreadyRunningError):
+            await executor.trigger_run(pb_id, 1, raw_factory, wait_completion=True)
+
+        # 第 1 个运行持有全员锁期间触发共享同批账号的另一剧本 -> 必因锁竞争或无空闲账号失败
+        run_r2 = await executor.trigger_run(pb_peer_id, 1, raw_factory, wait_completion=True)
         assert run_r2.status == PlaybookRunStatus.FAILED
 
         # 放行第 1 个运行正常完成并解锁

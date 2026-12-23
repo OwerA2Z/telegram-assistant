@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 import re
 from typing import Any, Optional
@@ -9,8 +10,12 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
 from app.models.account import Account
-from app.models.playbook import Playbook, PlaybookTriggerType
-from app.models.playbook_run import PlaybookRun
+from app.models.playbook import Playbook, PlaybookQuotaPeriod, PlaybookTriggerType
+from app.models.playbook_run import (
+    ACTIVE_PLAYBOOK_RUN_STATUSES,
+    PlaybookRun,
+    PlaybookRunStatus,
+)
 from app.models.playbook_run_step import PlaybookRunStep
 from app.models.task_set import TaskSet
 from app.schemas.playbook import (
@@ -19,6 +24,16 @@ from app.schemas.playbook import (
     PlaybookRunDetailOut,
     PlaybookRunOut,
     PlaybookRunStepOut,
+    PlaybookStatsOut,
+)
+from app.services.playbook_quota import (
+    PlaybookRuntimeMeta,
+    _is_sqlite_session,
+    _to_db_utc,
+    batch_get_playbook_runtime_meta,
+    compute_quota_window,
+    validate_playbook_trigger_config,
+    validate_quota_config,
 )
 from app.services.regex_matcher import RegexValidationError, validate_regex_pattern
 from app.services.system_setting_service import (
@@ -29,12 +44,14 @@ from app.services.system_setting_service import (
 )
 from app.services.template_renderer import (
     TEMPLATE_PATTERN,
+    get_app_timezone,
     parse_json_dict,
     parse_json_list,
 )
 from app.workers.scheduler import (
     add_playbook_job,
     build_trigger,
+    get_playbook_next_run_at,
     pause_playbook_job,
     remove_playbook_job,
     resume_playbook_job,
@@ -96,6 +113,14 @@ def _to_plain_list(items: Any) -> list[dict[str, Any]]:
     if isinstance(items, str):
         return parse_json_list(items)
     return [item.model_dump() if hasattr(item, "model_dump") else item for item in items]
+
+
+def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _as_dict(obj: Any) -> dict[str, Any]:
@@ -603,6 +628,9 @@ class PlaybookService:
         "description",
         "trigger_type",
         "trigger_config",
+        "quota_period",
+        "quota_reset_time",
+        "quota_week_start_day",
         "is_active",
         "exclusive_lock",
         "max_lock_ttl_seconds",
@@ -682,6 +710,10 @@ class PlaybookService:
         steps: list[dict[str, Any]],
         on_failure_steps: list[dict[str, Any]],
         vars: Optional[dict[str, Any]] = None,
+        quota_period: str = "none",
+        quota_max_runs: Optional[int] = None,
+        quota_reset_time: str = "00:00",
+        quota_week_start_day: int = 1,
     ) -> None:
         """
         CR-C08 / R04 / R05 / R10：在修改任何 ORM 字段和 flush 之前，完成全量递归配置校验：
@@ -695,6 +727,13 @@ class PlaybookService:
         """
         if not code or not str(code).strip():
             raise ValueError("剧本 code 不能为空白字符串")
+
+        validate_quota_config(
+            quota_period=quota_period,
+            quota_max_runs=quota_max_runs,
+            quota_reset_time=quota_reset_time,
+            quota_week_start_day=quota_week_start_day,
+        )
 
         roles_dict = roles or {}
         for r_name, r_def in roles_dict.items():
@@ -1026,19 +1065,7 @@ class PlaybookService:
         PlaybookService.validate_steps_regex(on_failure_steps, path_prefix="cleanup")
 
         if trigger_type != PlaybookTriggerType.MANUAL:
-            try:
-                cfg_obj = json.loads(trigger_config or "{}")
-                if not isinstance(cfg_obj, dict):
-                    raise ValueError("trigger_config 必须为 JSON 对象")
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"触发器配置 JSON 无效: {exc}") from exc
-            dummy = type(
-                "_DummyPB", (), {"trigger_type": trigger_type, "trigger_config": trigger_config}
-            )()
-            try:
-                build_trigger(dummy)
-            except Exception as exc:
-                raise ValueError(f"触发器配置无效: {exc}") from exc
+            validate_playbook_trigger_config(trigger_type, trigger_config)
 
     @staticmethod
     async def validate_roles_resources(
@@ -1678,6 +1705,8 @@ class PlaybookService:
         pb: Playbook,
         *,
         rate_limit_overrides: Optional[dict[str, Any]] = None,
+        runtime_meta: Optional[PlaybookRuntimeMeta] = None,
+        now: Optional[datetime] = None,
     ) -> PlaybookOut:
         pb_vars = parse_json_dict(pb.vars_json)
         pb_roles = parse_json_dict(pb.roles_json)
@@ -1693,6 +1722,10 @@ class PlaybookService:
             )
         except Exception as exc:
             logger.debug(f"Playbook {pb.id} capacity check skipped: {exc}")
+        quota_status = runtime_meta.quota_status if runtime_meta is not None else None
+        next_run_at = get_playbook_next_run_at(pb, quota_status=quota_status, now=now)
+        tz = get_app_timezone()
+        tz_label = str(getattr(tz, "key", None) or tz)
         return PlaybookOut(
             id=pb.id,
             code=pb.code,
@@ -1705,6 +1738,18 @@ class PlaybookService:
             trigger_config=pb.trigger_config or "{}",
             daily_window_start=pb.daily_window_start,
             daily_window_end=pb.daily_window_end,
+            quota_period=str(getattr(pb, "quota_period", None) or PlaybookQuotaPeriod.NONE.value),
+            quota_max_runs=getattr(pb, "quota_max_runs", None),
+            quota_reset_time=str(getattr(pb, "quota_reset_time", None) or "00:00"),
+            quota_week_start_day=int(getattr(pb, "quota_week_start_day", None) or 1),
+            quota_status=quota_status,
+            next_run_at=next_run_at,
+            active_run_id=runtime_meta.active_run_id if runtime_meta is not None else None,
+            last_run_status=runtime_meta.last_run_status if runtime_meta is not None else None,
+            last_schedule_status=getattr(pb, "last_schedule_status", None),
+            last_schedule_message=getattr(pb, "last_schedule_message", None),
+            last_schedule_checked_at=_ensure_utc(getattr(pb, "last_schedule_checked_at", None)),
+            app_timezone=tz_label,
             is_active=bool(pb.is_active),
             exclusive_lock=bool(pb.exclusive_lock),
             max_lock_ttl_seconds=int(pb.max_lock_ttl_seconds or 600),
@@ -1716,9 +1761,9 @@ class PlaybookService:
             steps=pb_steps,
             on_failure_steps=pb_cleanup,
             capacity_check=cap_check,
-            last_run_at=pb.last_run_at,
-            created_at=pb.created_at,
-            updated_at=pb.updated_at,
+            last_run_at=_ensure_utc(pb.last_run_at),
+            created_at=_ensure_utc(pb.created_at),
+            updated_at=_ensure_utc(pb.updated_at),
         )
 
     @staticmethod
@@ -1745,8 +1790,8 @@ class PlaybookService:
             status=step.status,
             error_message=step.error_message,
             duration_ms=step.duration_ms,
-            started_at=step.started_at,
-            completed_at=step.completed_at,
+            started_at=_ensure_utc(step.started_at),
+            completed_at=_ensure_utc(step.completed_at),
         )
 
     @staticmethod
@@ -1760,14 +1805,16 @@ class PlaybookService:
             playbook_name=pb_name,
             playbook_code=pb_code,
             status=run.status,
+            trigger_source=str(getattr(run, "trigger_source", None) or "manual"),
+            ignore_quota_check=bool(getattr(run, "ignore_quota_check", False)),
             current_step_index=run.current_step_index,
             resolved_roles=parse_json_dict(run.resolved_roles_json),
             context_vars=parse_json_dict(run.context_vars_json),
             error_message=run.error_message,
-            started_at=run.started_at,
-            completed_at=run.completed_at,
-            heartbeat_at=run.heartbeat_at,
-            created_at=run.created_at,
+            started_at=_ensure_utc(run.started_at),
+            completed_at=_ensure_utc(run.completed_at),
+            heartbeat_at=_ensure_utc(run.heartbeat_at),
+            created_at=_ensure_utc(run.created_at),
         )
 
     @staticmethod
@@ -1839,6 +1886,14 @@ class PlaybookService:
         code = str(kwargs["code"]).strip()
         trigger_type = kwargs.get("trigger_type", PlaybookTriggerType.MANUAL)
         trigger_config = _dump_json(kwargs.get("trigger_config"), "{}")
+        quota_period, quota_max_runs, quota_reset_time, quota_week_start_day = (
+            validate_quota_config(
+                quota_period=kwargs.get("quota_period", PlaybookQuotaPeriod.NONE.value),
+                quota_max_runs=kwargs.get("quota_max_runs"),
+                quota_reset_time=kwargs.get("quota_reset_time", "00:00"),
+                quota_week_start_day=kwargs.get("quota_week_start_day", 1),
+            )
+        )
         vars_plain = _to_plain_dict(kwargs.get("vars"))
         roles_plain = _to_plain_dict(kwargs.pop("roles", {}))
         raw_steps = _to_plain_list(kwargs.pop("steps", []))
@@ -1853,6 +1908,10 @@ class PlaybookService:
             steps=raw_steps,
             on_failure_steps=raw_cleanup,
             vars=vars_plain,
+            quota_period=quota_period,
+            quota_max_runs=quota_max_runs,
+            quota_reset_time=quota_reset_time,
+            quota_week_start_day=quota_week_start_day,
         )
         await PlaybookService.validate_roles_resources(
             db,
@@ -1876,6 +1935,10 @@ class PlaybookService:
             trigger_config=trigger_config,
             daily_window_start=kwargs.get("daily_window_start"),
             daily_window_end=kwargs.get("daily_window_end"),
+            quota_period=quota_period,
+            quota_max_runs=quota_max_runs,
+            quota_reset_time=quota_reset_time,
+            quota_week_start_day=quota_week_start_day,
             is_active=bool(kwargs.get("is_active", True)),
             exclusive_lock=bool(kwargs.get("exclusive_lock", True)),
             max_lock_ttl_seconds=int(kwargs.get("max_lock_ttl_seconds", 600)),
@@ -1927,6 +1990,36 @@ class PlaybookService:
             if "trigger_config" in kwargs and kwargs["trigger_config"] is not None
             else (pb.trigger_config or "{}")
         )
+        merged_quota_period = (
+            kwargs["quota_period"]
+            if "quota_period" in kwargs and kwargs["quota_period"] is not None
+            else (getattr(pb, "quota_period", None) or PlaybookQuotaPeriod.NONE.value)
+        )
+        merged_quota_max_runs = (
+            kwargs["quota_max_runs"]
+            if "quota_max_runs" in kwargs
+            else getattr(pb, "quota_max_runs", None)
+        )
+        if merged_quota_period == PlaybookQuotaPeriod.NONE.value and "quota_max_runs" not in kwargs:
+            merged_quota_max_runs = None
+        merged_quota_reset_time = (
+            kwargs["quota_reset_time"]
+            if "quota_reset_time" in kwargs and kwargs["quota_reset_time"] is not None
+            else (getattr(pb, "quota_reset_time", None) or "00:00")
+        )
+        merged_quota_week_start_day = (
+            kwargs["quota_week_start_day"]
+            if "quota_week_start_day" in kwargs and kwargs["quota_week_start_day"] is not None
+            else int(getattr(pb, "quota_week_start_day", None) or 1)
+        )
+        merged_quota_period, merged_quota_max_runs, merged_quota_reset_time, merged_quota_week_start_day = (
+            validate_quota_config(
+                quota_period=merged_quota_period,
+                quota_max_runs=merged_quota_max_runs,
+                quota_reset_time=merged_quota_reset_time,
+                quota_week_start_day=merged_quota_week_start_day,
+            )
+        )
         merged_roles = (
             _to_plain_dict(kwargs["roles"])
             if "roles" in kwargs and kwargs["roles"] is not None
@@ -1957,6 +2050,10 @@ class PlaybookService:
             steps=raw_steps,
             on_failure_steps=raw_cleanup,
             vars=merged_vars,
+            quota_period=merged_quota_period,
+            quota_max_runs=merged_quota_max_runs,
+            quota_reset_time=merged_quota_reset_time,
+            quota_week_start_day=merged_quota_week_start_day,
         )
         await PlaybookService.validate_roles_resources(
             db,
@@ -1981,6 +2078,10 @@ class PlaybookService:
         pb.code = merged_code
         pb.trigger_type = merged_trigger_type
         pb.trigger_config = merged_trigger_config
+        pb.quota_period = merged_quota_period
+        pb.quota_max_runs = merged_quota_max_runs
+        pb.quota_reset_time = merged_quota_reset_time
+        pb.quota_week_start_day = merged_quota_week_start_day
         if "roles" in kwargs and kwargs["roles"] is not None:
             pb.roles_json = json.dumps(merged_roles, ensure_ascii=False)
         if "steps" in kwargs and kwargs["steps"] is not None:
@@ -1998,6 +2099,10 @@ class PlaybookService:
             "code",
             "trigger_type",
             "trigger_config",
+            "quota_period",
+            "quota_max_runs",
+            "quota_reset_time",
+            "quota_week_start_day",
             "roles",
             "steps",
             "on_failure_steps",
@@ -2103,3 +2208,104 @@ class PlaybookService:
             .where(PlaybookRun.id == run_id, PlaybookRun.owner_user_id == owner_user_id)
         )
         return res.scalar_one_or_none()
+
+    @staticmethod
+    async def get_stats(
+        db: AsyncSession,
+        owner_user_id: int,
+        *,
+        now: Optional[datetime] = None,
+    ) -> PlaybookStatsOut:
+        tz = get_app_timezone()
+        now_utc = (
+            now.replace(tzinfo=timezone.utc)
+            if now is not None and now.tzinfo is None
+            else (now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc))
+        )
+        now_tz = now_utc.astimezone(tz)
+        is_sqlite = _is_sqlite_session(db)
+
+        pb_res = await db.execute(
+            select(Playbook)
+            .where(Playbook.owner_user_id == owner_user_id)
+            .order_by(Playbook.id.desc())
+        )
+        playbooks = list(pb_res.scalars().all())
+        meta_map = await batch_get_playbook_runtime_meta(db, playbooks, now=now_utc)
+
+        total_playbooks = len(playbooks)
+        active_playbooks = sum(1 for pb in playbooks if pb.is_active)
+        scheduled_playbooks = sum(
+            1 for pb in playbooks if pb.trigger_type != PlaybookTriggerType.MANUAL
+        )
+        active_scheduled_playbooks = sum(
+            1
+            for pb in playbooks
+            if pb.is_active and pb.trigger_type != PlaybookTriggerType.MANUAL
+        )
+        quota_enabled_playbooks = sum(
+            1
+            for pb in playbooks
+            if (getattr(pb, "quota_period", None) or PlaybookQuotaPeriod.NONE.value)
+            != PlaybookQuotaPeriod.NONE.value
+        )
+        quota_exhausted_playbooks = sum(
+            1
+            for pb in playbooks
+            if pb.id in meta_map and meta_map[pb.id].quota_status.is_exhausted
+        )
+
+        running_res = await db.execute(
+            select(func.count(PlaybookRun.id)).where(
+                PlaybookRun.owner_user_id == owner_user_id,
+                PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
+            )
+        )
+        running_runs = int(running_res.scalar() or 0)
+
+        day_start, day_end = compute_quota_window("daily", now_tz=now_tz, reset_time="00:00")
+        assert day_start is not None and day_end is not None
+        today_res = await db.execute(
+            select(PlaybookRun.status, func.count(PlaybookRun.id))
+            .where(
+                PlaybookRun.owner_user_id == owner_user_id,
+                PlaybookRun.created_at >= _to_db_utc(day_start, is_sqlite=is_sqlite),
+                PlaybookRun.created_at < _to_db_utc(day_end, is_sqlite=is_sqlite),
+            )
+            .group_by(PlaybookRun.status)
+        )
+        today_total_runs = 0
+        today_completed_runs = 0
+        today_failed_runs = 0
+        for st, cnt in today_res.all():
+            c = int(cnt)
+            today_total_runs += c
+            st_val = st.value if hasattr(st, "value") else str(st)
+            if st_val == PlaybookRunStatus.COMPLETED.value:
+                today_completed_runs += c
+            elif st_val == PlaybookRunStatus.FAILED.value:
+                today_failed_runs += c
+
+        recent_res = await db.execute(
+            select(PlaybookRun)
+            .options(selectinload(PlaybookRun.playbook))
+            .where(PlaybookRun.owner_user_id == owner_user_id)
+            .order_by(PlaybookRun.id.desc())
+            .limit(5)
+        )
+        recent_runs = [PlaybookService.build_run_out(r) for r in recent_res.scalars().all()]
+
+        return PlaybookStatsOut(
+            total_playbooks=total_playbooks,
+            active_playbooks=active_playbooks,
+            scheduled_playbooks=scheduled_playbooks,
+            active_scheduled_playbooks=active_scheduled_playbooks,
+            quota_enabled_playbooks=quota_enabled_playbooks,
+            quota_exhausted_playbooks=quota_exhausted_playbooks,
+            running_runs=running_runs,
+            today_completed_runs=today_completed_runs,
+            today_failed_runs=today_failed_runs,
+            today_total_runs=today_total_runs,
+            recent_runs=recent_runs,
+            app_timezone=str(getattr(tz, "key", None) or tz),
+        )

@@ -1,4 +1,5 @@
-import { Tabs, Typography } from "antd";
+import { Tabs } from "antd";
+import { PageHeader } from "../components/PageHeader";
 import { AppGeneralTab } from "../components/settings/AppGeneralTab";
 import { RateLimitAndQueueTab } from "../components/settings/RateLimitAndQueueTab";
 import { WorkerAndPlaybookTab } from "../components/settings/WorkerAndPlaybookTab";
@@ -8,9 +9,10 @@ import { SystemUpdatesTab } from "../components/settings/SystemUpdatesTab";
 export function SystemSettings() {
   return (
     <div>
-      <Typography.Title level={3} style={{ marginTop: 0, marginBottom: 16 }}>
-        系统设置
-      </Typography.Title>
+      <PageHeader
+        title="系统设置"
+        subtitle="统一管理系统时区、Telegram API、发送限流、执行器租期、日志策略与在线更新。"
+      />
       <Tabs
         defaultActiveKey="app-general"
         items={[
