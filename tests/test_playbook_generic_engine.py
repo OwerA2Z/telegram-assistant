@@ -3415,3 +3415,411 @@ async def test_guxiu_mixia_real_bot_reply_and_fullwidth_join_count_e2e(monkeypat
         await _assert_all_locks_released(raw_factory)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ac12_real_engine_guxiu_multi_bot_placeholder_p1_pre_resolve_deadline_and_zero_db_session(
+    monkeypatch,
+):
+    """AC12：预解析期取消/失锁/跨窗零发信 + 真实 PlaybookExecutor×MessageEngine 多分身古修秘匣 + 占位编辑同轮 P1 精确停号 + I/O 零 DB Session。"""
+    from telethon import types as tl_types
+
+    # ---- 子场景 A：预解析阶段取消 / 失锁 / 仅预解析耗时跨过 absolute_deadline -> 均 0 次发信且返回 aborted ----
+    acc_pre = Account(
+        id=1,
+        owner_user_id=1,
+        name="主号",
+        session_data="pre_s1",
+        is_active=True,
+        account_type=AccountType.USER,
+    )
+    grp_pre = Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True)
+
+    # A1: 预解析期间 stop_event 置位 -> 0 发信
+    stop_ev = asyncio.Event()
+    sent_a1: list[str] = []
+
+    class _PreCancelClient:
+        def is_connected(self):
+            return True
+
+        async def disconnect(self):
+            return None
+
+        async def get_me(self):
+            return SimpleNamespace(id=90001, username="u1")
+
+        async def get_entity(self, target):
+            if str(target) == "@slow_bot":
+                stop_ev.set()
+                return tl_types.User(id=9999, bot=True, username="slow_bot")
+            return SimpleNamespace(id=-1001)
+
+        async def get_messages(self, entity, limit=25, min_id=0):
+            return [SimpleNamespace(id=100)]
+
+        async def send_message(self, entity, content):
+            sent_a1.append(content)
+            return SimpleNamespace(id=101)
+
+    monkeypatch.setattr(
+        me_module.telethon_manager,
+        "get_client",
+        lambda _s: asyncio.sleep(0, result=_PreCancelClient()),
+    )
+    res_a1 = await MessageEngine().send_and_wait_reply(
+        acc_pre,
+        grp_pre,
+        ".古修秘匣 20000",
+        bot_identifier="@slow_bot",
+        stop_event=stop_ev,
+    )
+    assert res_a1.success is False and res_a1.status == "aborted" and sent_a1 == []
+
+    # A2: 预解析期间失锁（before_send_check 返回错误）-> 0 发信
+    lock_lost = {"lost": False}
+    sent_a2: list[str] = []
+
+    class _PreLockLostClient(_PreCancelClient):
+        async def get_entity(self, target):
+            if str(target) == "@slow_bot":
+                lock_lost["lost"] = True
+                return tl_types.User(id=9999, bot=True, username="slow_bot")
+            return SimpleNamespace(id=-1001)
+
+        async def send_message(self, entity, content):
+            sent_a2.append(content)
+            return SimpleNamespace(id=101)
+
+    async def _check_lock():
+        return "独占锁已丢失" if lock_lost["lost"] else None
+
+    monkeypatch.setattr(
+        me_module.telethon_manager,
+        "get_client",
+        lambda _s: asyncio.sleep(0, result=_PreLockLostClient()),
+    )
+    res_a2 = await MessageEngine().send_and_wait_reply(
+        acc_pre,
+        grp_pre,
+        ".古修秘匣 20000",
+        bot_identifier="@slow_bot",
+        before_send_check=_check_lock,
+    )
+    assert res_a2.success is False and res_a2.status == "aborted" and sent_a2 == []
+
+    # A3: 仅预解析耗时跨过 absolute_deadline -> 0 发信
+    clock_a3 = {"t": 100.0}
+    sent_a3: list[str] = []
+
+    class _PreDeadlineClient(_PreCancelClient):
+        async def get_entity(self, target):
+            if str(target) == "@slow_bot":
+                clock_a3["t"] = 108.0  # 仅预解析就越过 deadline=105.0
+                return tl_types.User(id=9999, bot=True, username="slow_bot")
+            return SimpleNamespace(id=-1001)
+
+        async def send_message(self, entity, content):
+            sent_a3.append(content)
+            return SimpleNamespace(id=101)
+
+    monkeypatch.setattr(
+        me_module.telethon_manager,
+        "get_client",
+        lambda _s: asyncio.sleep(0, result=_PreDeadlineClient()),
+    )
+    res_a3 = await MessageEngine().send_and_wait_reply(
+        acc_pre,
+        grp_pre,
+        ".古修秘匣 20000",
+        bot_identifier="@slow_bot",
+        absolute_deadline=105.0,
+        clock=lambda: clock_a3["t"],
+    )
+    assert res_a3.success is False and res_a3.status == "aborted" and sent_a3 == []
+
+    # ---- 子场景 B & C：真实 PlaybookExecutor + 真实 MessageEngine + _TrackingSessionFactory ----
+    engine, raw_factory = await _make_db()
+    tracking_factory = _TrackingSessionFactory(raw_factory)
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 20)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(
+        pe_module.rate_limiter,
+        "check_all",
+        lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+    )
+
+    try:
+        async with raw_factory() as db:
+            db.add(AdminUser(id=1, username="admin_ac12", password_hash="x", is_active=True))
+            db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+            db.add_all(
+                [
+                    Account(
+                        id=1,
+                        owner_user_id=1,
+                        name="秘匣大号",
+                        session_data="ac12_s1",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["大号"]',
+                    ),
+                    Account(
+                        id=2,
+                        owner_user_id=1,
+                        name="秘匣道友2",
+                        session_data="ac12_s2",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                    Account(
+                        id=3,
+                        owner_user_id=1,
+                        name="秘匣道友3",
+                        session_data="ac12_s3",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                ]
+            )
+            await db.commit()
+
+        mixia_tpl = _get_template_playbook("activity_guxiu_mixia")
+        for s in mixia_tpl["steps"]:
+            if s.get("delay_between_members"):
+                s["delay_between_members"] = [0.0, 0.0]
+            if s.get("wait_reply"):
+                s["wait_reply"]["poll_interval_seconds"] = 0.05
+                s["wait_reply"]["timeout_seconds"] = 1.0
+            if s.get("type") == "wait":
+                s["poll_interval_seconds"] = 0.05
+                s["duration_seconds"] = 1.0
+
+        pb_id = await _create_pb_from_dict(
+            raw_factory, mixia_tpl, bot_identifier="@hantianzun*_bot"
+        )
+
+        class _MultiBotBus:
+            """支持多编号分身 Bot、占位编辑按 ID 重查并强制断言 I/O 期间零 DB Session 的真实传输总线。"""
+
+            def __init__(self, *, trigger_placeholder_p1: bool = False):
+                self.trigger_placeholder_p1 = trigger_placeholder_p1
+                self.next_id = 100
+                self.messages: list[dict[str, Any]] = []
+                self.sent_log: list[tuple[int, int, str]] = []
+                self.io_checks = 0
+                self.placeholder_mid: int | None = None
+                self.placeholder_edited = False
+                self.profiles = {
+                    1: (81001, "owner1", "大号"),
+                    2: (81002, "mate2", "二号"),
+                    3: (81003, "mate3", "三号"),
+                }
+                self.clones = [
+                    tl_types.User(id=95014, bot=True, username="hantianzun14_bot"),
+                    tl_types.User(id=95016, bot=True, username="hantianzun16_bot"),
+                ]
+                self.impostor_user = tl_types.User(
+                    id=95099, bot=False, username="hantianzun99_bot"
+                )
+                self.clone_idx = 0
+                self.join_n = 0
+                self.loot_n = 0
+
+            def _assert_zero_db_session(self):
+                self.io_checks += 1
+                assert tracking_factory.active_sessions == 0, (
+                    f"Telegram I/O 期间不得持有活跃 DB Session，当前={tracking_factory.active_sessions}"
+                )
+
+            def post_msg(self, sender_obj, text, *, reply_to_msg_id=None, entities=None):
+                self.next_id += 1
+                mid = self.next_id
+                self.messages.append(
+                    {
+                        "id": mid,
+                        "sender": sender_obj,
+                        "sender_id": sender_obj.id,
+                        "text": text,
+                        "reply_to_msg_id": reply_to_msg_id,
+                        "entities": list(entities or []),
+                        "date": datetime.now(timezone.utc),
+                    }
+                )
+                return mid
+
+            def _next_clone(self):
+                c = self.clones[self.clone_idx % len(self.clones)]
+                self.clone_idx += 1
+                return c
+
+            def _on_user_send(self, acc_id: int, mid: int, content: str):
+                # 先插入一条非 Bot 冒充者的混淆失败消息，确认被强类型门禁拒收
+                self.post_msg(
+                    self.impostor_user,
+                    "失败：冒充者干扰文案",
+                    reply_to_msg_id=mid,
+                )
+                clone = self._next_clone()
+                if content.startswith(".古修秘匣"):
+                    self.post_msg(
+                        clone,
+                        "🗝️ 【古修秘匣·召集】@owner1 发起成功，当前入局（1/4）",
+                        reply_to_msg_id=mid,
+                    )
+                elif content == ".共探秘匣":
+                    self.join_n += 1
+                    if self.trigger_placeholder_p1 and acc_id == 2:
+                        # 账号 2 先收到占位消息，下一轮按 ID 刷新时原地编辑为成功并同轮出现 P1 反挂机
+                        self.placeholder_mid = self.post_msg(
+                            clone,
+                            "正在推演禁纹，请稍候...",
+                            reply_to_msg_id=mid,
+                        )
+                    else:
+                        self.post_msg(
+                            clone,
+                            f"🗝️ 加入古修秘匣成功，当前入局（{self.join_n + 1}/4）",
+                            reply_to_msg_id=mid,
+                        )
+                elif content == ".破匣":
+                    self.post_msg(
+                        clone,
+                        "【古修秘匣】破匣成功，禁制轰开！请 .分宝",
+                        reply_to_msg_id=mid,
+                    )
+                elif content == ".分宝":
+                    self.loot_n += 1
+                    self.post_msg(clone, "分宝已登记", reply_to_msg_id=mid)
+                    if self.loot_n >= 3:
+                        self.post_msg(clone, "【古修秘匣】和平分宝结算完成！")
+
+            def make_client(self, acc_id: int):
+                bus = self
+                tg_uid, uname, fname = bus.profiles[acc_id]
+
+                class _Client:
+                    def __init__(self):
+                        self.connected = True
+
+                    def is_connected(self):
+                        return self.connected
+
+                    async def disconnect(self):
+                        self.connected = False
+
+                    async def get_me(self):
+                        bus._assert_zero_db_session()
+                        return SimpleNamespace(id=tg_uid, username=uname, first_name=fname)
+
+                    async def get_entity(self, target):
+                        bus._assert_zero_db_session()
+                        return SimpleNamespace(id=-1001)
+
+                    async def send_message(self, entity, content):
+                        bus._assert_zero_db_session()
+                        bus.next_id += 1
+                        mid = bus.next_id
+                        bus.messages.append(
+                            {
+                                "id": mid,
+                                "sender": tl_types.User(id=tg_uid, bot=False, username=uname),
+                                "sender_id": tg_uid,
+                                "text": content,
+                                "reply_to_msg_id": None,
+                                "entities": [],
+                                "date": datetime.now(timezone.utc),
+                            }
+                        )
+                        bus.sent_log.append((acc_id, mid, content))
+                        bus._on_user_send(acc_id, mid, content)
+                        return SimpleNamespace(id=mid)
+
+                    def _to_msg_obj(self, m: dict[str, Any]):
+                        reply_to = (
+                            SimpleNamespace(reply_to_msg_id=m["reply_to_msg_id"], reply_to_top_id=None)
+                            if m["reply_to_msg_id"] is not None
+                            else None
+                        )
+                        return SimpleNamespace(
+                            id=m["id"],
+                            out=(m["sender_id"] == tg_uid),
+                            from_id=tl_types.PeerUser(user_id=m["sender_id"]),
+                            sender=m["sender"],
+                            sender_id=m["sender_id"],
+                            raw_text=m["text"],
+                            date=m["date"],
+                            reply_to=reply_to,
+                            entities=m["entities"],
+                        )
+
+                    async def get_messages(self, entity, ids=None, limit=30, min_id=0, reverse=False):
+                        bus._assert_zero_db_session()
+                        if ids is not None and isinstance(ids, (list, tuple, set)):
+                            if (
+                                bus.trigger_placeholder_p1
+                                and bus.placeholder_mid in ids
+                                and not bus.placeholder_edited
+                            ):
+                                bus.placeholder_edited = True
+                                for row in bus.messages:
+                                    if row["id"] == bus.placeholder_mid:
+                                        row["text"] = "🗝️ 加入古修秘匣成功，当前入局（2/4）"
+                                # 同轮注入本方 P1 反挂机广播，验证压倒占位编辑成功并精确停账号 2
+                                bus.post_msg(
+                                    bus.clones[1],
+                                    "秘匣道友2 请发送 .自证 5566",
+                                    reply_to_msg_id=None,
+                                )
+                            id_set = set(ids)
+                            return [self._to_msg_obj(m) for m in bus.messages if m["id"] in id_set]
+                        rows = [m for m in bus.messages if m["id"] > (min_id or 0)]
+                        rows.sort(key=lambda r: r["id"], reverse=not reverse)
+                        return [self._to_msg_obj(m) for m in rows[:limit]]
+
+                return _Client()
+
+        # 子场景 B：多分身 @hantianzun*_bot 轮流回复完成 3 人古修秘匣全流程 + 零 DB Session
+        bus_ok = _MultiBotBus(trigger_placeholder_p1=False)
+        sess_map = {"ac12_s1": 1, "ac12_s2": 2, "ac12_s3": 3}
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus_ok.make_client(sess_map[sess])),
+        )
+        run_ok = await PlaybookExecutor().trigger_run(
+            pb_id, 1, tracking_factory, enforce_rate_limit_check=True, wait_completion=True
+        )
+        assert run_ok is not None and run_ok.status == PlaybookRunStatus.COMPLETED
+        assert bus_ok.io_checks > 0
+        await _assert_all_locks_released(raw_factory)
+
+        # 子场景 C：占位编辑为成功与同轮 P1 反挂机并存 -> HUMAN_PAUSED 且精确停账号 2，绝不发 .自证
+        bus_hv = _MultiBotBus(trigger_placeholder_p1=True)
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus_hv.make_client(sess_map[sess])),
+        )
+        run_hv = await PlaybookExecutor().trigger_run(
+            pb_id, 1, tracking_factory, enforce_rate_limit_check=True, wait_completion=True
+        )
+        assert run_hv is not None and run_hv.status == PlaybookRunStatus.HUMAN_PAUSED
+        assert bus_hv.io_checks > 0
+        assert all(".自证" not in txt for _, _, txt in bus_hv.sent_log)
+        async with raw_factory() as db:
+            a1 = await db.get(Account, 1)
+            a2 = await db.get(Account, 2)
+            a3 = await db.get(Account, 3)
+            assert a1.is_active is True
+            assert a2.is_active is False  # 精确停发信触发账号 2
+            assert a3.is_active is True
+        await _assert_all_locks_released(raw_factory)
+    finally:
+        await engine.dispose()
+
