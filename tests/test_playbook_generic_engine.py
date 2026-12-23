@@ -3248,3 +3248,170 @@ async def test_cr_code_07_plain_text_hv_broadcast_isolation_and_no_success_relax
         assert "玄武号" in (res_7c.bot_reply_text or "")
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_guxiu_mixia_real_bot_reply_and_fullwidth_join_count_e2e(monkeypatch):
+    """回归：古修秘匣真实 Bot 召集/入局文案（非 Reply TextUrl + UTF-16 emoji 偏移 + 人数不足提示 + 全角括号（4/4））端到端 4 人流转。"""
+    from telethon import types as tl_types
+
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 20)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(
+        pe_module.rate_limiter,
+        "check_all",
+        lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+    )
+
+    try:
+        async with raw_factory() as db:
+            db.add(AdminUser(id=1, username="admin_real", password_hash="x", is_active=True))
+            db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+            db.add_all(
+                [
+                    Account(
+                        id=1,
+                        owner_user_id=1,
+                        name="秘匣大号",
+                        session_data="real_s1",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["大号"]',
+                    ),
+                    Account(
+                        id=2,
+                        owner_user_id=1,
+                        name="秘匣道友2",
+                        session_data="real_s2",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                    Account(
+                        id=3,
+                        owner_user_id=1,
+                        name="秘匣道友3",
+                        session_data="real_s3",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                    Account(
+                        id=4,
+                        owner_user_id=1,
+                        name="秘匣道友4",
+                        session_data="real_s4",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                ]
+            )
+            await db.commit()
+
+        mixia_tpl = _get_template_playbook("activity_guxiu_mixia")
+        for s in mixia_tpl["steps"]:
+            if s.get("delay_between_members"):
+                s["delay_between_members"] = [0.0, 0.0]
+            if s.get("wait_reply"):
+                s["wait_reply"]["poll_interval_seconds"] = 0.05
+            if s.get("type") == "wait":
+                s["poll_interval_seconds"] = 0.05
+                s["duration_seconds"] = 2.0
+        mixia_pb_id = await _create_pb_from_dict(raw_factory, mixia_tpl, bot_identifier="@xiuxian_bot")
+
+        bus = _FakeTelegramGroupBus()
+        # 发起人无 Telegram username，模拟 Bot 通过 TextUrl(tg://user?id=80001) 显示 @hallopey
+        bus.register_account(1, 80001, "", "主魂一号")
+        bus.register_account(2, 80002, "mate2", "二号")
+        bus.register_account(3, 80003, "mate3", "三号")
+        bus.register_account(4, 80004, "mate4", "四号")
+
+        session_to_acc = {f"real_s{i}": i for i in range(1, 5)}
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus.make_client(session_to_acc[sess])),
+        )
+
+        def _utf16_offset(full_text: str, needle: str) -> tuple[int, int]:
+            idx = full_text.index(needle)
+            off = len(full_text[:idx].encode("utf-16-le")) // 2
+            length = len(needle.encode("utf-16-le")) // 2
+            return off, length
+
+        join_seq = {"n": 0}
+        loot_seq = {"n": 0}
+
+        def on_send_real(b: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            if text.startswith(".古修秘匣"):
+                # 真实现场 Bot 召集回复（非 Reply + TextUrl + emoji + .请离 @道友 + 人数不足自动退还筹码）
+                recruit_text = (
+                    "🗝️ 【古修秘匣·召集】（灵石豪赌场（每人押 20,000 灵石））\n"
+                    "@hallopey（今日 0/6） 在荒冢深处摸出一座流转禁纹的古修秘匣，正寻 3–4 位不同主魂道友 合力破禁！\n"
+                    "60 秒内发 .共探秘匣 入局（满 4 人秒开，满 3 人发起人可 .破匣；集结中发起人可 .请离 @道友，人数不足自动退还筹码）。\n"
+                    "每主魂每日限 6 局（打满不可再入）。当前入局（1/4）：@hallopey（今日 0/6）"
+                )
+                off, ln = _utf16_offset(recruit_text, "@hallopey")
+                b.post_bot_message(
+                    recruit_text,
+                    reply_to_msg_id=None,
+                    entities=[
+                        tl_types.MessageEntityTextUrl(
+                            offset=off, length=ln, url="tg://user?id=80001"
+                        )
+                    ],
+                )
+            elif text == ".共探秘匣":
+                join_seq["n"] += 1
+                uname = f"mate{acc_id}"
+                cur = join_seq["n"] + 1
+                if cur < 4:
+                    join_text = (
+                        f"🗝️ @{uname}（今日 0/6） 加入古修秘匣，集结中发起人可 .请离 @道友，人数不足自动退还筹码。\n"
+                        f"当前入局（{cur}/4）"
+                    )
+                else:
+                    # 4 人满员：全角括号（4/4）且单独拆一条「禁制轰开」验证全角 join_count="4" 能正确跳过 .破匣
+                    join_text = f"🗝️ @{uname}（今日 0/6） 加入古修秘匣！当前入局（4/4）"
+                off, ln = _utf16_offset(join_text, f"@{uname}")
+                b.post_bot_message(
+                    join_text,
+                    reply_to_msg_id=None,
+                    entities=[tl_types.MessageEntityMention(offset=off, length=ln)],
+                )
+                if cur == 4:
+                    b.post_bot_message("🗝️ 【古修秘匣】4 人满员，禁制轰开，请 45 秒内 .分宝！")
+            elif text == ".分宝":
+                loot_seq["n"] += 1
+                if loot_seq["n"] < 4:
+                    b.post_bot_message("分宝已登记", reply_to_msg_id=mid)
+                else:
+                    b.post_bot_message("【古修秘匣】全员完成，和平分宝结算完成！")
+
+        bus.on_send = on_send_real
+
+        run = await PlaybookExecutor().trigger_run(
+            mixia_pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True
+        )
+        assert run is not None and run.status == PlaybookRunStatus.COMPLETED
+        assert [c for _, _, c in bus.sent_log if c == ".破匣"] == []
+        assert [a for a, _, c in bus.sent_log if c == ".分宝"] == [1, 2, 3, 4]
+        async with raw_factory() as db:
+            steps = list(
+                (await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run.id)))
+                .scalars()
+                .all()
+            )
+            by_id = {s.step_id: s.status for s in steps}
+            assert by_id["open_box"] == PlaybookStepStatus.SUCCESS
+            assert by_id["break_box"] == PlaybookStepStatus.SKIPPED
+            assert by_id["wait_box_open"] == PlaybookStepStatus.SUCCESS
+            assert by_id["wait_settle"] == PlaybookStepStatus.SUCCESS
+        await _assert_all_locks_released(raw_factory)
+    finally:
+        await engine.dispose()

@@ -2,9 +2,11 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import json
 import re
 import time as time_module
-from typing import Any, Awaitable, Callable, Optional, Union
+from typing import Any, Awaitable, Callable, Iterable, Optional, Union
+from urllib.parse import parse_qs, urlparse
 
 from loguru import logger
 from telethon import functions, types
@@ -25,6 +27,19 @@ from app.services.template_renderer import TemplateRenderError, render_template
 settings = get_settings()
 
 MAX_STORED_BOT_REPLY_LENGTH = 2000
+
+# 从 account.custom_vars_json 中识别明确身份字段的白名单键（用于非 Reply @mention 归属匹配）
+_ACCOUNT_IDENTITY_VAR_KEYS = (
+    "dao_name",
+    "daohao",
+    "nickname",
+    "username",
+    "tg_username",
+    "mention_name",
+    "display_name",
+    "道号",
+    "昵称",
+)
 
 
 @dataclass
@@ -65,6 +80,9 @@ class TelethonSendSession:
     self_user_id: Optional[int] = None
     self_username: Optional[str] = None
     self_first_name: Optional[str] = None
+    self_last_name: Optional[str] = None
+    self_full_name: Optional[str] = None
+    self_extra_usernames: list[str] = field(default_factory=list)
 
     async def ensure_client(self):
         if self.client is not None:
@@ -85,10 +103,26 @@ class TelethonSendSession:
                 if me is not None:
                     uname = getattr(me, "username", None)
                     fname = getattr(me, "first_name", None)
+                    lname = getattr(me, "last_name", None)
                     if isinstance(uname, str) and uname.strip():
                         self.self_username = uname.strip().lstrip("@")
                     if isinstance(fname, str) and fname.strip():
                         self.self_first_name = fname.strip()
+                    if isinstance(lname, str) and lname.strip():
+                        self.self_last_name = lname.strip()
+                    if self.self_first_name and self.self_last_name:
+                        self.self_full_name = f"{self.self_first_name} {self.self_last_name}"
+                    # 收集 Telegram 附加/收藏用户名（me.usernames 中未停用的活跃项）
+                    extra_unames: list[str] = []
+                    for item in getattr(me, "usernames", None) or []:
+                        if getattr(item, "active", True) is False:
+                            continue
+                        raw_u = item if isinstance(item, str) else getattr(item, "username", None)
+                        if isinstance(raw_u, str) and raw_u.strip():
+                            cleaned = raw_u.strip().lstrip("@")
+                            if cleaned and cleaned != self.self_username and cleaned not in extra_unames:
+                                extra_unames.append(cleaned)
+                    self.self_extra_usernames = extra_unames
             except Exception:
                 pass
         return self.self_user_id
@@ -122,6 +156,9 @@ class TelethonSendSession:
         self.self_user_id = None
         self.self_username = None
         self.self_first_name = None
+        self.self_last_name = None
+        self.self_full_name = None
+        self.self_extra_usernames.clear()
 
     async def close(self) -> None:
         if self.client is not None:
@@ -132,6 +169,12 @@ class TelethonSendSession:
                 pass
             finally:
                 self.client = None
+
+
+# 识别紧跟在命令用法示例后的参数占位符（如 ".请离 @道友"），仅限同行空白，避免误伤换行后的真实 @提及
+_CMD_PLACEHOLDER_PREFIX_RE = re.compile(
+    r"(?:^|[ \t\n（(\[【：:;；,，、可发用])[\.。][^\s@，。；、!！?？()（）\[\]【】]{1,12}[ \t]+$"
+)
 
 
 class MessageEngine:
@@ -150,19 +193,34 @@ class MessageEngine:
 
     @staticmethod
     def _extract_sent_message_id(updates: Any) -> Optional[int]:
-        """从 Telethon SendMessageRequest 返回值中提取消息 ID（含 UpdateShortSentMessage 兜底）。"""
+        """从 Telethon SendMessageRequest 返回值中提取消息 ID（优先 UpdateMessageID 与 out=True，防活跃群误取他人消息 ID）。"""
         if updates is None:
             return None
         if isinstance(updates, types.UpdateShortSentMessage):
             return updates.id
-        for update_item in getattr(updates, "updates", []) or []:
+        update_items = list(getattr(updates, "updates", []) or [])
+        # 1. 优先提取 UpdateMessageID（MTProto 显式对应本次发送请求）
+        for update_item in update_items:
+            if isinstance(update_item, types.UpdateMessageID):
+                return update_item.id
+        # 2. 次选显式标记为己方发出（out=True）的新消息
+        for update_item in update_items:
             if isinstance(
                 update_item,
                 (types.UpdateNewMessage, types.UpdateNewChannelMessage),
             ):
-                return update_item.message.id
-            if isinstance(update_item, types.UpdateMessageID):
-                return update_item.id
+                msg = getattr(update_item, "message", None)
+                if getattr(msg, "out", False) is True and getattr(msg, "id", None) is not None:
+                    return msg.id
+        # 3. 兜底兼容未标注 out 的简化对象（仍排除明确标记 out=False 的他人消息）
+        for update_item in update_items:
+            if isinstance(
+                update_item,
+                (types.UpdateNewMessage, types.UpdateNewChannelMessage),
+            ):
+                msg = getattr(update_item, "message", None)
+                if getattr(msg, "out", None) is not False and getattr(msg, "id", None) is not None:
+                    return msg.id
         direct_id = getattr(updates, "id", None)
         if isinstance(direct_id, int):
             return direct_id
@@ -206,7 +264,8 @@ class MessageEngine:
             return True
         reply_to = getattr(msg, "reply_to", None)
         if not reply_to:
-            return False
+            # Telegram 论坛 General 主题（topic_id == 1）顶层非 Reply 消息通常无 reply_to 字段
+            return int(topic_id) == 1
         top_id = getattr(reply_to, "reply_to_top_id", None)
         reply_msg_id = getattr(reply_to, "reply_to_msg_id", None)
         if top_id is not None:
@@ -246,8 +305,8 @@ class MessageEngine:
     ) -> bool:
         """
         防串房核心规则：当消息不是直接回复本条 sent_message_id 时，
-        若其 reply_to_msg_id 明确指向其他普通消息（既非 sent_message_id 也非论坛 topic_id），
-        说明 Bot 正在回复群内他人，必须排除！
+        若其 reply_to_msg_id 明确指向其他普通消息（既非 sent_message_id 也非论坛 topic_id，
+        含 sent_message_id 缺失导致目标未知的情况），一律判定为非本方直回，防止误当广播放行。
         """
         reply_to = getattr(msg, "reply_to", None)
         if not reply_to:
@@ -261,6 +320,99 @@ class MessageEngine:
             # 论坛顶层普通发言在 Telethon 中表现为 reply_to_msg_id == topic_id
             return False
         return True
+
+    @staticmethod
+    def _utf16_span_to_py_span(text: str, offset: int, length: int) -> Optional[tuple[int, int]]:
+        """将 Telegram UTF-16 码元区间 (offset, length) 精确映射为 Python 字符索引区间 [start, end)。"""
+        if not text or offset < 0 or length <= 0:
+            return None
+        target_start = offset
+        target_end = offset + length
+        py_start: Optional[int] = None
+        py_end: Optional[int] = None
+        utf16_pos = 0
+        for idx, ch in enumerate(text):
+            if py_start is None and utf16_pos >= target_start:
+                py_start = idx
+            utf16_pos += 2 if ord(ch) > 0xFFFF else 1
+            if py_start is not None and utf16_pos >= target_end:
+                py_end = idx + 1
+                break
+        if py_start is None:
+            return None
+        if py_end is None:
+            py_end = len(text)
+        return (py_start, py_end)
+
+    @staticmethod
+    def _is_command_placeholder_mention(text: str, at_index: int) -> bool:
+        """判断位于 at_index 的 @token 是否属于帮助文案中的命令参数占位符（如 `.请离 @道友`）。"""
+        if not text or at_index <= 0:
+            return False
+        return bool(_CMD_PLACEHOLDER_PREFIX_RE.search(text[:at_index]))
+
+    @staticmethod
+    def _slice_utf16(text: str, offset: int, length: int) -> str:
+        """按 Telegram UTF-16 码元偏移安全截取实体文本，避免 emoji（如 🗝️）导致 Python 索引错位。"""
+        if not text or offset < 0 or length <= 0:
+            return ""
+        raw = text.encode("utf-16-le")
+        start_byte = offset * 2
+        end_byte = (offset + length) * 2
+        if start_byte >= len(raw):
+            return ""
+        return raw[start_byte:end_byte].decode("utf-16-le", errors="ignore")
+
+    @staticmethod
+    def _extract_tg_user_id_from_url(url: Any) -> Optional[int]:
+        """从 MessageEntityTextUrl 的 tg://user?id=... 或 tg://openmessage?user_id=... 解析目标用户 ID。"""
+        if not isinstance(url, str):
+            return None
+        raw = url.strip()
+        if not raw.lower().startswith("tg://"):
+            return None
+        parsed = urlparse(raw)
+        host = (parsed.netloc or "").lower()
+        qs = parse_qs(parsed.query)
+        uid_values: list[str] = []
+        if host == "user":
+            uid_values = qs.get("id", [])
+        elif host == "openmessage":
+            uid_values = qs.get("user_id", [])
+        for val in uid_values:
+            val_clean = val.strip()
+            if val_clean.isdigit():
+                return int(val_clean)
+        return None
+
+    @staticmethod
+    def _extract_account_identity_handles(account: Account) -> list[str]:
+        """从 account.custom_vars_json 中仅按白名单身份键提取本方道号/昵称/用户名句柄。"""
+        raw_vars = getattr(account, "custom_vars_json", None)
+        if not raw_vars:
+            return []
+        parsed: Any = None
+        if isinstance(raw_vars, dict):
+            parsed = raw_vars
+        elif isinstance(raw_vars, str):
+            try:
+                parsed = json.loads(raw_vars)
+            except Exception:
+                return []
+        if not isinstance(parsed, dict):
+            return []
+
+        lower_key_map = {str(k).strip().lower(): v for k, v in parsed.items()}
+        handles: list[str] = []
+        for key in _ACCOUNT_IDENTITY_VAR_KEYS:
+            val = parsed.get(key)
+            if val is None:
+                val = lower_key_map.get(key.lower())
+            if isinstance(val, str) and val.strip():
+                cleaned = val.strip().lstrip("@")
+                if cleaned and cleaned not in handles:
+                    handles.append(cleaned)
+        return handles
 
     @staticmethod
     def _get_message_text(msg: Any) -> str:
@@ -280,41 +432,82 @@ class MessageEngine:
         self_username: Optional[str] = None,
         self_first_name: Optional[str] = None,
         account_name: Optional[str] = None,
+        self_extra_handles: Optional[Iterable[str]] = None,
     ) -> tuple[bool, bool]:
         """
-        识别非 Reply 消息中的 @mention / Telegram MentionName 归属：
+        识别非 Reply 消息中的 @mention / MentionName / TextUrl(tg://user) 归属：
         返回 (is_self_mention, mentions_other_only)。
         """
         self_handles: set[str] = set()
-        for raw in (self_username, account_name, self_first_name):
+        raw_handles: list[Any] = [self_username, account_name, self_first_name]
+        if self_extra_handles is not None:
+            raw_handles.extend(self_extra_handles)
+        for raw in raw_handles:
             if isinstance(raw, str) and raw.strip():
                 self_handles.add(raw.strip().lstrip("@").lower())
 
         is_self = False
         mentions_other = False
+        # 记录已由权威 UID 实体（user_id / tg://user）定性的 Python 文本跨度，禁止同一段文本被别名正则覆盖
+        uid_entity_spans: list[tuple[int, int]] = []
+
+        def _overlaps_uid_span(start_idx: int, end_idx: int) -> bool:
+            return any(start_idx < ue and end_idx > us for us, ue in uid_entity_spans)
 
         entities = getattr(msg, "entities", None) or []
+        non_uid_mention_entities: list[Any] = []
+
+        # 第一遍：优先处理携带明确用户 ID 的权威实体，按跨度锁定归属
         for ent in entities:
             ent_uid = getattr(ent, "user_id", None)
+            if ent_uid is None:
+                # 兼容 HTML <a href="tg://user?id=..."> / tg://openmessage?user_id=... 的用户提及实体
+                ent_uid = MessageEngine._extract_tg_user_id_from_url(getattr(ent, "url", None))
             if ent_uid is not None:
-                if self_user_id is not None and int(ent_uid) == int(self_user_id):
-                    is_self = True
+                if self_user_id is not None:
+                    if int(ent_uid) == int(self_user_id):
+                        is_self = True
+                    else:
+                        mentions_other = True
+                    offset = getattr(ent, "offset", None)
+                    length = getattr(ent, "length", None)
+                    if isinstance(offset, int) and isinstance(length, int) and length > 0:
+                        py_span = MessageEngine._utf16_span_to_py_span(text, offset, length)
+                        if py_span is not None:
+                            uid_entity_spans.append(py_span)
                 else:
                     mentions_other = True
                 continue
             cls_name = type(ent).__name__
             if "Mention" in cls_name:
-                offset = getattr(ent, "offset", None)
-                length = getattr(ent, "length", None)
-                if isinstance(offset, int) and isinstance(length, int) and length > 0:
-                    token = text[offset : offset + length].strip().lstrip("@").lower()
-                    if token:
-                        if token in self_handles:
-                            is_self = True
-                        else:
-                            mentions_other = True
+                non_uid_mention_entities.append(ent)
 
+        # 第二遍：处理无 UID 的 Mention 实体（跳过已由 UID 锁定的跨度及命令占位符）
+        for ent in non_uid_mention_entities:
+            offset = getattr(ent, "offset", None)
+            length = getattr(ent, "length", None)
+            if isinstance(offset, int) and isinstance(length, int) and length > 0:
+                py_span = MessageEngine._utf16_span_to_py_span(text, offset, length)
+                if py_span is None:
+                    continue
+                py_start, py_end = py_span
+                if _overlaps_uid_span(py_start, py_end):
+                    continue
+                if MessageEngine._is_command_placeholder_mention(text, py_start):
+                    continue
+                token = text[py_start:py_end].strip().lstrip("@").lower()
+                if token:
+                    if token in self_handles:
+                        is_self = True
+                    else:
+                        mentions_other = True
+
+        # 第三遍：全文 @token 正则兜底（同样跳过已由 UID 锁定的跨度及命令占位符，保留其他独立真实提及）
         for match in re.finditer(r"(?<![A-Za-z0-9_])@([^\s@,:：，。!！?？()（）\[\]【】]+)", text):
+            if _overlaps_uid_span(match.start(), match.end()):
+                continue
+            if MessageEngine._is_command_placeholder_mention(text, match.start()):
+                continue
             token = match.group(1).strip().lower()
             if not token:
                 continue
@@ -578,6 +771,18 @@ class MessageEngine:
             self_user_id = await active_session.ensure_self_user_id(client)
             bot_user_id = await active_session.resolve_bot_user_id(client, bot_identifier)
             account_name = (getattr(account, "name", None) or "").strip()
+            # 组装扩展本方句柄：last_name / 全名（含无空格拼接） / Telegram 附加用户名 / custom_vars 身份字段
+            self_extra_handles: list[str] = []
+            if active_session.self_last_name:
+                self_extra_handles.append(active_session.self_last_name)
+            if active_session.self_full_name:
+                self_extra_handles.append(active_session.self_full_name)
+            if active_session.self_first_name and active_session.self_last_name:
+                self_extra_handles.append(
+                    f"{active_session.self_first_name}{active_session.self_last_name}"
+                )
+            self_extra_handles.extend(active_session.self_extra_usernames)
+            self_extra_handles.extend(self._extract_account_identity_handles(account))
             ownership_token = (
                 ownership_match.strip()
                 if isinstance(ownership_match, str) and ownership_match.strip()
@@ -600,7 +805,8 @@ class MessageEngine:
                 deadline = min(poll_deadline, float(absolute_deadline))
             else:
                 deadline = poll_deadline
-            seen_ids: set[int] = set()
+            # 记录已评估消息的文本快照，支持 Bot 先发占位消息再编辑为正式回复时重新评估
+            seen_msg_texts: dict[int, str] = {}
             last_extract_failed: Optional[InteractiveResult] = None
 
             while True:
@@ -635,7 +841,8 @@ class MessageEngine:
                         continue
                     if msg_id <= min_id:
                         continue
-                    if msg_id in seen_ids:
+                    msg_text = self._get_message_text(msg)
+                    if seen_msg_texts.get(msg_id) == msg_text:
                         continue
                     # 1. 跳过自身消息
                     if getattr(msg, "out", False):
@@ -665,8 +872,23 @@ class MessageEngine:
                         direct_candidates.append((msg, "direct"))
                         hv_direct_candidates.append(msg)
                         continue
+                    is_unknown_reply_after_send = False
                     if self._is_reply_to_other_message(msg, sent_msg_id, topic_id):
-                        continue
+                        reply_to = getattr(msg, "reply_to", None)
+                        reply_msg_id = (
+                            getattr(reply_to, "reply_to_msg_id", None) if reply_to else None
+                        )
+                        if (
+                            sent_msg_id is None
+                            and pre_send_min_id is not None
+                            and reply_msg_id is not None
+                            and int(reply_msg_id) > int(pre_send_min_id)
+                        ):
+                            # sent_msg_id 缺失回退 pre_send_min_id 时，先标记为“未知目标新回复”，
+                            # 仅在后续通过可靠本方归属证据校验后才允许受限回退。
+                            is_unknown_reply_after_send = True
+                        else:
+                            continue
 
                     text = self._get_message_text(msg)
                     is_self_mention, mentions_other_only = self._classify_sender_mention(
@@ -676,12 +898,36 @@ class MessageEngine:
                         self_username=active_session.self_username,
                         self_first_name=active_session.self_first_name,
                         account_name=account_name,
+                        self_extra_handles=self_extra_handles,
                     )
+
+                    if is_unknown_reply_after_send:
+                        # 新鲜度不等于归属：未知目标回复绝不走 any 默认放行、allow_broadcast_keywords 或共享反挂机，
+                        # 仅当存在可靠本方证据（明确本方提及或命中本方 ownership_token 且非仅提及他人）时才允许回退。
+                        has_strong_self_evidence = not mentions_other_only and (
+                            is_self_mention
+                            or (ownership_token is not None and ownership_token in text)
+                        )
+                        if not has_strong_self_evidence:
+                            continue
+                        hv_broadcast_candidates.append(msg)
+                        if effective_reply_mode == "direct_only":
+                            continue
+                        if is_self_mention:
+                            mention_candidates.append((msg, "mention"))
+                        else:
+                            mention_candidates.append((msg, "owned_broadcast"))
+                        continue
+
                     mentions_self_name = (
                         (bool(account_name) and account_name in text)
                         or (
                             bool(active_session.self_first_name)
                             and active_session.self_first_name in text
+                        )
+                        or (
+                            bool(active_session.self_full_name)
+                            and active_session.self_full_name in text
                         )
                     )
 
@@ -734,7 +980,7 @@ class MessageEngine:
                             human_verify_keywords=human_verify_keywords,
                         )
                         if hv_eval["matched_status"] == "human_verify":
-                            seen_ids.add(msg_id)
+                            seen_msg_texts[msg_id] = text
                             return InteractiveResult(
                                 success=False,
                                 status="human_verify",
@@ -768,7 +1014,7 @@ class MessageEngine:
                     if not is_direct and match_contains and match_contains not in text:
                         continue
 
-                    seen_ids.add(msg_id)
+                    seen_msg_texts[msg_id] = text
                     eval_res = evaluate_reply_text(
                         text,
                         extract_vars=extract_vars,
