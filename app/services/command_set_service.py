@@ -321,24 +321,36 @@ class CommandSetService:
                 label,
             )
 
-            for r_name, r_cfg in pb_item.roles.items():
-                if r_cfg.selector.mode == "explicit":
-                    await CommandSetService._validate_owned_accounts(
-                        db, owner_user_id, r_cfg.selector.account_ids, f"{label}.角色[{r_name}]"
-                    )
-
+            roles_dumped = {k: v.model_dump() for k, v in pb_item.roles.items()}
             trigger_cfg_str = CommandSetService._normalize_trigger_config(pb_item.trigger_config)
             try:
                 PlaybookService.validate_playbook_config(
                     code=code,
                     trigger_type=pb_item.trigger_type,
                     trigger_config=trigger_cfg_str,
-                    roles={k: v.model_dump() for k, v in pb_item.roles.items()},
+                    roles=roles_dumped,
                     steps=[s.model_dump() for s in pb_item.steps],
                     on_failure_steps=[s.model_dump() for s in pb_item.on_failure_steps],
                 )
             except ValueError as exc:
                 raise CommandSetValidationError(f"{label}: {exc}") from exc
+
+            try:
+                ts_refs = await PlaybookService.validate_roles_resources(
+                    db,
+                    owner_user_id,
+                    roles_dumped,
+                    check_explicit=True,
+                    check_task_set=True,
+                    label_prefix=f"{label}.",
+                )
+            except ValueError as exc:
+                raise CommandSetValidationError(str(exc)) from exc
+
+            for r_name, ts_id, ts_name in ts_refs:
+                warnings.append(
+                    f"{label}.角色[{r_name}] 引用任务集合 #{ts_id}（{ts_name}），跨环境导入请核对目标任务集合是否一致"
+                )
 
             effective_normalize_dot = (
                 pb_item.normalize_dot_prefix

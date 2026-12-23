@@ -24,10 +24,11 @@ from app.models.playbook_run import (
 )
 from app.models.playbook_run_step import PlaybookRunStep, PlaybookStepStatus
 from app.models.task import Task
+from app.models.task_set import TaskSet
 from app.models.task_set_account import TaskSetAccount
 from app.schemas.playbook import PlaybookCapacityCheck
 from app.services.account_lock_service import AccountLockService, three_level_serial_guard
-from app.services.account_selector_service import AccountSelectorService
+from app.services.account_selector_service import AccountSelectorService, TaskSetSelectorError
 from app.services.account_service import AccountService
 from app.services.maintenance_state import AdmissionHandle, MaintenanceBlockedError, maintenance_gate
 from app.services.message_engine import InteractiveResult, message_engine
@@ -485,19 +486,65 @@ class PlaybookExecutor:
                     return None
 
                 snapshot = self._build_snapshot(pb, override_vars=override_vars)
+                snapshot["enforce_rate_limit_check"] = bool(enforce_rate_limit_check)
+                snapshot["ignore_rate_limit_check"] = bool(ignore_rate_limit_check)
+                roles_cfg: dict[str, Any] = snapshot.get("roles") or {}
 
+                # 步骤 A：集合有效性前置检查（不受 ignore_rate_limit_check 跳过，D2/D4）
+                ts_refs: list[tuple[str, int]] = []
+                for r_name, r_def in roles_cfg.items():
+                    if not isinstance(r_def, dict):
+                        continue
+                    sel = r_def.get("selector") or {}
+                    if str(sel.get("mode") or "by_tags").strip().lower() == "by_task_set":
+                        raw_tid = sel.get("task_set_id")
+                        if type(raw_tid) is not int or raw_tid < 1:
+                            raise TaskSetSelectorError(
+                                f"角色 '{r_name}' 引用的 task_set_id 无效",
+                                task_set_id=0,
+                                reason="not_found_or_forbidden",
+                            )
+                        ts_refs.append((str(r_name), raw_tid))
+
+                if ts_refs:
+                    ts_ids = sorted({tid for _, tid in ts_refs})
+                    ts_res = await db.execute(
+                        select(TaskSet).where(
+                            TaskSet.id.in_(ts_ids),
+                            TaskSet.owner_user_id == owner_user_id,
+                        )
+                    )
+                    ts_map = {ts.id: ts for ts in ts_res.scalars().all()}
+                    for r_name, tid in ts_refs:
+                        ts = ts_map.get(tid)
+                        if not ts:
+                            raise TaskSetSelectorError(
+                                f"角色 '{r_name}' 引用的任务集合 #{tid} 不存在或无权访问",
+                                task_set_id=tid,
+                                reason="not_found_or_forbidden",
+                            )
+                        if not ts.is_active:
+                            raise TaskSetSelectorError(
+                                f"角色 '{r_name}' 引用的任务集合 '{ts.name}' (#{ts.id}) 已停用",
+                                task_set_id=ts.id,
+                                reason="inactive",
+                            )
+
+                # 步骤 B：限流动态实查（覆盖 by_tags 与 by_task_set 无 limit 动态角色，D5）
                 if enforce_rate_limit_check and not ignore_rate_limit_check:
                     from app.services.playbook_service import PlaybookService
 
-                    roles_cfg: dict[str, Any] = snapshot.get("roles") or {}
-                    has_unbounded_tag_role = any(
-                        (r_def.get("selector") or {}).get("mode", "by_tags") == "by_tags"
+                    has_unbounded_dynamic_role = any(
+                        str((r_def.get("selector") or {}).get("mode") or "by_tags")
+                        .strip()
+                        .lower()
+                        in ("by_tags", "by_task_set")
                         and (r_def.get("selector") or {}).get("limit") is None
                         for r_def in roles_cfg.values()
                         if isinstance(r_def, dict)
                     )
                     resolved_counts: Optional[dict[str, int]] = None
-                    if has_unbounded_tag_role:
+                    if has_unbounded_dynamic_role:
                         resolved_counts = {}
                         exclude_ids: set[int] = set()
                         for r_name, r_def in roles_cfg.items():
@@ -512,10 +559,14 @@ class PlaybookExecutor:
                                 exclude_account_ids=exclude_ids,
                                 enforce_active=True,
                                 require_logged_in=True,
+                                allow_task_set=True,
                             )
                             exclude_ids.update(acc.id for acc in matched)
+                            sel_mode = (
+                                str(selector.get("mode") or "by_tags").strip().lower()
+                            )
                             if (
-                                selector.get("mode", "by_tags") == "by_tags"
+                                sel_mode in ("by_tags", "by_task_set")
                                 and selector.get("limit") is None
                             ):
                                 resolved_counts[r_name] = max(len(matched), min_cnt)
@@ -832,14 +883,19 @@ class PlaybookExecutor:
                 for role_name, role_def in roles_cfg.items():
                     selector = role_def.get("selector") or {}
                     min_count = int(role_def.get("min_count", 1) or 1)
-                    accounts = await AccountSelectorService.resolve(
-                        db,
-                        owner_user_id,
-                        selector,
-                        exclude_account_ids=selected_ids,
-                        enforce_active=True,
-                        require_logged_in=True,
-                    )
+                    try:
+                        accounts = await AccountSelectorService.resolve(
+                            db,
+                            owner_user_id,
+                            selector,
+                            exclude_account_ids=selected_ids,
+                            enforce_active=True,
+                            require_logged_in=True,
+                            allow_task_set=True,
+                        )
+                    except TaskSetSelectorError as exc:
+                        role_error = f"角色 '{role_name}' 账号来源失效：{exc}"
+                        break
                     if len(accounts) < min_count:
                         role_error = (
                             f"角色 '{role_name}' 可用在线账号不足：需要 {min_count} 个，实际仅 {len(accounts)} 个"
@@ -848,6 +904,37 @@ class PlaybookExecutor:
                     role_ids = [acc.id for acc in accounts]
                     resolved_roles[role_name] = role_ids
                     selected_ids.update(role_ids)
+
+            # CR-CODE-R1-01：短事务重查确定实际执行名单后、加锁发信前，对未强放的集合剧本按真实人数复核三层容量
+            if not role_error:
+                has_task_set_role = any(
+                    isinstance(r_def, dict)
+                    and str((r_def.get("selector") or {}).get("mode") or "by_tags")
+                    .strip()
+                    .lower()
+                    == "by_task_set"
+                    for r_def in roles_cfg.values()
+                )
+                if (
+                    has_task_set_role
+                    and bool(snapshot.get("enforce_rate_limit_check", False))
+                    and not bool(snapshot.get("ignore_rate_limit_check", False))
+                ):
+                    from app.services.playbook_service import PlaybookService
+
+                    actual_counts = {
+                        r_name: len(r_ids) for r_name, r_ids in resolved_roles.items()
+                    }
+                    cap = PlaybookService.estimate_rate_capacity(
+                        roles_cfg,
+                        snapshot.get("steps") or [],
+                        vars_map=snapshot.get("vars") or {},
+                        resolved_role_counts=actual_counts,
+                    )
+                    if not cap.is_sufficient:
+                        role_error = (
+                            f"执行期实查限流容量不足：{cap.warning or '当前限流配置容量不足，已阻止执行'}"
+                        )
 
             if role_error:
                 await self._conditional_update_run(

@@ -8,9 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
+from app.models.account import Account
 from app.models.playbook import Playbook, PlaybookTriggerType
 from app.models.playbook_run import PlaybookRun
 from app.models.playbook_run_step import PlaybookRunStep
+from app.models.task_set import TaskSet
 from app.schemas.playbook import (
     PlaybookCapacityCheck,
     PlaybookOut,
@@ -689,7 +691,7 @@ class PlaybookService:
             raise ValueError("剧本 code 不能为空白字符串")
 
         roles_dict = roles or {}
-        for r_name in roles_dict.keys():
+        for r_name, r_def in roles_dict.items():
             r_str = str(r_name).strip()
             if not r_str:
                 raise ValueError("角色名称不能为空白字符串")
@@ -697,6 +699,37 @@ class PlaybookService:
                 raise ValueError(
                     f"角色名称 '{r_str}' 长度超过上限（最大 {MAX_ROLE_NAME_LENGTH} 字符）"
                 )
+            r_obj = _as_dict(r_def)
+            raw_selector = r_obj.get("selector")
+            if raw_selector is not None:
+                if hasattr(raw_selector, "model_dump"):
+                    selector_dict = raw_selector.model_dump()
+                elif isinstance(raw_selector, dict):
+                    selector_dict = raw_selector
+                else:
+                    raise ValueError(f"角色 '{r_str}': selector 必须为字典")
+            else:
+                selector_dict = {}
+
+            raw_mode = selector_dict.get("mode", "by_tags")
+            if raw_mode not in ("explicit", "by_tags", "by_task_set"):
+                raise ValueError(f"角色 '{r_str}': 不支持的账号选择模式 '{raw_mode}'")
+            raw_ts_id = selector_dict.get("task_set_id")
+            if raw_mode == "by_task_set":
+                # CR-02：服务层双保险严格校验原始正整数（拒绝字符串/浮点数/布尔值）
+                if type(raw_ts_id) is not int or raw_ts_id < 1:
+                    raise ValueError(
+                        f"角色 '{r_str}': by_task_set 模式必须指定正整数 task_set_id（严禁字符串、浮点数或布尔值）"
+                    )
+                if selector_dict.get("account_ids"):
+                    raise ValueError(f"角色 '{r_str}': by_task_set 模式禁止同时指定 account_ids")
+                if selector_dict.get("required_tags"):
+                    raise ValueError(f"角色 '{r_str}': by_task_set 模式禁止同时指定 required_tags")
+            else:
+                if raw_ts_id is not None:
+                    raise ValueError(
+                        f"角色 '{r_str}': mode='{raw_mode}' 不允许携带 task_set_id"
+                    )
         role_names = set(roles_dict.keys())
         vars_map = dict(vars or {})
 
@@ -1002,6 +1035,78 @@ class PlaybookService:
                 raise ValueError(f"触发器配置无效: {exc}") from exc
 
     @staticmethod
+    async def validate_roles_resources(
+        db: AsyncSession,
+        owner_user_id: int,
+        roles: dict[str, Any],
+        *,
+        check_explicit: bool = True,
+        check_task_set: bool = True,
+        label_prefix: str = "",
+    ) -> list[tuple[str, int, str]]:
+        """
+        统一校验剧本角色引用的底层资源归属与状态：
+        - explicit：批量校验 account_ids 存在且属于 owner_user_id；
+        - by_task_set：批量校验 task_set_id 存在、属于 owner_user_id 且 is_active=True（D2/D4，空启用集合允许保存草稿）；
+        - 返回校验通过的 by_task_set 引用 [(role_name, task_set_id, task_set_name), ...] 供命令集 warnings 使用。
+        """
+        roles_dict = _to_plain_dict(roles)
+        explicit_ids: set[int] = set()
+        task_set_refs: list[tuple[str, int]] = []
+
+        for r_name, r_def in roles_dict.items():
+            r_obj = _as_dict(r_def)
+            selector = _as_dict(r_obj.get("selector"))
+            mode = selector.get("mode", "by_tags")
+            if check_explicit and mode == "explicit":
+                explicit_ids.update(int(aid) for aid in (selector.get("account_ids") or []))
+            elif check_task_set and mode == "by_task_set":
+                raw_tid = selector.get("task_set_id")
+                if type(raw_tid) is not int or raw_tid < 1:
+                    raise ValueError(
+                        f"{label_prefix}角色[{r_name}]引用的 task_set_id 必须为正整数"
+                    )
+                task_set_refs.append((str(r_name), raw_tid))
+
+        if check_explicit and explicit_ids:
+            res = await db.execute(
+                select(Account.id).where(
+                    Account.id.in_(sorted(explicit_ids)),
+                    Account.owner_user_id == owner_user_id,
+                )
+            )
+            found_acc = set(res.scalars().all())
+            missing = [str(aid) for aid in sorted(explicit_ids) if aid not in found_acc]
+            if missing:
+                raise ValueError(
+                    f"{label_prefix}角色中引用的账号 ID {', '.join(missing)} 不存在或不属于当前管理员"
+                )
+
+        resolved_task_sets: list[tuple[str, int, str]] = []
+        if check_task_set and task_set_refs:
+            unique_ids = sorted({tid for _, tid in task_set_refs})
+            ts_res = await db.execute(
+                select(TaskSet).where(
+                    TaskSet.id.in_(unique_ids),
+                    TaskSet.owner_user_id == owner_user_id,
+                )
+            )
+            ts_map = {ts.id: ts for ts in ts_res.scalars().all()}
+            for r_name, tid in task_set_refs:
+                ts = ts_map.get(tid)
+                if not ts:
+                    raise ValueError(
+                        f"{label_prefix}角色[{r_name}]引用的任务集合 #{tid} 不存在或无权访问"
+                    )
+                if not ts.is_active:
+                    raise ValueError(
+                        f"{label_prefix}角色[{r_name}]引用的任务集合 '{ts.name}' (#{ts.id}) 已停用，请先启用或改选其他任务集合"
+                    )
+                resolved_task_sets.append((r_name, ts.id, ts.name))
+
+        return resolved_task_sets
+
+    @staticmethod
     def estimate_rate_capacity(
         roles: dict[str, Any],
         steps: list[dict[str, Any]],
@@ -1018,7 +1123,7 @@ class PlaybookService:
         - 完整展开所有有界 loop 全部轮次（不截断为 2 轮）；
         - 识别同层相邻互补 when 条件互斥分支并取窗口峰值 max（绝不叠算互斥分支）；
         - 跟踪动态参与名单（save_success_accounts_to / append_success_accounts_to）人数上界；
-        - by_tags 且 limit=None 且无实查人数时计入 count_unknown_roles 并强制 is_sufficient=False；
+        - by_tags / by_task_set 且 limit=None 且无实查人数时计入 count_unknown_roles 并强制 is_sufficient=False；
         - 严格对齐 rate_limiter.py 60s 滑动窗口（<= now - window 过期）同时核验群/全局/单账号三层上限。
         """
         cfg = get_settings()
@@ -1052,6 +1157,13 @@ class PlaybookService:
                 if limit is not None and int(limit) > 0:
                     uniq_cnt = min(uniq_cnt, int(limit))
                 role_slots[r_name] = [f"{r_name}#{i}" for i in range(uniq_cnt)]
+            elif mode in ("by_tags", "by_task_set"):
+                if limit is not None and int(limit) > 0:
+                    cnt = max(int(limit), min_count)
+                    role_slots[r_name] = [f"{r_name}#{i}" for i in range(cnt)]
+                else:
+                    role_slots[r_name] = None
+                    count_unknown_roles.append(r_name)
             else:
                 if limit is not None and int(limit) > 0:
                     cnt = max(int(limit), min_count)
@@ -1636,6 +1748,13 @@ class PlaybookService:
             on_failure_steps=raw_cleanup,
             vars=vars_plain,
         )
+        await PlaybookService.validate_roles_resources(
+            db,
+            owner_user_id,
+            roles_plain,
+            check_explicit=True,
+            check_task_set=True,
+        )
 
         steps_plain = [_clean_step_dict(s) for s in raw_steps]
         cleanup_plain = [_clean_step_dict(s) for s in raw_cleanup]
@@ -1723,7 +1842,7 @@ class PlaybookService:
             else parse_json_list(pb.on_failure_steps_json)
         )
 
-        # CR-CODE-05：先校验原始结构再规范化落库，失败不触碰 ORM 对象
+        # CR-CODE-05 & CR-03：先校验原始结构与合并后的资源引用再落库，失败不触碰 ORM 对象
         PlaybookService.validate_playbook_config(
             code=merged_code,
             trigger_type=merged_trigger_type,
@@ -1732,6 +1851,13 @@ class PlaybookService:
             steps=raw_steps,
             on_failure_steps=raw_cleanup,
             vars=merged_vars,
+        )
+        await PlaybookService.validate_roles_resources(
+            db,
+            owner_user_id,
+            merged_roles,
+            check_explicit=("roles" in kwargs and kwargs["roles"] is not None),
+            check_task_set=True,
         )
 
         merged_steps = (

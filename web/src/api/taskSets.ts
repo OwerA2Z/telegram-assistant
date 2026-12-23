@@ -124,6 +124,60 @@ export async function fetchTaskSets(skip = 0, limit = 50, isActive?: boolean) {
   return res.data.data as { items: TaskSetSummary[]; total: number };
 }
 
+export async function fetchAllTaskSets(): Promise<TaskSetSummary[]> {
+  const pageSize = 200;
+  const maxPages = 100;
+  const seen = new Map<number, TaskSetSummary>();
+  let skip = 0;
+  let expectedTotal: number | null = null;
+
+  for (let page = 0; page < maxPages; page++) {
+    const res = await fetchTaskSets(skip, pageSize);
+    const items = res.items ?? [];
+    const total = Number(res.total ?? 0);
+
+    if (!Number.isInteger(total) || total < 0) {
+      throw new Error("任务集合列表总数异常，请重试");
+    }
+    // CR-CODE-R1-02：检测分页期间 total 漂移、重复项或唯一数不符，严禁将漏页结果误判为完整列表
+    if (expectedTotal === null) {
+      expectedTotal = total;
+    } else if (total !== expectedTotal) {
+      throw new Error(
+        `任务集合列表在分页加载期间发生变更（总数由 ${expectedTotal} 变为 ${total}），请重试`
+      );
+    }
+
+    for (const ts of items) {
+      if (seen.has(ts.id)) {
+        throw new Error(
+          `任务集合分页加载出现重复记录 (#${ts.id})，列表可能已变更，请重试`
+        );
+      }
+      seen.set(ts.id, ts);
+    }
+
+    if (seen.size === expectedTotal) {
+      return Array.from(seen.values());
+    }
+    if (seen.size > expectedTotal) {
+      throw new Error(
+        `任务集合分页唯一条数与总数不一致（${seen.size} / ${expectedTotal}），请重试`
+      );
+    }
+    if (items.length === 0) {
+      throw new Error(
+        `任务集合分页加载不完整（已加载 ${seen.size} / ${expectedTotal} 条），请重试`
+      );
+    }
+    skip += items.length;
+  }
+
+  throw new Error(
+    `任务集合数量超过分页保护上限（已加载 ${seen.size} / ${expectedTotal ?? "?"} 条），请重试`
+  );
+}
+
 export async function fetchTaskSetDetail(setId: number) {
   const res = await api.get(`/api/task-sets/${setId}`);
   return res.data.data as TaskSetDetail;

@@ -1,8 +1,19 @@
 import api from "./client";
-import type { AccountSelector } from "./tasks";
+
+export interface PlaybookAccountSelector {
+  mode: "explicit" | "by_tags" | "by_task_set";
+  task_set_id?: number | null;
+  account_ids?: number[];
+  required_tags?: string[];
+  exclude_tags?: string[];
+  only_active?: boolean;
+  only_idle?: boolean;
+  limit?: number;
+  selection_order?: "id_asc" | "id_desc" | "random";
+}
 
 export interface PlaybookRoleConfig {
-  selector: AccountSelector;
+  selector: PlaybookAccountSelector;
   min_count: number;
 }
 

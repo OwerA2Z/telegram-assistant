@@ -63,6 +63,7 @@ import {
 } from "../api/commandSets";
 import { fetchGroups, type Group } from "../api/groups";
 import { fetchAccounts, type Account } from "../api/accounts";
+import { fetchAllTaskSets, type TaskSetSummary } from "../api/taskSets";
 import {
   PlaybookStepEditor,
   checkStepsLossless,
@@ -70,7 +71,8 @@ import {
 
 type RoleRowForm = {
   role_name: string;
-  mode: "by_tags" | "explicit";
+  mode: "by_tags" | "explicit" | "by_task_set";
+  task_set_id?: number;
   account_ids?: number[];
   required_tags?: string[];
   exclude_tags?: string[];
@@ -257,6 +259,24 @@ function buildDirtyRunVarsOverride(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function isStaticUnknownOnlyTaskSet(
+  record: Playbook | null,
+  cap: PlaybookCapacityCheck | null | undefined
+): boolean {
+  if (!record || !cap) return false;
+  const hasTaskSetRole = Object.values(record.roles ?? {}).some(
+    (r) => r?.selector?.mode === "by_task_set"
+  );
+  if (!hasTaskSetRole) return false;
+  if (!cap.count_unknown_roles || cap.count_unknown_roles.length === 0) return false;
+  const grpPeak = cap.estimated_peak_group_messages;
+  const accPeak = cap.estimated_peak_account_messages;
+  const grpExceeded =
+    grpPeak != null && (grpPeak > cap.group_rate_limit || grpPeak > cap.global_rate_limit);
+  const accExceeded = accPeak != null && accPeak > cap.account_rate_limit;
+  return !grpExceeded && !accExceeded;
+}
+
 export function Playbooks() {
   const qc = useQueryClient();
   const [editOpen, setEditOpen] = useState(false);
@@ -320,6 +340,17 @@ export function Playbooks() {
     queryFn: () => fetchAccounts(0, 200),
   });
 
+  const {
+    data: taskSetsData,
+    isLoading: taskSetsLoading,
+    isError: taskSetsError,
+    isSuccess: taskSetsLoaded,
+    refetch: refetchTaskSets,
+  } = useQuery({
+    queryKey: ["task-sets-all"],
+    queryFn: fetchAllTaskSets,
+  });
+
   const { data: runsData, isLoading: runsLoading } = useQuery({
     queryKey: ["playbook-runs", filterPlaybookId],
     queryFn: () => fetchPlaybookRuns({ playbook_id: filterPlaybookId, limit: 50 }),
@@ -336,6 +367,10 @@ export function Playbooks() {
 
   const groups: Group[] = groupsData?.items ?? [];
   const allAccounts: Account[] = accountsData?.items ?? [];
+  const allTaskSets: TaskSetSummary[] = taskSetsData ?? [];
+  const taskSetMap = new Map<number, TaskSetSummary>(
+    allTaskSets.map((ts) => [ts.id, ts])
+  );
   const currentRoleNames: string[] = (watchedRoles ?? [])
     .map((r) => (r?.role_name || "").trim())
     .filter(Boolean);
@@ -522,6 +557,7 @@ export function Playbooks() {
       ([role_name, cfg]) => ({
         role_name,
         mode: cfg.selector?.mode ?? "by_tags",
+        task_set_id: cfg.selector?.task_set_id ?? undefined,
         account_ids: cfg.selector?.account_ids ?? [],
         required_tags: cfg.selector?.required_tags ?? [],
         exclude_tags: cfg.selector?.exclude_tags ?? [],
@@ -678,19 +714,41 @@ export function Playbooks() {
         const name = (r.role_name || "").trim();
         if (!name) continue;
         const mode = r.mode ?? "by_tags";
-        roles[name] = {
-          selector: {
-            mode,
-            account_ids: mode === "explicit" ? (r.account_ids ?? []) : [],
-            required_tags: mode === "by_tags" ? (r.required_tags ?? []) : [],
-            exclude_tags: mode === "by_tags" ? (r.exclude_tags ?? []) : [],
-            only_active: r.only_active ?? true,
-            only_idle: Boolean(r.only_idle),
-            limit: r.limit ? Number(r.limit) : undefined,
-            selection_order: r.selection_order || undefined,
-          },
-          min_count: Number(r.min_count ?? 1),
-        };
+        if (mode === "by_task_set") {
+          const tsId = r.task_set_id;
+          if (typeof tsId !== "number" || !Number.isInteger(tsId) || tsId < 1) {
+            message.error(`角色 "${name}" 请选择一个有效的任务集合`);
+            return;
+          }
+          roles[name] = {
+            selector: {
+              mode: "by_task_set",
+              task_set_id: tsId,
+              account_ids: [],
+              required_tags: [],
+              exclude_tags: r.exclude_tags ?? [],
+              only_active: r.only_active ?? true,
+              only_idle: Boolean(r.only_idle),
+              limit: r.limit ? Number(r.limit) : undefined,
+              selection_order: r.selection_order || undefined,
+            },
+            min_count: Number(r.min_count ?? 1),
+          };
+        } else {
+          roles[name] = {
+            selector: {
+              mode,
+              account_ids: mode === "explicit" ? (r.account_ids ?? []) : [],
+              required_tags: mode === "by_tags" ? (r.required_tags ?? []) : [],
+              exclude_tags: mode === "by_tags" ? (r.exclude_tags ?? []) : [],
+              only_active: r.only_active ?? true,
+              only_idle: Boolean(r.only_idle),
+              limit: r.limit ? Number(r.limit) : undefined,
+              selection_order: r.selection_order || undefined,
+            },
+            min_count: Number(r.min_count ?? 1),
+          };
+        }
       }
 
       const vars =
@@ -741,6 +799,22 @@ export function Playbooks() {
   const handleClickExecute = (record: Playbook) => {
     const hasVars = record.vars && Object.keys(record.vars).length > 0;
     const capInsufficient = record.capacity_check && !record.capacity_check.is_sufficient;
+    const staticUnknownOnly = isStaticUnknownOnlyTaskSet(record, record.capacity_check);
+
+    // CR-01：仅含任务集合且静态人数未知（非已知超限）时，无变量直接首发正常请求交后端实查；有变量弹中性参数窗不预勾选强制放行
+    if (staticUnknownOnly) {
+      if (hasVars) {
+        setRunModalRecord(record);
+        setRunModalVars(varsObjectToRunRows(record.vars ?? {}));
+        setRunModalCapacity(record.capacity_check ?? null);
+        setRunModalBlockedMsg(null);
+        setForceIgnoreRateLimit(false);
+        return;
+      }
+      runNowMut.mutate({ record });
+      return;
+    }
+
     if (hasVars || capInsufficient) {
       setRunModalRecord(record);
       setRunModalVars(varsObjectToRunRows(record.vars ?? {}));
@@ -757,7 +831,10 @@ export function Playbooks() {
   const handleConfirmRunModal = () => {
     if (!runModalRecord) return;
     const needForce = Boolean(
-      runModalBlockedMsg || (runModalCapacity && !runModalCapacity.is_sufficient)
+      runModalBlockedMsg ||
+        (runModalCapacity &&
+          !runModalCapacity.is_sufficient &&
+          !isStaticUnknownOnlyTaskSet(runModalRecord, runModalCapacity))
     );
     if (needForce && !forceIgnoreRateLimit) {
       message.warning("请先勾选确认强制放行限流预检，或调整 .env 限流阈值后重试");
@@ -1019,7 +1096,10 @@ export function Playbooks() {
   ];
 
   const needForceConfirm = Boolean(
-    runModalBlockedMsg || (runModalCapacity && !runModalCapacity.is_sufficient)
+    runModalBlockedMsg ||
+      (runModalCapacity &&
+        !runModalCapacity.is_sufficient &&
+        !isStaticUnknownOnlyTaskSet(runModalRecord, runModalCapacity))
   );
 
   return (
@@ -1385,12 +1465,13 @@ export function Playbooks() {
                               <Form.Item
                                 name={[field.name, "mode"]}
                                 label="选择模式"
-                                style={{ width: 130 }}
+                                style={{ width: 135 }}
                               >
                                 <Select
                                   options={[
                                     { label: "按标签池", value: "by_tags" },
                                     { label: "指定账号", value: "explicit" },
+                                    { label: "按任务集合", value: "by_task_set" },
                                   ]}
                                 />
                               </Form.Item>
@@ -1419,6 +1500,64 @@ export function Playbooks() {
                                       </Form.Item>
                                     );
                                   }
+                                  if (rMode === "by_task_set") {
+                                    const selectedTsId = form.getFieldValue([
+                                      "roles_list",
+                                      field.name,
+                                      "task_set_id",
+                                    ]) as number | undefined;
+                                    const matchedTs =
+                                      selectedTsId != null
+                                        ? taskSetMap.get(selectedTsId)
+                                        : undefined;
+                                    const tsOptions: Array<{
+                                      label: string;
+                                      value: number;
+                                      disabled?: boolean;
+                                    }> = allTaskSets.map((ts) => ({
+                                      label: `${ts.name} (#${ts.id}) · ${ts.account_count} 账号${
+                                        ts.is_active ? "" : "（已停用）"
+                                      }`,
+                                      value: ts.id,
+                                      disabled: !ts.is_active,
+                                    }));
+                                    if (selectedTsId != null && !matchedTs) {
+                                      tsOptions.unshift({
+                                        label: taskSetsError
+                                          ? `#${selectedTsId}（待加载）`
+                                          : taskSetsLoading
+                                          ? `#${selectedTsId}（加载中...）`
+                                          : `#${selectedTsId}（已删除或无权访问）`,
+                                        value: selectedTsId,
+                                        disabled: true,
+                                      });
+                                    }
+                                    return (
+                                      <>
+                                        <Form.Item
+                                          name={[field.name, "task_set_id"]}
+                                          label="任务集合"
+                                          rules={[{ required: true, message: "请选择任务集合" }]}
+                                          style={{ width: 260 }}
+                                        >
+                                          <Select
+                                            showSearch
+                                            optionFilterProp="label"
+                                            loading={taskSetsLoading}
+                                            placeholder="选择任务集合"
+                                            options={tsOptions}
+                                          />
+                                        </Form.Item>
+                                        <Form.Item
+                                          name={[field.name, "exclude_tags"]}
+                                          label="排除标签"
+                                          style={{ width: 150 }}
+                                        >
+                                          <Select mode="tags" />
+                                        </Form.Item>
+                                      </>
+                                    );
+                                  }
                                   return (
                                     <>
                                       <Form.Item
@@ -1439,20 +1578,33 @@ export function Playbooks() {
                                   );
                                 }}
                               </Form.Item>
-                              <Form.Item
-                                name={[field.name, "selection_order"]}
-                                label="排序（可选）"
-                                style={{ width: 130 }}
-                              >
-                                <Select
-                                  allowClear
-                                  placeholder="默认"
-                                  options={[
-                                    { label: "ID 升序", value: "id_asc" },
-                                    { label: "ID 降序", value: "id_desc" },
-                                    { label: "随机", value: "random" },
-                                  ]}
-                                />
+                              <Form.Item noStyle shouldUpdate>
+                                {() => {
+                                  const rMode =
+                                    form.getFieldValue(["roles_list", field.name, "mode"]) ||
+                                    "by_tags";
+                                  return (
+                                    <Form.Item
+                                      name={[field.name, "selection_order"]}
+                                      label="排序（可选）"
+                                      style={{ width: 170 }}
+                                    >
+                                      <Select
+                                        allowClear
+                                        placeholder={
+                                          rMode === "by_task_set"
+                                            ? "默认（按集合绑定顺序）"
+                                            : "默认"
+                                        }
+                                        options={[
+                                          { label: "ID 升序", value: "id_asc" },
+                                          { label: "ID 降序", value: "id_desc" },
+                                          { label: "随机", value: "random" },
+                                        ]}
+                                      />
+                                    </Form.Item>
+                                  );
+                                }}
                               </Form.Item>
                               <Form.Item name={[field.name, "limit"]} label="上限人数">
                                 <InputNumber min={1} max={50} />
@@ -1468,6 +1620,72 @@ export function Playbooks() {
                                 <Switch />
                               </Form.Item>
                             </Space>
+                            <Form.Item noStyle shouldUpdate>
+                              {() => {
+                                const rMode =
+                                  form.getFieldValue(["roles_list", field.name, "mode"]) ||
+                                  "by_tags";
+                                if (rMode !== "by_task_set") return null;
+                                const selectedTsId = form.getFieldValue([
+                                  "roles_list",
+                                  field.name,
+                                  "task_set_id",
+                                ]) as number | undefined;
+                                const matchedTs =
+                                  selectedTsId != null
+                                    ? taskSetMap.get(selectedTsId)
+                                    : undefined;
+                                if (taskSetsError) {
+                                  return (
+                                    <Alert
+                                      type="error"
+                                      showIcon
+                                      style={{ marginTop: 8 }}
+                                      message="任务集合列表加载失败（未加载完整），已保留原选择，请点击重试"
+                                      action={
+                                        <Button
+                                          size="small"
+                                          onClick={() => void refetchTaskSets()}
+                                        >
+                                          重试
+                                        </Button>
+                                      }
+                                    />
+                                  );
+                                }
+                                if (taskSetsLoaded && selectedTsId != null && !matchedTs) {
+                                  return (
+                                    <Alert
+                                      type="error"
+                                      showIcon
+                                      style={{ marginTop: 8 }}
+                                      message={`任务集合 #${selectedTsId} 已删除或无权访问，请重新选择有效集合后再保存`}
+                                    />
+                                  );
+                                }
+                                if (matchedTs && !matchedTs.is_active) {
+                                  return (
+                                    <Alert
+                                      type="warning"
+                                      showIcon
+                                      style={{ marginTop: 8 }}
+                                      message={`任务集合 "${matchedTs.name}" (#${matchedTs.id}) 已停用，保存与运行均会被拒绝，请先启用该集合或改选其他集合`}
+                                    />
+                                  );
+                                }
+                                if (matchedTs && matchedTs.account_count === 0) {
+                                  return (
+                                    <Alert
+                                      type="warning"
+                                      showIcon
+                                      style={{ marginTop: 8 }}
+                                      message="当前集合暂无绑定账号，可保存草稿，但运行前需先绑定有效账号"
+                                    />
+                                  );
+                                }
+                                return null;
+                              }}
+                            </Form.Item>
                           </Card>
                         ))}
                       </div>
@@ -1511,34 +1729,52 @@ export function Playbooks() {
         }}
       >
         {runModalCapacity && !runModalCapacity.is_sufficient && (
-          <Alert
-            type="error"
-            showIcon
-            style={{ marginBottom: 14 }}
-            message="三层限流容量预检告警"
-            description={
-              <div>
-                <div>{runModalBlockedMsg || runModalCapacity.warning}</div>
-                <div style={{ marginTop: 6, fontSize: 12 }}>
-                  当前限流（{runModalCapacity.rate_window_seconds}s 滑窗）：
-                  群 {runModalCapacity.group_rate_limit} / 全局{" "}
-                  {runModalCapacity.global_rate_limit} / 单号{" "}
-                  {runModalCapacity.account_rate_limit}
-                  {runModalCapacity.estimated_peak_group_messages != null && (
-                    <>
-                      {" ｜ "}预计峰值：群 {runModalCapacity.estimated_peak_group_messages} 条，单号{" "}
-                      {runModalCapacity.estimated_peak_account_messages ?? "-"} 条
-                    </>
-                  )}
-                  {runModalCapacity.count_unknown_roles.length > 0 && (
-                    <>
-                      {" ｜ "}人数未知角色：{runModalCapacity.count_unknown_roles.join(", ")}
-                    </>
-                  )}
+          needForceConfirm ? (
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginBottom: 14 }}
+              message="三层限流容量预检告警"
+              description={
+                <div>
+                  <div>{runModalBlockedMsg || runModalCapacity.warning}</div>
+                  <div style={{ marginTop: 6, fontSize: 12 }}>
+                    当前限流（{runModalCapacity.rate_window_seconds}s 滑窗）：
+                    群 {runModalCapacity.group_rate_limit} / 全局{" "}
+                    {runModalCapacity.global_rate_limit} / 单号{" "}
+                    {runModalCapacity.account_rate_limit}
+                    {runModalCapacity.estimated_peak_group_messages != null && (
+                      <>
+                        {" ｜ "}预计峰值：群 {runModalCapacity.estimated_peak_group_messages} 条，单号{" "}
+                        {runModalCapacity.estimated_peak_account_messages ?? "-"} 条
+                      </>
+                    )}
+                    {runModalCapacity.count_unknown_roles.length > 0 && (
+                      <>
+                        {" ｜ "}人数未知角色：{runModalCapacity.count_unknown_roles.join(", ")}
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
-            }
-          />
+              }
+            />
+          ) : (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 14 }}
+              message="启动时将实时核验任务集合人数与限流容量"
+              description={
+                <div>
+                  <div>
+                    当前剧本含未设人数上限的任务集合角色（
+                    {runModalCapacity.count_unknown_roles.join(", ")}
+                    ），提交后后端将实时查询集合内可用账号并校验三层限流；若确有超限再提示是否强制放行。
+                  </div>
+                </div>
+              }
+            />
+          )
         )}
 
         {runModalVars.length > 0 && (
@@ -1744,6 +1980,21 @@ export function Playbooks() {
               <Tag color="green">新增剧本 {importPreview.playbooks_created}</Tag>
               <Tag color="blue">更新剧本 {importPreview.playbooks_updated}</Tag>
             </Space>
+            {importPreview.warnings && importPreview.warnings.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 10 }}
+                message={`跨环境核对提醒（${importPreview.warnings.length} 条）`}
+                description={
+                  <ul style={{ margin: 0, paddingLeft: 18 }}>
+                    {importPreview.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                }
+              />
+            )}
             <Table
               size="small"
               rowKey={(r) => `${r.resource_type}-${r.code}`}

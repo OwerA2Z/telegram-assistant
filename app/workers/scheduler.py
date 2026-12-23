@@ -617,6 +617,8 @@ async def _execute_playbook(playbook_id: int) -> None:
             return
 
     if owner_user_id is not None:
+        from app.services.account_selector_service import TaskSetSelectorError
+
         try:
             from app.workers.playbook_executor import (
                 PlaybookCapacityBlockedError,
@@ -632,6 +634,10 @@ async def _execute_playbook(playbook_id: int) -> None:
         except PlaybookCapacityBlockedError as exc:
             logger.warning(
                 f"Playbook {playbook_id} scheduled trigger blocked by rate-limit capacity check: {exc}"
+            )
+        except TaskSetSelectorError as exc:
+            logger.warning(
+                f"Playbook {playbook_id} scheduled trigger blocked by invalid task_set selector: {exc}"
             )
         except Exception as exc:
             logger.error(f"Playbook {playbook_id} scheduled trigger error: {exc}")

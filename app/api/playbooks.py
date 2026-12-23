@@ -1,11 +1,10 @@
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_current_admin_user
 from app.db.session import async_session_factory, get_db, make_session_factory
-from app.models.account import Account
 from app.models.admin_user import AdminUser
+from app.services.account_selector_service import TaskSetSelectorError
 from app.services.maintenance_state import MaintenanceBlockedError
 from app.schemas.playbook import (
     PlaybookCreate,
@@ -23,32 +22,6 @@ from app.utils.response import error_response, success_response
 from app.workers.playbook_executor import PlaybookCapacityBlockedError, playbook_executor
 
 router = APIRouter(prefix="/api/playbooks", tags=["Playbooks"])
-
-
-async def _validate_roles_ownership(
-    db: AsyncSession,
-    owner_user_id: int,
-    roles: dict,
-) -> str | None:
-    explicit_ids: set[int] = set()
-    for role_cfg in (roles or {}).values():
-        cfg_dict = role_cfg.model_dump() if hasattr(role_cfg, "model_dump") else role_cfg
-        selector = cfg_dict.get("selector") or {}
-        if selector.get("mode") == "explicit":
-            explicit_ids.update(int(aid) for aid in (selector.get("account_ids") or []))
-    if not explicit_ids:
-        return None
-    res = await db.execute(
-        select(Account.id).where(
-            Account.id.in_(sorted(explicit_ids)),
-            Account.owner_user_id == owner_user_id,
-        )
-    )
-    found = set(res.scalars().all())
-    missing = [str(aid) for aid in sorted(explicit_ids) if aid not in found]
-    if missing:
-        return f"角色中引用的账号 ID {', '.join(missing)} 不存在或不属于当前管理员"
-    return None
 
 
 @router.get("")
@@ -82,10 +55,6 @@ async def create_playbook(
     existing = await PlaybookService.get_by_code(db, current_user.id, body.code.strip())
     if existing:
         return error_response(f"剧本代码 '{body.code.strip()}' 已存在")
-
-    role_err = await _validate_roles_ownership(db, current_user.id, body.roles)
-    if role_err:
-        return error_response(role_err)
 
     try:
         pb = await PlaybookService.create(
@@ -210,11 +179,6 @@ async def update_playbook(
         if dup and dup.id != playbook_id:
             return error_response(f"剧本代码 '{updates['code']}' 已被占用")
 
-    if "roles" in updates and updates["roles"] is not None:
-        role_err = await _validate_roles_ownership(db, current_user.id, updates["roles"])
-        if role_err:
-            return error_response(role_err)
-
     try:
         pb = await PlaybookService.update(
             db,
@@ -280,6 +244,8 @@ async def run_playbook_now(
                 "capacity_check": exc.capacity_check.model_dump(),
             },
         )
+    except TaskSetSelectorError as exc:
+        return error_response(str(exc))
     except MaintenanceBlockedError as exc:
         return error_response(str(exc))
     if not run:

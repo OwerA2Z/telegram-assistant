@@ -1,9 +1,9 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
 
-from app.schemas.task import AccountSelectorSchema, _validate_hhmm
+from app.schemas.task import _validate_hhmm
 
 ConditionOp = Literal[
     "eq",
@@ -22,8 +22,46 @@ ConditionOp = Literal[
 ]
 
 
+class PlaybookAccountSelectorSchema(BaseModel):
+    mode: Literal["explicit", "by_tags", "by_task_set"] = "by_tags"
+    task_set_id: Optional[StrictInt] = Field(default=None, ge=1)
+    account_ids: list[int] = Field(default_factory=list)
+    required_tags: list[str] = Field(default_factory=list)
+    exclude_tags: list[str] = Field(default_factory=list)
+    only_active: bool = True
+    only_idle: bool = False
+    limit: Optional[int] = Field(default=None, ge=1)
+    selection_order: Optional[Literal["id_asc", "id_desc", "random"]] = None
+
+    @field_validator("task_set_id", mode="before")
+    @classmethod
+    def validate_task_set_id_strict_int(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        # CR-02：在 Pydantic 宽松转换前拦截所有非 int 原始值（字符串/浮点数/布尔值）
+        if type(v) is not int:
+            raise ValueError("task_set_id 必须为正整数（严禁字符串、浮点数或布尔值）")
+        if v < 1:
+            raise ValueError("task_set_id 必须为 >= 1 的正整数")
+        return v
+
+    @model_validator(mode="after")
+    def validate_task_set_mode(self) -> "PlaybookAccountSelectorSchema":
+        if self.mode == "by_task_set":
+            if self.task_set_id is None:
+                raise ValueError("by_task_set 模式必须指定正整数 task_set_id")
+            if self.account_ids:
+                raise ValueError("by_task_set 模式禁止同时指定 account_ids")
+            if self.required_tags:
+                raise ValueError("by_task_set 模式禁止同时指定 required_tags")
+        else:
+            if self.task_set_id is not None:
+                raise ValueError(f"mode='{self.mode}' 不允许携带 task_set_id")
+        return self
+
+
 class PlaybookRoleConfig(BaseModel):
-    selector: AccountSelectorSchema
+    selector: PlaybookAccountSelectorSchema
     min_count: int = Field(default=1, ge=1)
 
 
