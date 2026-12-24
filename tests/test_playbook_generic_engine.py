@@ -536,21 +536,22 @@ async def test_ac02_chuhai_lieyao_full_matrix(monkeypatch):
                 mc = kwargs.get("match_contains") or ""
                 kws = kwargs.get("keywords") or []
                 rid = _next_id()
+                # wait_omen 现同样携带 match_contains="第{{ctx.day}}日"，需先按征兆关键词分流
+                if "征兆" in kws:
+                    omen_idx = sum(1 for w in wait_calls if "征兆" in (w.get("keywords") or []))
+                    if omen_idx == 1:
+                        t = "第1日海面征兆：罗盘乱转，船底传来闷响！"
+                    elif omen_idx == 2:
+                        t = "第2日海面征兆：远方海雾弥漫"
+                    else:
+                        t = "第3日海面征兆：暗流涌动"
+                    return InteractiveResult(True, "success", bot_reply_text=t, bot_reply_msg_id=rid, extracted_vars={"omen_text": t})
                 if "第1日" in mc:
                     return InteractiveResult(True, "success", bot_reply_text="第1日启航，请选择航向", bot_reply_msg_id=rid)
                 if "第2日" in mc:
                     return InteractiveResult(True, "success", bot_reply_text="第2日启航，请选择航向", bot_reply_msg_id=rid)
                 if "第3日" in mc:
                     return InteractiveResult(True, "success", bot_reply_text="第3日启航，请选择航向", bot_reply_msg_id=rid)
-                if "征兆" in kws:
-                    omen_idx = sum(1 for w in wait_calls if "征兆" in (w.get("keywords") or []))
-                    if omen_idx == 1:
-                        t = "海面征兆：罗盘乱转，船底传来闷响！"
-                    elif omen_idx == 2:
-                        t = "海面征兆：远方海雾弥漫"
-                    else:
-                        t = "海面征兆：暗流涌动"
-                    return InteractiveResult(True, "success", bot_reply_text=t, bot_reply_msg_id=rid, extracted_vars={"omen_text": t})
                 return InteractiveResult(True, "success", bot_reply_text="【深海航线·返航】满载而归", bot_reply_msg_id=rid)
 
             monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_2a)
@@ -1423,12 +1424,14 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
             async def _wait(account, group, **kwargs):
                 seq["id"] += 1
                 mc = kwargs.get("match_contains") or ""
+                kws = kwargs.get("keywords") or []
+                # wait_omen 现携带 match_contains="第{{ctx.day}}日"，需先于跨日推进判断返回
+                if "征兆" in kws:
+                    return InteractiveResult(True, "success", bot_reply_text=f"{mc}海面征兆：暗流", bot_reply_msg_id=seq["id"], bot_reply_date=clock.wall(), extracted_vars={"omen_text": f"{mc}海面征兆：暗流"})
                 if "第2日" in mc or "第3日" in mc:
                     day_wait_count["n"] += 1
                     clock.advance(inter_day_gap)
-                if "征兆" in (kwargs.get("keywords") or []):
-                    return InteractiveResult(True, "success", bot_reply_text="海面征兆：暗流", bot_reply_msg_id=seq["id"], bot_reply_date=clock.wall(), extracted_vars={"omen_text": "海面征兆：暗流"})
-                if "返航" in "".join(kwargs.get("keywords") or []):
+                if "返航" in "".join(kws):
                     return InteractiveResult(True, "success", bot_reply_text="【深海航线·返航】", bot_reply_msg_id=seq["id"], bot_reply_date=clock.wall())
                 return InteractiveResult(True, "success", bot_reply_text=f"{mc}航向", bot_reply_msg_id=seq["id"], bot_reply_date=clock.wall())
 
@@ -2150,11 +2153,11 @@ async def test_cr_code_01_real_templates_through_real_message_engine(monkeypatch
                     if day_state["day"] == 1:
                         # 夹杂他船沉船终局公告（必须忽略），随后发本船特殊征兆
                         bus.post_bot_message("【白虎号】沉船！航程结束")
-                        bus.post_bot_message("【玄武号】海面征兆：罗盘乱转，船底传来闷响！")
+                        bus.post_bot_message("【玄武号】第1日海面征兆：罗盘乱转，船底传来闷响！")
                     elif day_state["day"] == 2:
-                        bus.post_bot_message("【玄武号】海面征兆：远方海雾弥漫")
+                        bus.post_bot_message("【玄武号】第2日海面征兆：远方海雾弥漫")
                     else:
-                        bus.post_bot_message("【玄武号】海面征兆：暗流涌动")
+                        bus.post_bot_message("【玄武号】第3日海面征兆：暗流涌动")
             elif text == ".探路" and acc_id == 1:
                 if day_state["day"] == 2:
                     # 关键 CR-CODE-01 反例：他船 @other_captain 的非 Reply 探路结果先到达，必须被忽略！
@@ -2165,7 +2168,8 @@ async def test_cr_code_01_real_templates_through_real_message_engine(monkeypatch
                     # 第3日：墨蛟翻船 -> 绝不能误判早停，队员发 .护船
                     bus.post_bot_message("探路发现：遭遇墨蛟翻船！", reply_to_msg_id=mid)
             elif text in (".护船", ".出手", ".探路"):
-                bus.post_bot_message("行动已执行", reply_to_msg_id=mid)
+                # 使用真实游戏 Bot 行动回执格式，匹配模板 success_keywords
+                bus.post_bot_message(f"你选择【{text.lstrip('.')}】。", reply_to_msg_id=mid)
                 day_state["act_cnt"] += 1
                 need = 5 if day_state["day"] == 1 else 4
                 if day_state["act_cnt"] == need:
@@ -3874,6 +3878,240 @@ async def test_ac12_real_engine_guxiu_multi_bot_placeholder_p1_pre_resolve_deadl
             assert a2.is_active is False  # 精确停发信触发账号 2
             assert a3.is_active is True
         await _assert_all_locks_released(raw_factory)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_lieyao_real_bot_transcript_and_default_early_exit(monkeypatch):
+    """回归校验 activity_chuhai_lieyao 模板对接真实游戏 Bot 文案（含打满提示、分离起锚、双返航标题与默认空 marker 早停）。"""
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 20)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(
+        pe_module.rate_limiter,
+        "check_all",
+        lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+    )
+
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+        db.add_all(
+            [
+                Account(id=1, owner_user_id=1, name="船长", session_data="real_s1", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),
+                Account(id=2, owner_user_id=1, name="船员1", session_data="real_s2", is_active=True, status=AccountStatus.ACTIVE, tags_json='["猎妖小号"]'),
+            ]
+        )
+        await db.commit()
+
+    def _speed_up_template(tpl: dict[str, Any]) -> dict[str, Any]:
+        for s in tpl["steps"]:
+            if s.get("delay_between_members"):
+                s["delay_between_members"] = [0.0, 0.0]
+            if s.get("wait_reply"):
+                s["wait_reply"]["poll_interval_seconds"] = 0.05
+            if s.get("type") == "wait":
+                s["poll_interval_seconds"] = 0.05
+                s["duration_seconds"] = min(float(s.get("duration_seconds") or 5), 5.0)
+            if s.get("type") == "loop":
+                for sub in s["steps"]:
+                    if sub.get("delay_between_members"):
+                        sub["delay_between_members"] = [0.0, 0.0]
+                    if sub.get("wait_reply"):
+                        sub["wait_reply"]["poll_interval_seconds"] = 0.05
+                    if sub.get("type") == "wait":
+                        sub["poll_interval_seconds"] = 0.05
+                        sub["duration_seconds"] = min(float(sub.get("duration_seconds") or 5), 5.0)
+        return tpl
+
+    try:
+        lieyao_tpl = _speed_up_template(_get_template_playbook("activity_chuhai_lieyao"))
+        pb_id = await _create_pb_from_dict(raw_factory, lieyao_tpl, bot_identifier="@xiuxian_bot")
+        sess_map = {"real_s1": 1, "real_s2": 2}
+
+        # 子场景 A：2人完整3日真实 Bot 文案（含开船直回带「打满不可再入」、起锚直回与第1日广播分离、【猎妖船·返航】标题）
+        bus_a = _FakeTelegramGroupBus()
+        bus_a.register_account(1, 80001, "cap_real", "船长")
+        bus_a.register_account(2, 80002, "crew_real", "船员1")
+        st_a = {"day": 1, "sea_cnt": 0, "act_cnt": 0}
+
+        def on_send_a(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            if text == ".出海猎妖":
+                # 真实直回附带「打满不可再入」说明，open_boat 绝不能误判为失败
+                bus.post_bot_message(
+                    "【猎妖船】@cap_real（本周 3/5）发起猎妖船，招募船员！120 秒内发 .登船 加入（2-5 人，同一主魂只能上一人）。"
+                    "本船不会自动发车，人齐后须由船长发 .起锚 出海。每主魂每周 5 次有奖（打满不可再入，请合理分配）。",
+                    reply_to_msg_id=mid,
+                )
+            elif text == ".登船":
+                bus.post_bot_message(
+                    "@crew_real 登船（2/5，本周 3/5）。船长可发 .起锚 出海，或 .请离 @道友。",
+                    reply_to_msg_id=mid,
+                )
+            elif text == ".起锚":
+                # 真实流程：先直回「起锚！」，再独立广播第1日选海域
+                bus.post_bot_message("起锚！", reply_to_msg_id=mid)
+                bus.post_bot_message(
+                    "【猎妖船】第1日，选海域：.航向 近海 / 暗礁 / 外海（30 秒，船长定平票）"
+                )
+            elif text.startswith(".航向 "):
+                bus.post_bot_message("你投了【外海】。", reply_to_msg_id=mid)
+                st_a["sea_cnt"] += 1
+                if st_a["sea_cnt"] == 2:
+                    st_a["sea_cnt"] = 0
+                    if st_a["day"] == 1:
+                        bus.post_bot_message(
+                            "【猎妖船】第1日 · 外海 征兆：罗盘乱转，船底传来闷响！45 秒内各自应对：.出手 / .护船 / .探路 / .祭符"
+                        )
+                    elif st_a["day"] == 2:
+                        bus.post_bot_message(
+                            "【猎妖船】第2日 · 外海 征兆：雾气渐浓，远方似有暗影。45 秒内各自应对：.出手 / .护船 / .探路 / .祭符"
+                        )
+                    else:
+                        bus.post_bot_message(
+                            "【猎妖船】第3日 · 外海 征兆：暗流翻涌。45 秒内各自应对：.出手 / .护船 / .探路 / .祭符"
+                        )
+            elif text == ".探路" and acc_id == 1:
+                if st_a["day"] == 2:
+                    bus.post_bot_message("你攀上桅杆看清了：是【雾锁暗礁】，宜由同伴继续探路避险。", reply_to_msg_id=mid)
+                else:
+                    bus.post_bot_message("你攀上桅杆看清了：是【墨蛟翻船】，巨浪扑面而来！", reply_to_msg_id=mid)
+            elif text in (".护船", ".出手", ".探路"):
+                bus.post_bot_message(f"你选择【{text.lstrip('.')}】。", reply_to_msg_id=mid)
+                st_a["act_cnt"] += 1
+                need = 2 if st_a["day"] == 1 else 1
+                if st_a["act_cnt"] == need:
+                    st_a["act_cnt"] = 0
+                    st_a["day"] += 1
+                    if st_a["day"] <= 3:
+                        bus.post_bot_message(
+                            f"【猎妖船】第{st_a['day']}日，选海域：.航向 近海 / 暗礁 / 外海（30 秒，船长定平票）"
+                        )
+                    else:
+                        bus.post_bot_message("三日已满，扬帆返航。")
+                        bus.post_bot_message("【猎妖船·返航】本次航程满载而归，奖励已发放！")
+
+        bus_a.on_send = on_send_a
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus_a.make_client(sess_map[sess])),
+        )
+        run_a = await PlaybookExecutor().trigger_run(
+            pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True
+        )
+        assert run_a is not None and run_a.status == PlaybookRunStatus.COMPLETED
+        assert [a for a, _, t in bus_a.sent_log if t == ".航向 外海"] == [1, 2, 1, 2, 1, 2]
+        assert [a for a, _, t in bus_a.sent_log if t == ".探路"] == [1, 2, 1]
+        assert [a for a, _, t in bus_a.sent_log if t == ".护船"] == [1, 2, 2]
+        await _assert_all_locks_released(raw_factory)
+
+        # 子场景 B：默认 boat_marker="" 时，第2日等选海域收到【猎妖船·返航】提前沉船广播应触发早停而非死等超时
+        bus_b = _FakeTelegramGroupBus()
+        bus_b.register_account(1, 80001, "cap_real", "船长")
+        bus_b.register_account(2, 80002, "crew_real", "船员1")
+        st_b = {"sea_cnt": 0, "act_cnt": 0}
+
+        def on_send_b(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            if text == ".出海猎妖":
+                bus.post_bot_message("【猎妖船】@cap_real 发起猎妖船，招募船员！", reply_to_msg_id=mid)
+            elif text == ".登船":
+                bus.post_bot_message("@crew_real 登船（2/5，本周 4/5）。", reply_to_msg_id=mid)
+            elif text == ".起锚":
+                bus.post_bot_message("起锚！", reply_to_msg_id=mid)
+                bus.post_bot_message("【猎妖船】第1日，选海域：.航向 近海 / 暗礁 / 外海")
+            elif text.startswith(".航向 "):
+                bus.post_bot_message("你投了【外海】。", reply_to_msg_id=mid)
+                st_b["sea_cnt"] += 1
+                if st_b["sea_cnt"] == 2:
+                    bus.post_bot_message("【猎妖船】第1日 · 外海 征兆：罗盘乱转，船底传来闷响！各自应对")
+            elif text == ".护船":
+                bus.post_bot_message("你选择【护船】。", reply_to_msg_id=mid)
+                st_b["act_cnt"] += 1
+                if st_b["act_cnt"] == 2:
+                    bus.post_bot_message("【猎妖船·返航】遭遇毁灭风暴，船毁提前返航！")
+
+        bus_b.on_send = on_send_b
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus_b.make_client(sess_map[sess])),
+        )
+        run_b = await PlaybookExecutor().trigger_run(
+            pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True
+        )
+        assert run_b is not None and run_b.status == PlaybookRunStatus.COMPLETED
+        ctx_b = json.loads(run_b.context_vars_json)
+        assert ctx_b.get("ended_early_reason")
+        assert sum(1 for _, _, t in bus_b.sent_log if t == ".航向 外海") == 2
+        await _assert_all_locks_released(raw_factory)
+
+        # 子场景 C：队员登船直回命中「打满/不可再入」失败关键词 -> 集结失败并执行 .散船
+        bus_c = _FakeTelegramGroupBus()
+        bus_c.register_account(1, 80001, "cap_real", "船长")
+        bus_c.register_account(2, 80002, "crew_real", "船员1")
+
+        def on_send_c(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+            if text == ".出海猎妖":
+                bus.post_bot_message("【猎妖船】@cap_real 发起猎妖船，招募船员！", reply_to_msg_id=mid)
+            elif text == ".登船":
+                bus.post_bot_message("本周猎妖次数已打满，不可再入！", reply_to_msg_id=mid)
+
+        bus_c.on_send = on_send_c
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda sess: asyncio.sleep(0, result=bus_c.make_client(sess_map[sess])),
+        )
+        run_c = await PlaybookExecutor().trigger_run(
+            pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True
+        )
+        assert run_c is not None and run_c.status == PlaybookRunStatus.FAILED
+        assert [(a, t) for a, _, t in bus_c.sent_log] == [(1, ".出海猎妖"), (2, ".登船"), (1, ".散船")]
+        await _assert_all_locks_released(raw_factory)
+
+        # 子场景 D/E（CR-01）：船长 .出海猎妖 直回打满拒绝（带标题与无标题均须立即按失败词拒绝，且严禁发 .登船 / .起锚）
+        for reject_reply in (
+            "【猎妖船】本周猎妖次数已打满，不可再入！",
+            "本周猎妖次数已打满，不可再入！",
+        ):
+            bus_reject = _FakeTelegramGroupBus()
+            bus_reject.register_account(1, 80001, "cap_real", "船长")
+            bus_reject.register_account(2, 80002, "crew_real", "船员1")
+
+            def _make_on_send_reject(msg_text: str):
+                def _on_send(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+                    if text == ".出海猎妖":
+                        bus.post_bot_message(msg_text, reply_to_msg_id=mid)
+                return _on_send
+
+            bus_reject.on_send = _make_on_send_reject(reject_reply)
+            monkeypatch.setattr(
+                me_module.telethon_manager,
+                "get_client",
+                lambda sess, _b=bus_reject: asyncio.sleep(0, result=_b.make_client(sess_map[sess])),
+            )
+            run_reject = await PlaybookExecutor().trigger_run(
+                pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True
+            )
+            assert run_reject is not None and run_reject.status == PlaybookRunStatus.FAILED
+            sent_cmds = [t for _, _, t in bus_reject.sent_log]
+            assert ".出海猎妖" in sent_cmds
+            assert ".登船" not in sent_cmds and ".起锚" not in sent_cmds
+            async with raw_factory() as db:
+                st_rows = list(
+                    (await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_reject.id)))
+                    .scalars()
+                    .all()
+                )
+                open_step = [s for s in st_rows if s.step_id == "open_boat"]
+                assert len(open_step) == 1 and open_step[0].status == PlaybookStepStatus.FAILED
+                assert "命中失败关键词" in (open_step[0].error_message or "")
+            await _assert_all_locks_released(raw_factory)
     finally:
         await engine.dispose()
 

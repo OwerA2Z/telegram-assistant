@@ -1044,8 +1044,8 @@
             "poll_interval_seconds": 1.0,
             "reply_match_mode": "direct_or_mention",
             "ownership_match": "{{vars.boat_marker}}",
-            "success_keywords": ["出海猎妖", "登船", "集结", "发起", "猎妖船"],
-            "failure_keywords": ["冷却", "不足", "已有", "正在闭关", "失败"]
+            "success_keywords": ["发起猎妖船", "招募船员", "出海猎妖发起", "请登船", "发 .登船"],
+            "failure_keywords": ["冷却", "次数不足", "灵石不足", "境界不足", "已打满", "次数已满", "，不可再入", "不可再发起", "上限", "已有", "已在", "正在闭关", "无法发起", "失败"]
           },
           "on_error": "abort"
         },
@@ -1065,7 +1065,7 @@
             "reply_match_mode": "direct_or_mention",
             "ownership_match": "{{vars.boat_marker}}",
             "success_keywords": ["登船", "上船", "加入"],
-            "failure_keywords": ["已满", "没有", "同一主魂", "正在闭关", "失败", "冷却"]
+            "failure_keywords": ["已满", "不可再入", "打满", "上限", "同一主魂", "正在闭关", "冷却", "已在", "未找到", "没有猎妖船", "失败"]
           },
           "on_error": "abort"
         },
@@ -1081,10 +1081,10 @@
             "poll_interval_seconds": 1.0,
             "reply_match_mode": "direct_or_mention",
             "ownership_match": "{{vars.boat_marker}}",
-            "allow_broadcast_keywords": ["起锚", "启航", "第1日", "航向", "选择海域"],
+            "allow_broadcast_keywords": ["起锚", "启航", "第1日", "选海域", "航向"],
             "keep_reply_for_wait": true,
-            "success_keywords": ["起锚", "启航", "出海", "航程"],
-            "failure_keywords": ["人数不足", "无法起锚", "失败"]
+            "success_keywords": ["起锚", "启航", "第1日", "选海域", "航向"],
+            "failure_keywords": ["人数不足", "无法起锚", "尚未", "没有", "失败"]
           },
           "on_error": "abort"
         },
@@ -1112,10 +1112,9 @@
               "cursor_mode": "continue",
               "ignore_replies_to_others": true,
               "ownership_match": "{{vars.boat_marker}}",
-              "early_exit_require_ownership": true,
               "match_contains": "第{{ctx.day}}日",
-              "keywords": ["航向", "选择海域", "海域", "起航"],
-              "early_exit_keywords": ["沉船", "船毁", "返航", "航程结束", "提前结束", "散船"],
+              "keywords": ["选海域", "选择海域", "航向", "海域"],
+              "early_exit_keywords": ["沉船", "船毁", "猎妖船·返航", "深海航线·返航", "·返航】", "提前返航", "航程结束", "提前结束", "自动散船"],
               "early_exit_exclude_keywords": ["墨蛟翻船"],
               "early_exit_var": "ended_early_reason",
               "start_window_name": "sea_window",
@@ -1143,9 +1142,10 @@
                 "poll_interval_seconds": 0.5,
                 "reply_match_mode": "direct_or_mention",
                 "ownership_match": "{{vars.boat_marker}}",
-                "allow_broadcast_keywords": ["征兆", "罗盘乱转", "海面", "异象"],
+                "allow_broadcast_keywords": ["征兆：", "征兆", "各自应对", "罗盘乱转", "雾气", "暗流", "海面", "异象"],
                 "keep_reply_for_wait": true,
-                "failure_keywords": ["不在船上", "已结束", "失败"]
+                "success_keywords": ["你投了", "航向", "征兆", "各自应对"],
+                "failure_keywords": ["不在船上", "已结束", "无效", "不存在"]
               },
               "on_error": "abort"
             },
@@ -1163,13 +1163,13 @@
               "cursor_mode": "continue",
               "ignore_replies_to_others": true,
               "ownership_match": "{{vars.boat_marker}}",
-              "early_exit_require_ownership": true,
-              "keywords": ["征兆", "罗盘乱转", "海面", "雾气", "暗流", "异象"],
+              "match_contains": "第{{ctx.day}}日",
+              "keywords": ["征兆：", "征兆", "各自应对", "罗盘乱转"],
               "extract_vars": {
                 "omen_text": "([\\s\\S]+)"
               },
               "required_vars": ["omen_text"],
-              "early_exit_keywords": ["沉船", "船毁", "返航", "航程结束", "提前结束", "散船"],
+              "early_exit_keywords": ["沉船", "船毁", "猎妖船·返航", "深海航线·返航", "·返航】", "提前返航", "航程结束", "提前结束", "自动散船"],
               "early_exit_exclude_keywords": ["墨蛟翻船"],
               "early_exit_var": "ended_early_reason",
               "start_window_name": "omen_window",
@@ -1199,9 +1199,10 @@
                 "poll_interval_seconds": 0.5,
                 "reply_match_mode": "direct_or_mention",
                 "ownership_match": "{{vars.boat_marker}}",
-                "allow_broadcast_keywords": ["选择海域", "返航", "航程结束"],
+                "allow_broadcast_keywords": ["选海域", "选择海域", "第2日", "第3日", "猎妖船·返航", "深海航线·返航", "·返航】", "扬帆返航", "航程结束", "沉船", "船毁"],
                 "keep_reply_for_wait": true,
-                "failure_keywords": ["已结束", "失败"]
+                "success_keywords": ["你选择", "已选择", "选择【", "护船", "出手", "探路", "祭符", "选海域", "选择海域", "第2日", "第3日", "猎妖船·返航", "深海航线·返航", "·返航】", "扬帆返航", "航程结束", "沉船", "船毁"],
+                "failure_keywords": ["不在船上", "已结束", "无效", "重复"]
               },
               "on_error": "abort"
             },
@@ -1225,11 +1226,12 @@
                 "poll_interval_seconds": 0.5,
                 "reply_match_mode": "direct_or_mention",
                 "ownership_match": "{{vars.boat_marker}}",
+                "allow_broadcast_keywords": ["看清了", "海市蜃楼", "雾锁暗礁", "同行劫修", "妖兽群", "墨蛟翻船"],
                 "extract_vars": {
                   "scout_result": "([\\s\\S]+)"
                 },
                 "required_vars": ["scout_result"],
-                "failure_keywords": ["已结束", "失败"]
+                "failure_keywords": ["不在船上", "已结束", "无效"]
               },
               "on_error": "abort"
             },
@@ -1287,9 +1289,10 @@
                 "poll_interval_seconds": 0.5,
                 "reply_match_mode": "direct_or_mention",
                 "ownership_match": "{{vars.boat_marker}}",
-                "allow_broadcast_keywords": ["选择海域", "返航", "航程结束"],
+                "allow_broadcast_keywords": ["选海域", "选择海域", "第2日", "第3日", "猎妖船·返航", "深海航线·返航", "·返航】", "扬帆返航", "航程结束", "沉船", "船毁"],
                 "keep_reply_for_wait": true,
-                "failure_keywords": ["已结束", "失败"]
+                "success_keywords": ["你选择", "已选择", "选择【", "护船", "出手", "探路", "祭符", "选海域", "选择海域", "第2日", "第3日", "猎妖船·返航", "深海航线·返航", "·返航】", "扬帆返航", "航程结束", "沉船", "船毁"],
+                "failure_keywords": ["不在船上", "已结束", "无效", "重复"]
               },
               "on_error": "abort"
             }
@@ -1310,7 +1313,10 @@
           "cursor_mode": "continue",
           "ignore_replies_to_others": true,
           "ownership_match": "{{vars.boat_marker}}",
-          "keywords": ["【深海航线·返航】", "深海航线·返航", "返航结算"],
+          "keywords": ["【猎妖船·返航】", "猎妖船·返航", "【深海航线·返航】", "深海航线·返航", "·返航】", "返航结算"],
+          "early_exit_keywords": ["沉船", "船毁", "航程结束", "提前结束"],
+          "early_exit_exclude_keywords": ["墨蛟翻船"],
+          "early_exit_var": "ended_early_reason",
           "on_timeout": "fail",
           "on_error": "abort"
         }
