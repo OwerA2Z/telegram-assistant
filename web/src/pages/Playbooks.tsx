@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   Alert,
@@ -52,7 +52,7 @@ import {
 } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
-import type { ApiBusinessError } from "../api/client";
+import { extractApiErrorMessage, type ApiBusinessError } from "../api/client";
 import {
   cancelPlaybookRun,
   createPlaybook,
@@ -383,6 +383,22 @@ function isStaticUnknownOnlyTaskSet(
   return !grpExceeded && !accExceeded;
 }
 
+function formatSchedulerSyncErrors(rawErrors: unknown): string[] {
+  if (Array.isArray(rawErrors)) {
+    return rawErrors.map((item) => String(item).trim()).filter(Boolean);
+  }
+  if (rawErrors && typeof rawErrors === "object") {
+    // 后端 CommandSetSchedulerSyncError.errors 为 dict[int, str]，JSON 序列化后为 { [taskId]: reason }
+    return Object.entries(rawErrors as Record<string, unknown>)
+      .map(([taskId, reason]) => {
+        const cleanReason = String(reason ?? "").trim();
+        return cleanReason ? `任务 #${taskId}：${cleanReason}` : `任务 #${taskId}：调度对账失败`;
+      })
+      .filter(Boolean);
+  }
+  return [];
+}
+
 export function Playbooks() {
   const qc = useQueryClient();
   const [editOpen, setEditOpen] = useState(false);
@@ -435,6 +451,21 @@ export function Playbooks() {
   const [importOpen, setImportOpen] = useState(false);
   const [importJsonText, setImportJsonText] = useState("");
   const [importPreview, setImportPreview] = useState<CommandSetImportResult | null>(null);
+  const [importError, setImportError] = useState<{
+    title: string;
+    detail: string;
+    savedSummary?: string;
+    items?: string[];
+    recoveryHint?: string;
+  } | null>(null);
+  const [pendingImport, setPendingImport] = useState<{
+    dryRun: boolean;
+    requestSeq: number;
+  } | null>(null);
+  // 弹窗会话版本、输入文本版本与请求序号，用于隔离迟到响应，避免覆盖新输入或新弹窗状态
+  const importSessionRef = useRef(0);
+  const importInputRevisionRef = useRef(0);
+  const importRequestSeqRef = useRef(0);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportJsonText, setExportJsonText] = useState("");
 
@@ -633,24 +664,107 @@ export function Playbooks() {
     onError: (err: Error) => message.error(err.message || "正则测试失败"),
   });
 
+  type ImportMutationVars = {
+    bundle: Record<string, unknown>;
+    dryRun: boolean;
+    sessionId: number;
+    inputRevision: number;
+    requestSeq: number;
+  };
+
+  const isCurrentImportContext = (vars: ImportMutationVars) =>
+    importSessionRef.current === vars.sessionId &&
+    importInputRevisionRef.current === vars.inputRevision &&
+    importRequestSeqRef.current === vars.requestSeq;
+
   const importMut = useMutation({
-    mutationFn: ({ bundle, dryRun }: { bundle: Record<string, unknown>; dryRun: boolean }) =>
-      importCommandSet(bundle, dryRun),
-    onSuccess: (res) => {
-      setImportPreview(res);
+    mutationFn: ({ bundle, dryRun }: ImportMutationVars) => importCommandSet(bundle, dryRun),
+    onSuccess: (res, variables) => {
+      const isCurrent = isCurrentImportContext(variables);
       if (res.dry_run) {
+        if (!isCurrent) return;
+        setImportError(null);
+        setImportPreview(res);
         message.success("校验通过，请核对下方变更预览后确认导入");
-      } else {
-        message.success(
-          `导入成功：任务 +${res.tasks_created}/更新 ${res.tasks_updated}，剧本 +${res.playbooks_created}/更新 ${res.playbooks_updated}`
-        );
+        return;
+      }
+
+      // 正式导入已真实落库：无论弹窗是否已关闭或输入已修改，都必须刷新列表缓存并给出明确反馈
+      qc.invalidateQueries({ queryKey: ["playbooks"] });
+      qc.invalidateQueries({ queryKey: ["tasks"] });
+      const summaryText = `任务 +${res.tasks_created}/更新 ${res.tasks_updated}，剧本 +${res.playbooks_created}/更新 ${res.playbooks_updated}`;
+
+      if (!isCurrent) {
+        message.success(`先前提交的命令集导入已完成：${summaryText}`);
+        return;
+      }
+
+      setImportError(null);
+      setImportPreview(null);
+      setImportOpen(false);
+      importSessionRef.current += 1;
+      message.success(`导入成功：${summaryText}`);
+    },
+    onError: (err: ApiBusinessError, variables) => {
+      const respData = err.responseData as
+        | {
+            result?: Partial<CommandSetImportResult>;
+            scheduler_sync_failed?: boolean;
+            errors?: unknown;
+            recovery_hint?: unknown;
+          }
+        | undefined;
+      const isSchedulerSyncFailed = Boolean(respData?.scheduler_sync_failed);
+      const title = isSchedulerSyncFailed
+        ? "命令集已保存，但调度同步部分失败"
+        : variables.dryRun
+          ? "命令集校验预览失败"
+          : "命令集导入失败";
+      const detail = extractApiErrorMessage(err, title);
+      const items = formatSchedulerSyncErrors(respData?.errors);
+      const recoveryHint =
+        typeof respData?.recovery_hint === "string" && respData.recovery_hint.trim()
+          ? respData.recovery_hint.trim()
+          : undefined;
+      const savedResult = respData?.result;
+      const savedSummary =
+        isSchedulerSyncFailed &&
+        savedResult &&
+        typeof savedResult.tasks_created === "number" &&
+        typeof savedResult.tasks_updated === "number" &&
+        typeof savedResult.playbooks_created === "number" &&
+        typeof savedResult.playbooks_updated === "number"
+          ? `配置已写入数据库（任务 +${savedResult.tasks_created}/更新 ${savedResult.tasks_updated}，剧本 +${savedResult.playbooks_created}/更新 ${savedResult.playbooks_updated}），以下任务调度对账失败：`
+          : undefined;
+
+      if (isSchedulerSyncFailed) {
+        // 调度同步失败前配置已提交入库，必须刷新列表缓存
         qc.invalidateQueries({ queryKey: ["playbooks"] });
         qc.invalidateQueries({ queryKey: ["tasks"] });
-        setImportOpen(false);
-        setImportPreview(null);
       }
+
+      if (!isCurrentImportContext(variables)) {
+        // 迟到失败仅对已落库的调度对账失败做全局提示，绝不污染当前弹窗或新输入
+        if (isSchedulerSyncFailed) {
+          message.warning(`先前提交的命令集已保存，但调度同步部分失败：${detail}`);
+        }
+        return;
+      }
+
+      // 失败后清理陈旧预览，避免误导用户以为旧预览仍有效
+      setImportPreview(null);
+      setImportError({
+        title,
+        detail,
+        savedSummary,
+        items: items.length > 0 ? items : undefined,
+        recoveryHint,
+      });
+      message.error(detail);
     },
-    onError: (err: Error) => message.error(err.message || "命令集导入校验失败"),
+    onSettled: (_data, _error, variables) => {
+      setPendingImport((prev) => (prev?.requestSeq === variables.requestSeq ? null : prev));
+    },
   });
 
   const openCreateModal = () => {
@@ -1068,13 +1182,61 @@ export function Playbooks() {
     });
   };
 
+  const openImportModal = () => {
+    importSessionRef.current += 1;
+    setImportError(null);
+    setImportPreview(null);
+    setPendingImport(null);
+    setImportOpen(true);
+  };
+
+  const closeImportModal = () => {
+    importSessionRef.current += 1;
+    setImportOpen(false);
+    setImportError(null);
+    setImportPreview(null);
+    setPendingImport(null);
+  };
+
   const handleImportSubmit = (dryRun: boolean) => {
-    try {
-      const parsed = JSON.parse(importJsonText);
-      importMut.mutate({ bundle: parsed, dryRun });
-    } catch (err) {
-      message.error(`JSON 语法错误：${(err as Error).message}`);
+    setImportError(null);
+    const trimmed = importJsonText.trim();
+    if (!trimmed) {
+      const detail = "请先粘贴包含 schema_version 的完整命令集 JSON 内容。";
+      setImportPreview(null);
+      setImportError({ title: "请输入命令集 JSON", detail });
+      message.error(detail);
+      return;
     }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      const detail = (err as Error).message || "无法解析 JSON";
+      setImportPreview(null);
+      setImportError({ title: "JSON 语法错误", detail });
+      message.error(`JSON 语法错误：${detail}`);
+      return;
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      const detail = '命令集 JSON 根节点必须为对象格式（例如 {"schema_version": "1.0", ...}）。';
+      setImportPreview(null);
+      setImportError({ title: "命令集 JSON 格式错误", detail });
+      message.error(detail);
+      return;
+    }
+
+    const requestSeq = ++importRequestSeqRef.current;
+    setPendingImport({ dryRun, requestSeq });
+    importMut.mutate({
+      bundle: parsed as Record<string, unknown>,
+      dryRun,
+      sessionId: importSessionRef.current,
+      inputRevision: importInputRevisionRef.current,
+      requestSeq,
+    });
   };
 
   const handleExport = async () => {
@@ -1575,10 +1737,7 @@ export function Playbooks() {
       key: "import",
       icon: <UploadOutlined />,
       label: "导入命令集 JSON",
-      onClick: () => {
-        setImportPreview(null);
-        setImportOpen(true);
-      },
+      onClick: openImportModal,
     },
     {
       key: "export",
@@ -2617,14 +2776,15 @@ export function Playbooks() {
         title="导入命令集 JSON（Command Set Bundle v1）"
         open={importOpen}
         width={820}
-        onCancel={() => setImportOpen(false)}
+        onCancel={closeImportModal}
         footer={[
-          <Button key="cancel" onClick={() => setImportOpen(false)}>
+          <Button key="cancel" onClick={closeImportModal}>
             取消
           </Button>,
           <Button
             key="preview"
-            loading={importMut.isPending}
+            loading={pendingImport?.dryRun === true}
+            disabled={Boolean(pendingImport)}
             onClick={() => handleImportSubmit(true)}
           >
             校验预览 (dry_run)
@@ -2632,7 +2792,8 @@ export function Playbooks() {
           <Button
             key="apply"
             type="primary"
-            loading={importMut.isPending}
+            loading={pendingImport?.dryRun === false}
+            disabled={Boolean(pendingImport)}
             onClick={() => handleImportSubmit(false)}
           >
             确认导入并应用
@@ -2645,10 +2806,55 @@ export function Playbooks() {
           style={{ marginBottom: 12 }}
           message="请直接粘贴以 schema_version: '1.0' 为根键的原始命令集 JSON；支持先预览新增/更新 Diff 再正式落库（单事务提交后刷新调度）。"
         />
+        {importError && (
+          <Alert
+            type="error"
+            showIcon
+            closable
+            onClose={() => setImportError(null)}
+            style={{ marginBottom: 12 }}
+            message={importError.title}
+            description={
+              <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                <div>{importError.detail}</div>
+                {importError.savedSummary && (
+                  <div style={{ marginTop: 6 }}>{importError.savedSummary}</div>
+                )}
+                {importError.items && importError.items.length > 0 && (
+                  <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+                    {importError.items.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                )}
+                {importError.recoveryHint && (
+                  <div style={{ marginTop: 6 }}>
+                    <Typography.Text type="secondary">
+                      恢复建议：{importError.recoveryHint}
+                    </Typography.Text>
+                  </div>
+                )}
+              </div>
+            }
+          />
+        )}
         <Input.TextArea
           rows={12}
           value={importJsonText}
-          onChange={(e) => setImportJsonText(e.target.value)}
+          onChange={(e) => {
+            // 输入变动时递增版本并清理陈旧预览/报错/当前提交态，避免旧请求或旧预览误导后续应用
+            importInputRevisionRef.current += 1;
+            setImportJsonText(e.target.value);
+            if (importError) {
+              setImportError(null);
+            }
+            if (importPreview) {
+              setImportPreview(null);
+            }
+            if (pendingImport) {
+              setPendingImport(null);
+            }
+          }}
           placeholder='{"schema_version": "1.0", "pack_name": "...", "defaults": {...}, "tasks": [...], "playbooks": [...]}'
           style={{ fontFamily: "monospace" }}
         />

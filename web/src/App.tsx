@@ -1,5 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
-import { ConfigProvider } from "antd";
+import { ConfigProvider, type ThemeConfig } from "antd";
 import zhCN from "antd/locale/zh_CN";
 import { AuthProvider, useAuth } from "./contexts/AuthContext";
 import { AppLayout } from "./components/AppLayout";
@@ -56,44 +56,43 @@ function AppRoutes() {
   );
 }
 
+export const APP_THEME: ThemeConfig = {
+  token: {
+    colorPrimary: "#2563eb",
+    colorBgLayout: "#f5f7fa",
+    borderRadius: 8,
+    fontFamily:
+      '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif',
+  },
+  components: {
+    Layout: {
+      siderBg: "#0f172a",
+      triggerBg: "#1e293b",
+      headerBg: "#ffffff",
+      bodyBg: "#f5f7fa",
+    },
+    Menu: {
+      darkItemBg: "#0f172a",
+      darkSubMenuItemBg: "#0f172a",
+      darkItemSelectedBg: "#2563eb",
+      darkItemHoverBg: "rgba(148, 163, 184, 0.14)",
+      darkItemColor: "#cbd5e1",
+      darkItemSelectedColor: "#ffffff",
+    },
+    Card: {
+      borderRadiusLG: 12,
+    },
+    Table: {
+      headerBg: "#f8fafc",
+      headerColor: "#475569",
+      borderColor: "#e2e8f0",
+    },
+  },
+};
+
 export function App() {
   return (
-    <ConfigProvider
-      locale={zhCN}
-      theme={{
-        token: {
-          colorPrimary: "#2563eb",
-          colorBgLayout: "#f5f7fa",
-          borderRadius: 8,
-          fontFamily:
-            '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif',
-        },
-        components: {
-          Layout: {
-            siderBg: "#0f172a",
-            triggerBg: "#1e293b",
-            headerBg: "#ffffff",
-            bodyBg: "#f5f7fa",
-          },
-          Menu: {
-            darkItemBg: "#0f172a",
-            darkSubMenuItemBg: "#0f172a",
-            darkItemSelectedBg: "#2563eb",
-            darkItemHoverBg: "rgba(148, 163, 184, 0.14)",
-            darkItemColor: "#cbd5e1",
-            darkItemSelectedColor: "#ffffff",
-          },
-          Card: {
-            borderRadiusLG: 12,
-          },
-          Table: {
-            headerBg: "#f8fafc",
-            headerColor: "#475569",
-            borderColor: "#e2e8f0",
-          },
-        },
-      }}
-    >
+    <ConfigProvider locale={zhCN} theme={APP_THEME}>
       <BrowserRouter>
         <AuthProvider>
           <AppRoutes />
