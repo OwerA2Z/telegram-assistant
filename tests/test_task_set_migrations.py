@@ -61,11 +61,17 @@ def test_empty_sqlite_dual_track_two_rounds_without_stamp(tmp_path: Path):
         proc = _run_alembic(async_url, "upgrade", "head")
         assert proc.returncode == 0, f"alembic upgrade failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
 
+    heads_proc = _run_alembic(async_url, "heads")
+    assert heads_proc.returncode == 0, f"alembic heads failed:\nSTDOUT:{heads_proc.stdout}\nSTDERR:{heads_proc.stderr}"
+    heads = [line.split()[0] for line in heads_proc.stdout.splitlines() if line.strip()]
+    assert len(heads) == 1, f"expected single alembic head, got: {heads}"
+
     engine = create_engine(sync_url)
     try:
         with engine.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-            assert rev == "20261223_task_sets"
+            assert rev == heads[0]
+            assert len(rev) <= 32
 
             insp = inspect(conn)
             tables = set(insp.get_table_names())

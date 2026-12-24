@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import hashlib
 import json
 from typing import Any, Optional
@@ -9,11 +10,18 @@ from sqlalchemy.orm import selectinload
 from app.models.account import Account
 from app.models.group import Group
 from app.models.playbook import Playbook
+from app.models.playbook_output_template import PlaybookOutputTemplate
 from app.models.task import Task, TaskStatus
 from app.schemas.command_set import (
     CommandSetBundleV1,
     CommandSetDiffItem,
     CommandSetImportResult,
+)
+from app.schemas.output_template import validate_template_mount_compatibility
+from app.services.owner_lock import owner_write_guard
+from app.services.playbook_output_template_service import (
+    PlaybookOutputTemplateService,
+    parse_playbook_mounts,
 )
 from app.services.playbook_service import PlaybookService
 from app.services.task_service import TaskService
@@ -156,6 +164,53 @@ class CommandSetService:
         *,
         dry_run: bool = False,
     ) -> CommandSetImportResult:
+        # CR-04：正式导入（dry_run=False）与模板删除共享同 owner 串行保护直至 commit，
+        # dry_run=True 纯只读不加写锁。
+        guard_cm = (
+            nullcontext()
+            if dry_run
+            else owner_write_guard(db, owner_user_id, scope="output_template_mounts")
+        )
+        async with guard_cm:
+            result, affected_tasks, affected_playbooks = (
+                await CommandSetService._import_bundle_core(
+                    db, owner_user_id, bundle, dry_run=dry_run
+                )
+            )
+
+        if dry_run:
+            return result
+
+        if affected_tasks:
+            from app.db.session import make_session_factory
+            from app.workers.scheduler import reconcile_task_jobs
+
+            reconcile_res = await reconcile_task_jobs(
+                [t.id for t in affected_tasks],
+                db_factory=make_session_factory(db),
+            )
+            if not reconcile_res.ok:
+                for pb in affected_playbooks:
+                    await PlaybookService.sync_scheduler_job(pb)
+                raise CommandSetSchedulerSyncError(
+                    "命令集已保存，但部分任务调度对账失败，请重试恢复或重启调度器",
+                    result=result,
+                    failed_task_ids=reconcile_res.failed_task_ids,
+                    errors=reconcile_res.errors,
+                )
+        for pb in affected_playbooks:
+            await PlaybookService.sync_scheduler_job(pb)
+
+        return result
+
+    @staticmethod
+    async def _import_bundle_core(
+        db: AsyncSession,
+        owner_user_id: int,
+        bundle: CommandSetBundleV1,
+        *,
+        dry_run: bool = False,
+    ) -> tuple[CommandSetImportResult, list[Task], list[Playbook]]:
         defaults = bundle.defaults
         seen_task_codes: set[str] = set()
         seen_playbook_codes: set[str] = set()
@@ -164,6 +219,14 @@ class CommandSetService:
 
         prepared_tasks: list[tuple[Optional[Task], dict[str, Any]]] = []
         prepared_playbooks: list[tuple[Optional[Playbook], dict[str, Any]]] = []
+
+        # 预加载当前 owner 模板 code -> 对象映射（位于锁内，防并发删模板 TOCTOU）
+        tpl_res = await db.execute(
+            select(PlaybookOutputTemplate).where(
+                PlaybookOutputTemplate.owner_user_id == owner_user_id
+            )
+        )
+        tpl_by_code = {t.code: t for t in tpl_res.scalars().all()}
 
         # 1. 全量前置校验（dry_run 与 正式导入完全共用）
         for t_item in bundle.tasks:
@@ -381,7 +444,42 @@ class CommandSetService:
             )
 
             existing = await PlaybookService.get_by_code(db, owner_user_id, code)
-            payload = {
+
+            # R09：output_template_mounts=None（旧版 JSON 省略该字段）更新已有剧本时保留原挂载，
+            # 显式传 [] 清空挂载；传入非空列表时按 (owner_user_id, template_code) 解析。
+            resolved_mounts: Optional[list[dict[str, Any]]] = None
+            if pb_item.output_template_mounts is not None:
+                resolved_mounts = []
+                seen_mount_pairs: set[tuple[int, str]] = set()
+                for m_item in pb_item.output_template_mounts:
+                    tpl = tpl_by_code.get(m_item.template_code)
+                    if tpl is None:
+                        raise CommandSetValidationError(
+                            f"{label}: 引用的共用输出模板 code='{m_item.template_code}' 不存在或不属于当前管理员"
+                        )
+                    try:
+                        validate_template_mount_compatibility(
+                            tpl.template_type, m_item.mount_point
+                        )
+                    except ValueError as exc:
+                        raise CommandSetValidationError(f"{label}: {exc}") from exc
+                    pair = (tpl.id, m_item.mount_point)
+                    if pair in seen_mount_pairs:
+                        raise CommandSetValidationError(
+                            f"{label}: 共用输出模板 '{m_item.template_code}' 在挂载点 '{m_item.mount_point}' 重复挂载"
+                        )
+                    seen_mount_pairs.add(pair)
+                    resolved_mounts.append(
+                        {
+                            "template_id": tpl.id,
+                            "mount_point": m_item.mount_point,
+                            "enabled": bool(m_item.enabled),
+                        }
+                    )
+            elif existing is None:
+                resolved_mounts = []
+
+            payload: dict[str, Any] = {
                 "code": code,
                 "name": pb_item.name,
                 "description": pb_item.description,
@@ -406,6 +504,42 @@ class CommandSetService:
                 "steps": [s.model_dump() for s in pb_item.steps],
                 "on_failure_steps": [s.model_dump() for s in pb_item.on_failure_steps],
             }
+            if resolved_mounts is not None:
+                payload["output_template_mounts"] = resolved_mounts
+                # 同步校验展开后的步骤与剧本角色兼容性（防止片段引用了不存在的角色）
+                tpl_id_map = {t.id: t for t in tpl_by_code.values()}
+                mounted_entries = [
+                    (m, tpl_id_map[m["template_id"]])
+                    for m in resolved_mounts
+                    if m["template_id"] in tpl_id_map
+                ]
+                if mounted_entries:
+                    from app.services.playbook_output_template_service import (
+                        expand_playbook_with_output_templates,
+                    )
+
+                    expanded = expand_playbook_with_output_templates(
+                        payload["steps"], mounted_entries
+                    )
+                    try:
+                        PlaybookService.validate_playbook_config(
+                            code=code,
+                            trigger_type=pb_item.trigger_type,
+                            trigger_config=trigger_cfg_str,
+                            roles=roles_dumped,
+                            steps=expanded["effective_steps"],
+                            on_failure_steps=payload["on_failure_steps"],
+                            vars=dict(pb_item.vars),
+                            exclusive_lock=pb_item.exclusive_lock,
+                            quota_period=pb_item.quota_period,
+                            quota_max_runs=pb_item.quota_max_runs,
+                            quota_reset_time=pb_item.quota_reset_time,
+                            quota_week_start_day=pb_item.quota_week_start_day,
+                        )
+                    except ValueError as exc:
+                        raise CommandSetValidationError(
+                            f"{label}（展开共用输出模板后）: {exc}"
+                        ) from exc
             prepared_playbooks.append((existing, payload))
             diff_items.append(
                 CommandSetDiffItem(
@@ -429,7 +563,7 @@ class CommandSetService:
         )
 
         if dry_run:
-            return result
+            return result, [], []
 
         # 2. 正式导入：单事务内 sync_scheduler=False 全量 upsert -> commit -> 再统一刷调度器（CR-05）
         affected_tasks: list[Task] = []
@@ -485,27 +619,7 @@ class CommandSetService:
             await db.rollback()
             raise
 
-        if affected_tasks:
-            from app.db.session import make_session_factory
-            from app.workers.scheduler import reconcile_task_jobs
-
-            reconcile_res = await reconcile_task_jobs(
-                [t.id for t in affected_tasks],
-                db_factory=make_session_factory(db),
-            )
-            if not reconcile_res.ok:
-                for pb in affected_playbooks:
-                    await PlaybookService.sync_scheduler_job(pb)
-                raise CommandSetSchedulerSyncError(
-                    "命令集已保存，但部分任务调度对账失败，请重试恢复或重启调度器",
-                    result=result,
-                    failed_task_ids=reconcile_res.failed_task_ids,
-                    errors=reconcile_res.errors,
-                )
-        for pb in affected_playbooks:
-            await PlaybookService.sync_scheduler_job(pb)
-
-        return result
+        return result, affected_tasks, affected_playbooks
 
     @staticmethod
     def _legacy_task_fingerprint(task: Task) -> str:
@@ -563,6 +677,13 @@ class CommandSetService:
 
         groups_res = await db.execute(select(Group).where(Group.owner_user_id == owner_user_id))
         group_map = {g.id: g.name for g in groups_res.scalars().all()}
+
+        tpl_res = await db.execute(
+            select(PlaybookOutputTemplate).where(
+                PlaybookOutputTemplate.owner_user_id == owner_user_id
+            )
+        )
+        tpl_code_by_id = {t.id: t.code for t in tpl_res.scalars().all()}
 
         # 收集已有全部非空 code，确保为历史无 code 任务生成的标识绝对无碰撞
         used_task_codes = {t.code.strip() for t in tasks if t.code and t.code.strip()}
@@ -654,6 +775,20 @@ class CommandSetService:
                 "steps": parse_json_list(pb.steps_json),
                 "on_failure_steps": parse_json_list(pb.on_failure_steps_json),
             }
+            raw_mounts = parse_playbook_mounts(
+                getattr(pb, "output_template_mounts_json", "[]")
+            )
+            exported_mounts = [
+                {
+                    "template_code": tpl_code_by_id[m["template_id"]],
+                    "mount_point": m["mount_point"],
+                    "enabled": bool(m.get("enabled", True)),
+                }
+                for m in raw_mounts
+                if m["template_id"] in tpl_code_by_id
+            ]
+            if exported_mounts:
+                pb_dict["output_template_mounts"] = exported_mounts
             exported_playbooks.append(pb_dict)
 
         return {

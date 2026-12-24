@@ -126,6 +126,13 @@ const STEP_TYPE_COLOR: Record<string, string> = {
   loop: "geekblue",
 };
 
+const STEP_TYPE_LABEL: Record<string, string> = {
+  send_command: "发送指令",
+  wait: "等待触发",
+  map_var: "变量映射",
+  loop: "步骤循环",
+};
+
 function checkConditionLossless(
   cond: unknown,
   depth = 0
@@ -678,7 +685,9 @@ export function PlaybookStepEditor({
             }}
             title={
               <Space size="small" wrap>
-                <Tag color={STEP_TYPE_COLOR[step.type] ?? "default"}>{step.type}</Tag>
+                <Tag color={STEP_TYPE_COLOR[step.type] ?? "default"}>
+                  {STEP_TYPE_LABEL[step.type] ?? step.type}
+                </Tag>
                 <strong>#{idx + 1} {step.id || "(未命名)"}</strong>
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                   {renderStepSummary(step)}
@@ -731,10 +740,10 @@ export function PlaybookStepEditor({
                   style={{ width: 145 }}
                   value={step.type}
                   options={[
-                    { label: "send_command", value: "send_command" },
-                    { label: "wait", value: "wait" },
-                    { label: "map_var", value: "map_var" },
-                    ...(!isCleanup && depth < 3 ? [{ label: "loop", value: "loop" }] : []),
+                    { label: "发送指令", value: "send_command" },
+                    { label: "等待触发", value: "wait" },
+                    { label: "变量映射", value: "map_var" },
+                    ...(!isCleanup && depth < 3 ? [{ label: "步骤循环", value: "loop" }] : []),
                   ]}
                   onChange={(newType) => {
                     if (newType === "send_command") {

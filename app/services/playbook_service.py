@@ -11,6 +11,8 @@ from sqlalchemy.orm import selectinload
 from app.core.config import get_settings
 from app.models.account import Account
 from app.models.playbook import Playbook, PlaybookQuotaPeriod, PlaybookTriggerType
+from app.models.playbook_manual_batch import PlaybookManualBatch
+from app.models.playbook_output_template import PlaybookOutputTemplate
 from app.models.playbook_run import (
     ACTIVE_PLAYBOOK_RUN_STATUSES,
     PlaybookRun,
@@ -27,6 +29,8 @@ from app.schemas.playbook import (
     STEP_TOP_LEVEL_MISPLACED_RETRY_KEYS,
     WAIT_REPLY_MISPLACED_PRE_SEND_KEYS,
     PlaybookCapacityCheck,
+    PlaybookManualBatchDetailOut,
+    PlaybookManualBatchOut,
     PlaybookOut,
     PlaybookRunDetailOut,
     PlaybookRunOut,
@@ -35,6 +39,11 @@ from app.schemas.playbook import (
     _validate_strict_finite_number,
     _validate_strict_int,
     _validate_strict_str_list,
+)
+from app.services.playbook_output_template_service import (
+    PlaybookOutputTemplateService,
+    expand_playbook_with_output_templates,
+    parse_playbook_mounts,
 )
 from app.services.playbook_quota import (
     PlaybookRuntimeMeta,
@@ -1338,6 +1347,8 @@ class PlaybookService:
         global_rate_limit: Optional[int] = None,
         account_rate_limit: Optional[int] = None,
         rate_window_seconds: Optional[int] = None,
+        output_template_warmup: Optional[dict[str, Any]] = None,
+        trace: Optional[dict[str, Any]] = None,
     ) -> PlaybookCapacityCheck:
         """
         CR-03 全轮次三层容量静态预检：
@@ -1484,8 +1495,10 @@ class PlaybookService:
                 return list(slots[:1])
             return list(slots)
 
-        # CR-CODE-04：保守多路径前沿状态推演（同时覆盖群峰值、单账号峰值、动态名单与全部后续后缀路径）
-        # 每个状态：(window_events=[(t, slot)], cur_t, groups, peak_group, peak_account, unknown)
+        # CR-CODE-04 & CR-03（Rev 3 双集合唤醒抽象）：
+        # 保守多路径前沿状态推演（同时覆盖群峰值、单账号峰值、动态名单、双集合唤醒状态与全部后续后缀路径）
+        # 每个状态：(window_events=[(t, slot)], cur_t, groups, peak_group, peak_account, unknown, must_warmed, may_warmed)
+        # 恒满足不变量 must_warmed <= may_warmed；时间推进（含 wait 清窗）原样透传双集合。
         _CapState = tuple[
             list[tuple[float, str]],
             float,
@@ -1493,9 +1506,31 @@ class PlaybookService:
             int,
             int,
             bool,
+            frozenset[str],
+            frozenset[str],
         ]
         eps = 1e-9
         max_frontier = 64
+
+        has_tpl_warmup = isinstance(output_template_warmup, dict) and bool(
+            str(output_template_warmup.get("pre_send_command") or "").strip()
+        )
+        tpl_pre_delay = (
+            max(
+                0.0,
+                float(
+                    output_template_warmup.get("pre_send_delay_seconds")
+                    if output_template_warmup.get("pre_send_delay_seconds") is not None
+                    else DEFAULT_PRE_SEND_DELAY_SECONDS
+                ),
+            )
+            if has_tpl_warmup and output_template_warmup is not None
+            else 0.0
+        )
+
+        if trace is not None:
+            trace.setdefault("compression_events", [])
+            trace.setdefault("uncertain_splits", [])
 
         def _trim_events(
             events: list[tuple[float, str]],
@@ -1507,30 +1542,35 @@ class PlaybookService:
         def _advance_state_time(state: _CapState, delta: float) -> _CapState:
             if delta <= 0:
                 return state
-            evs, cur_t, groups, pk_g, pk_a, unk = state
+            evs, cur_t, groups, pk_g, pk_a, unk, must_w, may_w = state
             new_t = cur_t + delta
-            return (_trim_events(evs, new_t), new_t, groups, pk_g, pk_a, unk)
+            return (_trim_events(evs, new_t), new_t, groups, pk_g, pk_a, unk, must_w, may_w)
 
         def _record_state_send(state: _CapState, send_t: float, slot: str) -> _CapState:
-            evs, _cur_t, groups, pk_g, pk_a, unk = state
+            evs, _cur_t, groups, pk_g, pk_a, unk, must_w, may_w = state
             trimmed = _trim_events(evs, send_t)
             trimmed.append((send_t, slot))
             new_pk_g = max(pk_g, len(trimmed))
             slot_cnt = sum(1 for _, sl in trimmed if sl == slot)
             new_pk_a = max(pk_a, slot_cnt)
-            return (trimmed, send_t, groups, new_pk_g, new_pk_a, unk)
+            return (trimmed, send_t, groups, new_pk_g, new_pk_a, unk, must_w, may_w)
+
+        def _with_warmed(
+            state: _CapState, must_w: frozenset[str], may_w: frozenset[str]
+        ) -> _CapState:
+            return (state[0], state[1], state[2], state[3], state[4], state[5], must_w, may_w)
 
         def _dedup_and_bound_frontier(states: list[_CapState]) -> list[_CapState]:
-            merged: dict[tuple[Any, Any], _CapState] = {}
+            merged: dict[tuple[Any, Any, frozenset[str], frozenset[str]], _CapState] = {}
             for st in states:
-                evs, cur_t, groups, pk_g, pk_a, unk = st
+                evs, cur_t, groups, pk_g, pk_a, unk, must_w, may_w = st
                 rel_evs = tuple((round(cur_t - t, 6), sl) for t, sl in evs)
                 grp_sig = tuple(
                     sorted(
                         (k, None if v is None else tuple(v)) for k, v in groups.items()
                     )
                 )
-                key = (rel_evs, grp_sig)
+                key = (rel_evs, grp_sig, must_w, may_w)
                 prev = merged.get(key)
                 if prev is None:
                     merged[key] = st
@@ -1542,6 +1582,8 @@ class PlaybookService:
                         max(prev[3], pk_g),
                         max(prev[4], pk_a),
                         prev[5] or unk,
+                        prev[6],
+                        prev[7],
                     )
 
             uniq = list(merged.values())
@@ -1549,7 +1591,7 @@ class PlaybookService:
                 return uniq
 
             def _state_rank(st: _CapState) -> tuple[int, int, int, int, int]:
-                evs, _cur_t, groups, pk_g, pk_a, _unk = st
+                evs, _cur_t, groups, pk_g, pk_a, _unk, _mw, _yw = st
                 slot_counts: dict[str, int] = {}
                 for _, sl in evs:
                     slot_counts[sl] = slot_counts.get(sl, 0) + 1
@@ -1561,13 +1603,15 @@ class PlaybookService:
             kept = uniq[: max_frontier - 1]
             dropped = uniq[max_frontier - 1 :]
 
-            # 保守包络合并剩余分支（将各槽最大在窗数置于 t=0.0 最新时刻，严格上界永不低估）
+            # 保守包络合并剩余分支（将各槽最大在窗数置于 t=0.0 最新时刻，同时保留交集 must_warmed 与并集 may_warmed）
             env_pk_g = max(s[3] for s in dropped)
             env_pk_a = max(s[4] for s in dropped)
             env_unk = any(s[5] for s in dropped)
+            env_must_w: frozenset[str] = frozenset.intersection(*(s[6] for s in dropped))
+            env_may_w: frozenset[str] = frozenset.union(*(s[7] for s in dropped))
             max_slot_live: dict[str, int] = {}
             env_groups: dict[str, Optional[list[str]]] = {}
-            for evs, _cur_t, groups, _pg, _pa, _uk in dropped:
+            for evs, _cur_t, groups, _pg, _pa, _uk, _mw, _yw in dropped:
                 per_slot: dict[str, int] = {}
                 for _, sl in evs:
                     per_slot[sl] = per_slot.get(sl, 0) + 1
@@ -1589,7 +1633,19 @@ class PlaybookService:
             for sl, cnt in max_slot_live.items():
                 for _ in range(cnt):
                     env_evs.append((0.0, sl))
-            kept.append((env_evs, 0.0, env_groups, env_pk_g, env_pk_a, env_unk))
+            kept.append(
+                (env_evs, 0.0, env_groups, env_pk_g, env_pk_a, env_unk, env_must_w, env_may_w)
+            )
+            if trace is not None:
+                trace["compression_events"].append(
+                    {
+                        "pre_count": len(uniq),
+                        "post_count": len(kept),
+                        "dropped_count": len(dropped),
+                        "env_must_warmed": sorted(env_must_w),
+                        "env_may_warmed": sorted(env_may_w),
+                    }
+                )
             return kept
 
         def _simulate_step_on_state(
@@ -1598,7 +1654,7 @@ class PlaybookService:
             *,
             treat_when_as_satisfied: bool = False,
         ) -> list[_CapState]:
-            evs, cur_t, groups, pk_g, pk_a, unk = state
+            evs, cur_t, groups, pk_g, pk_a, unk, must_w, may_w = state
             cur_groups = {
                 k: (list(v) if v is not None else None) for k, v in groups.items()
             }
@@ -1614,7 +1670,7 @@ class PlaybookService:
                         cur_groups[str(save_to).strip()] = None
                     if append_to:
                         cur_groups[str(append_to).strip()] = None
-                    return [(list(evs), cur_t, cur_groups, pk_g, pk_a, True)]
+                    return [(list(evs), cur_t, cur_groups, pk_g, pk_a, True, must_w, may_w)]
 
                 delay_range = s_dict.get("delay_between_members")
                 min_delay = (
@@ -1668,13 +1724,49 @@ class PlaybookService:
                 )
                 step_start_t = cur_t
 
+                def _emit_member_branch(
+                    base_st: _CapState,
+                    send_t: float,
+                    sl: str,
+                    *,
+                    do_pre_send: bool,
+                    pre_delay_val: float,
+                    next_must: frozenset[str],
+                    next_may: frozenset[str],
+                ) -> list[_CapState]:
+                    cur_st = base_st
+                    main_t = send_t
+                    if do_pre_send:
+                        cur_st = _record_state_send(cur_st, send_t, sl)
+                        main_t = send_t + pre_delay_val
+                    st_k0 = _with_warmed(
+                        _record_state_send(cur_st, main_t, sl),
+                        next_must,
+                        next_may,
+                    )
+                    out_branches: list[_CapState] = [st_k0]
+                    # CR-PLAN-07：短间隔重试（min_retry_gap < win_secs）按单成员推演 0..max_retry 全可达中间成功路径
+                    if max_retry > 0 and min_retry_gap < float(win_secs):
+                        cur_retry_st = st_k0
+                        retry_t = main_t
+                        for _k in range(1, max_retry + 1):
+                            retry_t += min_retry_gap
+                            if (
+                                batch_timeout_cap is not None
+                                and (retry_t - step_start_t) > batch_timeout_cap + eps
+                            ):
+                                break
+                            cur_retry_st = _record_state_send(cur_retry_st, retry_t, sl)
+                            out_branches.append(cur_retry_st)
+                    return out_branches
+
                 member_frontier: list[_CapState] = [
-                    (list(evs), cur_t, cur_groups, pk_g, pk_a, unk)
+                    (list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)
                 ]
                 for idx, sl in enumerate(slots):
                     next_member_frontier: list[_CapState] = []
                     for m_st in member_frontier:
-                        m_evs, m_t, m_groups, m_pg, m_pa, m_unk = m_st
+                        m_evs, m_t, m_groups, m_pg, m_pa, m_unk, m_must, m_may = m_st
                         send_t = m_t + (min_delay if idx > 0 and min_delay > 0 else 0.0)
                         base_st: _CapState = (
                             list(m_evs),
@@ -1683,35 +1775,108 @@ class PlaybookService:
                             m_pg,
                             m_pa,
                             m_unk,
+                            m_must,
+                            m_may,
                         )
                         if has_pre_send:
-                            base_st = _record_state_send(base_st, send_t, sl)
-                            send_t += pre_delay
-                        st_k0 = _record_state_send(base_st, send_t, sl)
-                        next_member_frontier.append(st_k0)
-
-                        # CR-PLAN-07：短间隔重试（min_retry_gap < win_secs）按单成员推演 0..max_retry 全可达中间成功路径
-                        if max_retry > 0 and min_retry_gap < float(win_secs):
-                            cur_retry_st = st_k0
-                            retry_t = send_t
-                            for _k in range(1, max_retry + 1):
-                                retry_t += min_retry_gap
-                                if (
-                                    batch_timeout_cap is not None
-                                    and (retry_t - step_start_t) > batch_timeout_cap + eps
-                                ):
-                                    break
-                                cur_retry_st = _record_state_send(cur_retry_st, retry_t, sl)
-                                next_member_frontier.append(cur_retry_st)
+                            # 步骤自身 pre_send_command 优先，不叠加模板，也不改旧循环执行次数
+                            nm = (m_must | {sl}) if has_tpl_warmup else m_must
+                            ny = (m_may | {sl}) if has_tpl_warmup else m_may
+                            next_member_frontier.extend(
+                                _emit_member_branch(
+                                    base_st,
+                                    send_t,
+                                    sl,
+                                    do_pre_send=True,
+                                    pre_delay_val=pre_delay,
+                                    next_must=nm,
+                                    next_may=ny,
+                                )
+                            )
+                        elif has_tpl_warmup:
+                            if sl in m_must:
+                                # 必然已唤醒：仅直接发送
+                                next_member_frontier.extend(
+                                    _emit_member_branch(
+                                        base_st,
+                                        send_t,
+                                        sl,
+                                        do_pre_send=False,
+                                        pre_delay_val=0.0,
+                                        next_must=m_must,
+                                        next_may=m_may,
+                                    )
+                                )
+                            elif sl not in m_may:
+                                # 必然未唤醒：仅先模板唤醒再发送
+                                next_member_frontier.extend(
+                                    _emit_member_branch(
+                                        base_st,
+                                        send_t,
+                                        sl,
+                                        do_pre_send=True,
+                                        pre_delay_val=tpl_pre_delay,
+                                        next_must=m_must | {sl},
+                                        next_may=m_may | {sl},
+                                    )
+                                )
+                            else:
+                                # 不确定（may_warmed - must_warmed）：分裂推演「直接发送」与「先唤醒后发送」双分支
+                                direct_branches = _emit_member_branch(
+                                    base_st,
+                                    send_t,
+                                    sl,
+                                    do_pre_send=False,
+                                    pre_delay_val=0.0,
+                                    next_must=m_must | {sl},
+                                    next_may=m_may | {sl},
+                                )
+                                warmup_branches = _emit_member_branch(
+                                    base_st,
+                                    send_t,
+                                    sl,
+                                    do_pre_send=True,
+                                    pre_delay_val=tpl_pre_delay,
+                                    next_must=m_must | {sl},
+                                    next_may=m_may | {sl},
+                                )
+                                if trace is not None:
+                                    trace["uncertain_splits"].append(
+                                        {
+                                            "step_id": s_dict.get("id"),
+                                            "slot": sl,
+                                            "direct_peak_group": max(b[3] for b in direct_branches),
+                                            "warmup_peak_group": max(b[3] for b in warmup_branches),
+                                            "direct_peak_account": max(b[4] for b in direct_branches),
+                                            "warmup_peak_account": max(b[4] for b in warmup_branches),
+                                        }
+                                    )
+                                next_member_frontier.extend(direct_branches)
+                                next_member_frontier.extend(warmup_branches)
+                        else:
+                            next_member_frontier.extend(
+                                _emit_member_branch(
+                                    base_st,
+                                    send_t,
+                                    sl,
+                                    do_pre_send=False,
+                                    pre_delay_val=0.0,
+                                    next_must=m_must,
+                                    next_may=m_may,
+                                )
+                            )
 
                     member_frontier = _dedup_and_bound_frontier(next_member_frontier)
 
                 exec_states: list[_CapState] = []
                 any_time_advanced = False
+                any_warmup_changed = False
                 for m_st in member_frontier:
-                    n_evs, n_t, n_groups, n_pg, n_pa, n_unk = m_st
+                    n_evs, n_t, n_groups, n_pg, n_pa, n_unk, n_must, n_may = m_st
                     if n_t > cur_t:
                         any_time_advanced = True
+                    if n_must != must_w or n_may != may_w:
+                        any_warmup_changed = True
                     out_groups = {
                         k: (list(v) if v is not None else None) for k, v in n_groups.items()
                     }
@@ -1729,22 +1894,30 @@ class PlaybookService:
                                     seen_g.add(sl)
                                     existing.append(sl)
                             out_groups[g_key] = existing
-                    exec_states.append((n_evs, n_t, out_groups, n_pg, n_pa, n_unk))
+                    exec_states.append(
+                        (n_evs, n_t, out_groups, n_pg, n_pa, n_unk, n_must, n_may)
+                    )
 
-                # 条件 send_command 若含正错峰/延时，同时保留跳过路径（0s 推进）以防拉长前后间隔掩盖后续峰值
-                if has_when and any_time_advanced:
-                    exec_states.append((list(evs), cur_t, cur_groups, pk_g, pk_a, unk))
+                # 条件 send_command 若含正错峰/延时或改变了唤醒集合，同时保留跳过路径（0s 推进且未消费唤醒）
+                if has_when and (any_time_advanced or any_warmup_changed):
+                    exec_states.append(
+                        (list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)
+                    )
                 return _dedup_and_bound_frontier(exec_states)
 
             if s_type == "wait":
                 if s_dict.get("mode", "fixed") == "fixed":
                     # CR-CODE-04：带 when 的可跳过 fixed 等待绝不计入必然间隔
                     if has_when:
-                        return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk)]
+                        return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)]
                     dur = max(0.0, float(s_dict.get("duration_seconds") or 0.0))
-                    return [_advance_state_time((list(evs), cur_t, cur_groups, pk_g, pk_a, unk), dur)]
+                    return [
+                        _advance_state_time(
+                            (list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w), dur
+                        )
+                    ]
                 # bot_keyword_or_timeout 按保守 0s 下界计，不虚构 Bot 延迟
-                return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk)]
+                return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)]
 
             if s_type == "loop":
                 iters = max(
@@ -1755,10 +1928,10 @@ class PlaybookService:
                 ]
                 can_skip_or_break = has_when or s_dict.get("break_when") is not None
                 cur_frontier: list[_CapState] = [
-                    (list(evs), cur_t, cur_groups, pk_g, pk_a, unk)
+                    (list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)
                 ]
                 early_exit_states: list[_CapState] = (
-                    [(list(evs), cur_t, dict(cur_groups), pk_g, pk_a, unk)]
+                    [(list(evs), cur_t, dict(cur_groups), pk_g, pk_a, unk, must_w, may_w)]
                     if can_skip_or_break
                     else []
                 )
@@ -1770,7 +1943,7 @@ class PlaybookService:
                     return _dedup_and_bound_frontier(cur_frontier + early_exit_states)
                 return cur_frontier
 
-            return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk)]
+            return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)]
 
         def _simulate_plain_frontier(
             seq: list[dict[str, Any]],
@@ -1850,11 +2023,17 @@ class PlaybookService:
                 i += 1
             return cur
 
-        init_frontier: list[_CapState] = [([], 0.0, {}, 0, 0, False)]
+        init_frontier: list[_CapState] = [
+            ([], 0.0, {}, 0, 0, False, frozenset(), frozenset())
+        ]
         final_frontier = _simulate_sequence_frontier(steps_list, init_frontier)
         peak_group = max((st[3] for st in final_frontier), default=0)
         peak_account = max((st[4] for st in final_frontier), default=0)
         unknown_in_steps = any(st[5] for st in final_frontier)
+        if trace is not None:
+            trace["final_frontier_count"] = len(final_frontier)
+            trace["final_peak_group"] = peak_group
+            trace["final_peak_account"] = peak_account
 
         if all_unlimited:
             est_grp = None if unknown_in_steps else peak_group
@@ -1979,18 +2158,37 @@ class PlaybookService:
         *,
         rate_limit_overrides: Optional[dict[str, Any]] = None,
         runtime_meta: Optional[PlaybookRuntimeMeta] = None,
+        output_templates_map: Optional[dict[int, PlaybookOutputTemplate]] = None,
         now: Optional[datetime] = None,
     ) -> PlaybookOut:
         pb_vars = parse_json_dict(pb.vars_json)
         pb_roles = parse_json_dict(pb.roles_json)
         pb_steps = parse_json_list(pb.steps_json)
         pb_cleanup = parse_json_list(pb.on_failure_steps_json)
+        mounts = parse_playbook_mounts(getattr(pb, "output_template_mounts_json", "[]"))
+        tpl_map = output_templates_map or {}
+        mounts_out = PlaybookOutputTemplateService.build_mount_out_list(mounts, tpl_map)
+
+        cap_steps = pb_steps
+        cap_warmup: Optional[dict[str, Any]] = None
+        if mounts and tpl_map:
+            mounted_entries = [
+                (m, tpl_map[m["template_id"]])
+                for m in mounts
+                if m["template_id"] in tpl_map
+            ]
+            if mounted_entries:
+                expanded = expand_playbook_with_output_templates(pb_steps, mounted_entries)
+                cap_steps = expanded["effective_steps"]
+                cap_warmup = expanded["output_template_warmup"]
+
         cap_check: Optional[PlaybookCapacityCheck] = None
         try:
             cap_check = PlaybookService.estimate_rate_capacity(
                 pb_roles,
-                pb_steps,
+                cap_steps,
                 vars_map=pb_vars,
+                output_template_warmup=cap_warmup,
                 **(rate_limit_overrides or {}),
             )
         except Exception as exc:
@@ -2018,6 +2216,9 @@ class PlaybookService:
             quota_status=quota_status,
             next_run_at=next_run_at,
             active_run_id=runtime_meta.active_run_id if runtime_meta is not None else None,
+            active_manual_batch=(
+                runtime_meta.active_manual_batch if runtime_meta is not None else None
+            ),
             last_run_status=runtime_meta.last_run_status if runtime_meta is not None else None,
             last_schedule_status=getattr(pb, "last_schedule_status", None),
             last_schedule_message=getattr(pb, "last_schedule_message", None),
@@ -2033,6 +2234,7 @@ class PlaybookService:
             roles=pb_roles,
             steps=pb_steps,
             on_failure_steps=pb_cleanup,
+            output_template_mounts=mounts_out,
             capacity_check=cap_check,
             last_run_at=_ensure_utc(pb.last_run_at),
             created_at=_ensure_utc(pb.created_at),
@@ -2080,6 +2282,9 @@ class PlaybookService:
             status=run.status,
             trigger_source=str(getattr(run, "trigger_source", None) or "manual"),
             ignore_quota_check=bool(getattr(run, "ignore_quota_check", False)),
+            manual_batch_id=getattr(run, "manual_batch_id", None),
+            batch_round_index=getattr(run, "batch_round_index", None),
+            batch_total_rounds=getattr(run, "batch_total_rounds", None),
             current_step_index=run.current_step_index,
             resolved_roles=parse_json_dict(run.resolved_roles_json),
             context_vars=parse_json_dict(run.context_vars_json),
@@ -2171,6 +2376,7 @@ class PlaybookService:
         roles_plain = _to_plain_dict(kwargs.pop("roles", {}))
         raw_steps = _to_plain_list(kwargs.pop("steps", []))
         raw_cleanup = _to_plain_list(kwargs.pop("on_failure_steps", []))
+        raw_mounts = _to_plain_list(kwargs.pop("output_template_mounts", []))
 
         # CR-C08 / CR-CODE-05：先对原始未清洗结构做全量递归校验，杜绝清洗阶段截断混合 all+any 或静默删空 when={}
         PlaybookService.validate_playbook_config(
@@ -2187,6 +2393,27 @@ class PlaybookService:
             quota_reset_time=quota_reset_time,
             quota_week_start_day=quota_week_start_day,
         )
+        normalized_mounts, mounted_entries = (
+            await PlaybookOutputTemplateService.validate_and_resolve_mounts(
+                db, owner_user_id, raw_mounts
+            )
+        )
+        if mounted_entries:
+            expanded = expand_playbook_with_output_templates(raw_steps, mounted_entries)
+            PlaybookService.validate_playbook_config(
+                code=code,
+                trigger_type=trigger_type,
+                trigger_config=trigger_config,
+                roles=roles_plain,
+                steps=expanded["effective_steps"],
+                on_failure_steps=raw_cleanup,
+                vars=vars_plain,
+                exclusive_lock=bool(kwargs.get("exclusive_lock", True)),
+                quota_period=quota_period,
+                quota_max_runs=quota_max_runs,
+                quota_reset_time=quota_reset_time,
+                quota_week_start_day=quota_week_start_day,
+            )
         await PlaybookService.validate_roles_resources(
             db,
             owner_user_id,
@@ -2225,6 +2452,7 @@ class PlaybookService:
             roles_json=json.dumps(roles_plain, ensure_ascii=False),
             steps_json=json.dumps(steps_plain, ensure_ascii=False),
             on_failure_steps_json=json.dumps(cleanup_plain, ensure_ascii=False),
+            output_template_mounts_json=json.dumps(normalized_mounts, ensure_ascii=False),
         )
         db.add(pb)
         await db.flush()
@@ -2320,6 +2548,15 @@ class PlaybookService:
             if "exclusive_lock" in kwargs and kwargs["exclusive_lock"] is not None
             else bool(pb.exclusive_lock)
         )
+        updating_mounts = (
+            "output_template_mounts" in kwargs
+            and kwargs["output_template_mounts"] is not None
+        )
+        raw_mounts = (
+            _to_plain_list(kwargs["output_template_mounts"])
+            if updating_mounts
+            else parse_playbook_mounts(getattr(pb, "output_template_mounts_json", "[]"))
+        )
 
         # CR-CODE-05 & CR-03：先校验原始结构与合并后的资源引用再落库，失败不触碰 ORM 对象
         PlaybookService.validate_playbook_config(
@@ -2336,6 +2573,27 @@ class PlaybookService:
             quota_reset_time=merged_quota_reset_time,
             quota_week_start_day=merged_quota_week_start_day,
         )
+        normalized_mounts, mounted_entries = (
+            await PlaybookOutputTemplateService.validate_and_resolve_mounts(
+                db, owner_user_id, raw_mounts
+            )
+        )
+        if mounted_entries:
+            expanded = expand_playbook_with_output_templates(raw_steps, mounted_entries)
+            PlaybookService.validate_playbook_config(
+                code=merged_code,
+                trigger_type=merged_trigger_type,
+                trigger_config=merged_trigger_config,
+                roles=merged_roles,
+                steps=expanded["effective_steps"],
+                on_failure_steps=raw_cleanup,
+                vars=merged_vars,
+                exclusive_lock=merged_exclusive_lock,
+                quota_period=merged_quota_period,
+                quota_max_runs=merged_quota_max_runs,
+                quota_reset_time=merged_quota_reset_time,
+                quota_week_start_day=merged_quota_week_start_day,
+            )
         await PlaybookService.validate_roles_resources(
             db,
             owner_user_id,
@@ -2369,6 +2627,10 @@ class PlaybookService:
             pb.steps_json = json.dumps(merged_steps, ensure_ascii=False)
         if "on_failure_steps" in kwargs and kwargs["on_failure_steps"] is not None:
             pb.on_failure_steps_json = json.dumps(merged_cleanup, ensure_ascii=False)
+        if updating_mounts:
+            pb.output_template_mounts_json = json.dumps(
+                normalized_mounts, ensure_ascii=False
+            )
         if "vars" in kwargs and kwargs["vars"] is not None:
             pb.vars_json = _dump_json(kwargs["vars"], "{}")
         if "human_verify_keywords" in kwargs and kwargs["human_verify_keywords"] is not None:
@@ -2387,6 +2649,7 @@ class PlaybookService:
             "roles",
             "steps",
             "on_failure_steps",
+            "output_template_mounts",
             "vars",
             "human_verify_keywords",
         }
@@ -2489,6 +2752,103 @@ class PlaybookService:
             .where(PlaybookRun.id == run_id, PlaybookRun.owner_user_id == owner_user_id)
         )
         return res.scalar_one_or_none()
+
+    @staticmethod
+    def build_manual_batch_out(batch: PlaybookManualBatch) -> PlaybookManualBatchOut:
+        pb = getattr(batch, "playbook", None)
+        return PlaybookManualBatchOut(
+            id=batch.id,
+            playbook_id=batch.playbook_id,
+            playbook_name=pb.name if pb else None,
+            playbook_code=pb.code if pb else None,
+            status=batch.status,
+            total_rounds=int(batch.total_rounds),
+            executed_rounds=int(batch.executed_rounds),
+            completed_rounds=int(batch.completed_rounds),
+            failed_rounds=int(batch.failed_rounds),
+            current_round=int(batch.current_round),
+            interval_seconds=int(batch.interval_seconds),
+            continue_on_error=bool(batch.continue_on_error),
+            ignore_rate_limit_check=bool(batch.ignore_rate_limit_check),
+            ignore_quota_check=bool(batch.ignore_quota_check),
+            current_run_id=batch.current_run_id,
+            next_round_at=_ensure_utc(batch.next_round_at),
+            stop_reason=batch.stop_reason,
+            started_at=_ensure_utc(batch.started_at),
+            completed_at=_ensure_utc(batch.completed_at),
+            heartbeat_at=_ensure_utc(batch.heartbeat_at),
+            created_at=_ensure_utc(batch.created_at),
+        )
+
+    @staticmethod
+    def build_manual_batch_detail_out(
+        batch: PlaybookManualBatch,
+        runs: list[PlaybookRun],
+    ) -> PlaybookManualBatchDetailOut:
+        base = PlaybookService.build_manual_batch_out(batch)
+        return PlaybookManualBatchDetailOut(
+            **base.model_dump(),
+            runs=[PlaybookService.build_run_out(r) for r in runs],
+        )
+
+    @staticmethod
+    async def list_manual_batches(
+        db: AsyncSession,
+        owner_user_id: int,
+        *,
+        playbook_id: Optional[int] = None,
+        status: Optional[str] = None,
+        skip: int = 0,
+        limit: int = 50,
+    ) -> tuple[list[PlaybookManualBatch], int]:
+        stmt = (
+            select(PlaybookManualBatch)
+            .options(selectinload(PlaybookManualBatch.playbook))
+            .where(PlaybookManualBatch.owner_user_id == owner_user_id)
+        )
+        count_stmt = select(func.count(PlaybookManualBatch.id)).where(
+            PlaybookManualBatch.owner_user_id == owner_user_id
+        )
+        if playbook_id is not None:
+            stmt = stmt.where(PlaybookManualBatch.playbook_id == playbook_id)
+            count_stmt = count_stmt.where(PlaybookManualBatch.playbook_id == playbook_id)
+        if status:
+            stmt = stmt.where(PlaybookManualBatch.status == status)
+            count_stmt = count_stmt.where(PlaybookManualBatch.status == status)
+
+        res = await db.execute(
+            stmt.order_by(PlaybookManualBatch.id.desc()).offset(skip).limit(limit)
+        )
+        total_res = await db.execute(count_stmt)
+        return list(res.scalars().all()), int(total_res.scalar() or 0)
+
+    @staticmethod
+    async def get_manual_batch_detail(
+        db: AsyncSession,
+        batch_id: int,
+        owner_user_id: int,
+    ) -> tuple[Optional[PlaybookManualBatch], list[PlaybookRun]]:
+        res = await db.execute(
+            select(PlaybookManualBatch)
+            .options(selectinload(PlaybookManualBatch.playbook))
+            .where(
+                PlaybookManualBatch.id == batch_id,
+                PlaybookManualBatch.owner_user_id == owner_user_id,
+            )
+        )
+        batch = res.scalar_one_or_none()
+        if not batch:
+            return None, []
+        runs_res = await db.execute(
+            select(PlaybookRun)
+            .options(selectinload(PlaybookRun.playbook))
+            .where(
+                PlaybookRun.manual_batch_id == batch.id,
+                PlaybookRun.owner_user_id == owner_user_id,
+            )
+            .order_by(PlaybookRun.id.asc())
+        )
+        return batch, list(runs_res.scalars().all())
 
     @staticmethod
     async def get_stats(

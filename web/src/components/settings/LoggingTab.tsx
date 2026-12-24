@@ -9,10 +9,10 @@ import {
 } from "../../api/systemSettings";
 
 const LOG_LEVEL_OPTIONS = [
-  { label: "DEBUG（详细调试）", value: "DEBUG" },
-  { label: "INFO（常规运行）", value: "INFO" },
-  { label: "WARNING（仅告警与错误）", value: "WARNING" },
-  { label: "ERROR（仅错误）", value: "ERROR" },
+  { label: "详细调试（DEBUG）", value: "DEBUG" },
+  { label: "常规记录（INFO，推荐）", value: "INFO" },
+  { label: "仅警告与错误（WARNING）", value: "WARNING" },
+  { label: "仅错误信息（ERROR）", value: "ERROR" },
 ];
 
 export function LoggingTab() {
@@ -54,15 +54,15 @@ export function LoggingTab() {
       {contextHolder}
       <Card
         loading={isLoading && !data}
-        title="应用日志策略"
-        extra={<Tag color="green">即时热生效</Tag>}
+        title="运行日志设置"
+        extra={<Tag color="green">保存即生效</Tag>}
       >
         <Alert
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
-          message="热重配说明"
-          description="保存后将精准替换当前进程受控的标准输出与按天滚动文件日志 Sink，不会产生重复日志。若容器日志目录只读或不可写，将自动降级为仅标准输出 stdout，不影响主业务运行。"
+          message="即时生效说明"
+          description="保存后立即按新级别和保留天数记录运行日志，无需重启服务；如果容器日志目录没有写入权限，会自动改为仅输出到控制台，不影响正常发送。"
         />
 
         <Form
@@ -78,15 +78,15 @@ export function LoggingTab() {
         >
           <Form.Item
             name="log_level"
-            label="日志级别（LOG_LEVEL）"
-            rules={[{ required: true, message: "请选择日志级别" }]}
+            label="日志记录详细程度"
+            rules={[{ required: true, message: "请选择日志记录级别" }]}
           >
             <Select options={LOG_LEVEL_OPTIONS} />
           </Form.Item>
 
           <Form.Item
             name="log_retention_days"
-            label="本地文件日志保留天数（1 ~ 365 天）"
+            label="日志文件保留天数（1 ~ 365 天）"
             rules={[{ required: true, message: "请输入 1 ~ 365 之间的整数" }]}
           >
             <InputNumber min={1} max={365} precision={0} style={{ width: 220 }} />

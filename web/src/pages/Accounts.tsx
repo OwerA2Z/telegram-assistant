@@ -29,6 +29,11 @@ import {
   verifyCode,
   type Account,
 } from "../api/accounts";
+import {
+  ACCOUNT_STATUS_LABELS,
+  LOCK_HOLDER_TYPE_LABELS,
+  getDisplayMeta,
+} from "../utils/displayLabels";
 
 type CustomVarRow = { key: string; value: string };
 
@@ -171,13 +176,6 @@ export function Accounts() {
     setOpen(true);
   };
 
-  const statusColor: Record<string, string> = {
-    active: "green",
-    logged_out: "red",
-    banned: "red",
-    pending_code: "orange",
-  };
-
   const accounts: Account[] = (data?.items ?? []).filter(
     (item: Account) => item.account_type === "user"
   );
@@ -185,11 +183,11 @@ export function Accounts() {
   const lockedAccounts = accounts.filter((a) => Boolean(a.active_lock));
 
   const columns = [
-    { title: "ID", dataIndex: "id", width: 60 },
-    { title: "名称", dataIndex: "name", width: 130 },
+    { title: "编号", dataIndex: "id", width: 64 },
+    { title: "账号名称", dataIndex: "name", width: 130 },
     { title: "手机号", dataIndex: "phone", width: 140 },
     {
-      title: "标签池",
+      title: "分组标签",
       dataIndex: "tags",
       width: 200,
       render: (tags?: string[]) =>
@@ -206,9 +204,9 @@ export function Accounts() {
         ),
     },
     {
-      title: "自定义变量",
+      title: "账号变量",
       dataIndex: "custom_vars",
-      width: 180,
+      width: 160,
       render: (vars?: Record<string, string>) => {
         const entries = Object.entries(vars ?? {});
         if (!entries.length) return <span style={{ color: "#999" }}>-</span>;
@@ -222,34 +220,38 @@ export function Accounts() {
       },
     },
     {
-      title: "登录 / 启用状态",
-      width: 170,
-      render: (_: unknown, record: Account) => (
-        <Space size={4} wrap>
-          <Tag color={statusColor[record.status] ?? "default"}>{record.status}</Tag>
-          {record.is_active ? (
-            <Tag color="success">已启用</Tag>
-          ) : (
-            <Tag color="error">已停用（风控/人工）</Tag>
-          )}
-        </Space>
-      ),
+      title: "登录与启用状态",
+      width: 190,
+      render: (_: unknown, record: Account) => {
+        const stMeta = getDisplayMeta(ACCOUNT_STATUS_LABELS, record.status);
+        return (
+          <Space size={4} wrap>
+            <Tag color={stMeta.color}>{stMeta.label}</Tag>
+            {record.is_active ? (
+              <Tag color="success">已启用</Tag>
+            ) : (
+              <Tag color="error">已停用（风控/手动）</Tag>
+            )}
+          </Space>
+        );
+      },
     },
     {
-      title: "互斥锁状态",
-      width: 210,
+      title: "当前占用状态",
+      width: 220,
       render: (_: unknown, record: Account) => {
         const lock = record.active_lock;
         if (!lock) {
           return <Tag color="default">空闲</Tag>;
         }
+        const holderMeta = getDisplayMeta(LOCK_HOLDER_TYPE_LABELS, lock.holder_type, "purple");
         return (
           <Space direction="vertical" size={2}>
-            <Tag icon={<LockOutlined />} color="purple">
-              {lock.holder_type} #{lock.holder_id}
+            <Tag icon={<LockOutlined />} color={holderMeta.color}>
+              {holderMeta.label} #{lock.holder_id}
             </Tag>
             <span style={{ fontSize: 12, color: "#888" }}>
-              到期: {dayjs(lock.expires_at).format("HH:mm:ss")}
+              自动释放：{dayjs(lock.expires_at).format("HH:mm:ss")}
             </span>
           </Space>
         );
@@ -306,7 +308,7 @@ export function Accounts() {
     <div>
       <PageHeader
         title="账号管理"
-        subtitle="维护发送账号、标签池与自定义变量（{{account.变量名}}），协同剧本执行期间自动互斥保护。"
+        subtitle="管理用于发送消息的 Telegram 账号、分组标签与个人参数（可在消息中用 {{account.参数名}} 引用），剧本执行期间自动防冲突保护。"
       />
       {disabledAccounts.length > 0 && (
         <Alert
@@ -455,8 +457,8 @@ export function Accounts() {
           >
             <Input placeholder="12345" />
           </Form.Item>
-          <Form.Item name="password" label="2FA 密码（如需要）">
-            <Input.Password placeholder="可选" />
+          <Form.Item name="password" label="两步验证密码（如已开启）">
+            <Input.Password placeholder="未开启两步验证留空即可" />
           </Form.Item>
         </Form>
       </Modal>

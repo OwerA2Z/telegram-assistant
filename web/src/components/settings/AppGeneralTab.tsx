@@ -172,11 +172,11 @@ export function AppGeneralTab() {
 
       <Card
         loading={isLoading && !data}
-        title="基础展示、时区与 Telegram API"
+        title="基础信息、时区与 Telegram 接入凭据"
         extra={
           <Space size={6} wrap>
-            <Tag color="green">应用名称 / Telegram API：即时热生效</Tag>
-            <Tag color="orange">时区：需重启完全生效</Tag>
+            <Tag color="green">名称与接口凭据：保存即生效</Tag>
+            <Tag color="orange">时区：重启服务后完全生效</Tag>
           </Space>
         }
       >
@@ -190,8 +190,8 @@ export function AppGeneralTab() {
             name="app_name"
             label={
               <Space size={6}>
-                <span>应用名称（APP_NAME）</span>
-                <Tag color="green">即时热生效</Tag>
+                <span>系统名称</span>
+                <Tag color="green">保存即生效</Tag>
               </Space>
             }
             rules={[
@@ -215,12 +215,12 @@ export function AppGeneralTab() {
             name="app_timezone"
             label={
               <Space size={6}>
-                <span>应用与调度时区（APP_TIMEZONE）</span>
-                <Tag color="orange">需重启完全生效</Tag>
+                <span>系统时区</span>
+                <Tag color="orange">重启后完全生效</Tag>
               </Space>
             }
-            rules={[{ required: true, message: "请输入合法的 IANA 时区名称" }]}
-            extra="保存后会刷新当前进程同步时区镜像；已加载的 APScheduler 定时任务需重启容器后按新时区完全生效。"
+            rules={[{ required: true, message: "请输入合法的时区名称，如 Asia/Shanghai" }]}
+            extra="用于定时任务和每日配额重置的时间计算；已安排好的定时任务需重启服务后按新时区生效。"
           >
             <AutoComplete
               options={COMMON_TIMEZONES.map((tz) => ({ value: tz }))}
@@ -234,23 +234,23 @@ export function AppGeneralTab() {
           </Form.Item>
 
           <Divider orientation="left" plain>
-            Telegram 客户端 API 凭据（新连接即时生效）
+            Telegram 账号接入凭据（保存后对新连接立即生效）
           </Divider>
 
           <Alert
             type="info"
             showIcon
             style={{ marginBottom: 16 }}
-            message="安全与清空禁用说明"
-            description="TELEGRAM_API_HASH 使用后端持久化加密密钥（Fernet）加密落库，全链路永不回显明文。留空输入框保存将保持当前值不变；点击「清空并禁用」后会持久化为禁用态，重启亦不会自动回退读取环境变量，仅点击「从环境变量恢复」才会重新采纳环境变量值。"
+            message="安全存储与清空说明"
+            description="接口密钥（API Hash）在服务端加密保存，页面绝不显示明文。留空直接保存会保持原密钥不变；点击「清空并禁用」后会永久关闭连接能力，重启也不会自动读回旧配置，只有点击「从环境变量恢复」才会重新启用。"
           />
 
           <Form.Item
             name="telegram_api_id"
             label={
               <Space size={6}>
-                <span>Telegram API ID</span>
-                <Tag color="green">即时热生效</Tag>
+                <span>Telegram 接口编号（API ID）</span>
+                <Tag color="green">保存即生效</Tag>
               </Space>
             }
             rules={[{ required: true, message: "请输入非负整数（0 表示未配置/禁用）" }]}
@@ -265,7 +265,7 @@ export function AppGeneralTab() {
           </Form.Item>
 
           <Form.Item
-            label="当前 TELEGRAM_API_HASH 状态"
+            label="当前接口密钥（API Hash）状态"
             style={{ marginBottom: 12 }}
           >
             <Space wrap>
@@ -309,7 +309,7 @@ export function AppGeneralTab() {
 
           <Form.Item
             name="telegram_api_hash"
-            label="更新 TELEGRAM_API_HASH（留空则保持原值）"
+            label="更新接口密钥（API Hash，留空则保持原值）"
             rules={[
               {
                 validator: (_, val) => {

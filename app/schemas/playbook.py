@@ -126,6 +126,34 @@ class PlaybookRoleConfig(BaseModel):
     min_count: int = Field(default=1, ge=1)
 
 
+OutputTemplateMountPointLiteral = Literal[
+    "before_first_send", "before_steps", "after_steps"
+]
+
+
+class PlaybookOutputTemplateMountSchema(BaseModel):
+    template_id: StrictInt = Field(ge=1)
+    mount_point: OutputTemplateMountPointLiteral
+    enabled: bool = True
+
+    @field_validator("template_id", mode="before")
+    @classmethod
+    def check_template_id_strict(cls, v: Any) -> int:
+        if type(v) is not int or v < 1:
+            raise ValueError("template_id 必须为正整数（严禁字符串、浮点数或布尔值）")
+        return v
+
+
+class PlaybookOutputTemplateMountOut(BaseModel):
+    template_id: int
+    mount_point: str
+    enabled: bool = True
+    template_code: Optional[str] = None
+    template_name: Optional[str] = None
+    template_type: Optional[str] = None
+    template_active: Optional[bool] = None
+
+
 class StepConditionSchema(BaseModel):
     var: Optional[str] = None
     op: Optional[ConditionOp] = None
@@ -472,6 +500,7 @@ class PlaybookCreate(BaseModel):
     roles: dict[str, PlaybookRoleConfig] = Field(default_factory=dict)
     steps: list[PlaybookStepSchema] = Field(default_factory=list)
     on_failure_steps: list[PlaybookStepSchema] = Field(default_factory=list)
+    output_template_mounts: list[PlaybookOutputTemplateMountSchema] = Field(default_factory=list)
 
     @field_validator("code")
     @classmethod
@@ -533,6 +562,7 @@ class PlaybookUpdate(BaseModel):
     roles: Optional[dict[str, PlaybookRoleConfig]] = None
     steps: Optional[list[PlaybookStepSchema]] = None
     on_failure_steps: Optional[list[PlaybookStepSchema]] = None
+    output_template_mounts: Optional[list[PlaybookOutputTemplateMountSchema]] = None
 
     @field_validator("code")
     @classmethod
@@ -568,6 +598,23 @@ class PlaybookUpdate(BaseModel):
         return _reject_bool_int(v, "quota_week_start_day")
 
 
+class PlaybookManualBatchSummary(BaseModel):
+    id: int
+    status: str
+    total_rounds: int
+    executed_rounds: int = 0
+    completed_rounds: int = 0
+    failed_rounds: int = 0
+    current_round: int = 0
+    interval_seconds: int = 0
+    continue_on_error: bool = False
+    current_run_id: Optional[int] = None
+    next_round_at: Optional[datetime] = None
+    stop_reason: Optional[str] = None
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+
+
 class PlaybookOut(BaseModel):
     id: int
     code: str
@@ -587,6 +634,7 @@ class PlaybookOut(BaseModel):
     quota_status: Optional[PlaybookQuotaStatus] = None
     next_run_at: Optional[datetime] = None
     active_run_id: Optional[int] = None
+    active_manual_batch: Optional[PlaybookManualBatchSummary] = None
     last_run_status: Optional[str] = None
     last_schedule_status: Optional[str] = None
     last_schedule_message: Optional[str] = None
@@ -602,6 +650,7 @@ class PlaybookOut(BaseModel):
     roles: dict[str, Any] = Field(default_factory=dict)
     steps: list[dict[str, Any]] = Field(default_factory=list)
     on_failure_steps: list[dict[str, Any]] = Field(default_factory=list)
+    output_template_mounts: list[PlaybookOutputTemplateMountOut] = Field(default_factory=list)
     capacity_check: Optional[PlaybookCapacityCheck] = None
     last_run_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
@@ -644,6 +693,9 @@ class PlaybookRunOut(BaseModel):
     status: str
     trigger_source: str = "manual"
     ignore_quota_check: bool = False
+    manual_batch_id: Optional[int] = None
+    batch_round_index: Optional[int] = None
+    batch_total_rounds: Optional[int] = None
     current_step_index: int
     resolved_roles: dict[str, list[int]] = Field(default_factory=dict)
     context_vars: dict[str, Any] = Field(default_factory=dict)
@@ -660,6 +712,25 @@ class PlaybookRunDetailOut(PlaybookRunOut):
 
 class PlaybookRunListResponse(BaseModel):
     items: list[PlaybookRunOut]
+    total: int
+
+
+class PlaybookManualBatchOut(PlaybookManualBatchSummary):
+    playbook_id: Optional[int] = None
+    playbook_name: Optional[str] = None
+    playbook_code: Optional[str] = None
+    ignore_rate_limit_check: bool = False
+    ignore_quota_check: bool = False
+    heartbeat_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+
+
+class PlaybookManualBatchDetailOut(PlaybookManualBatchOut):
+    runs: list[PlaybookRunOut] = Field(default_factory=list)
+
+
+class PlaybookManualBatchListResponse(BaseModel):
+    items: list[PlaybookManualBatchOut]
     total: int
 
 
@@ -682,6 +753,23 @@ class PlaybookRunNowRequest(BaseModel):
     vars: Optional[dict[str, Any]] = None
     ignore_rate_limit_check: bool = False
     ignore_quota_check: bool = False
+    loop_count: StrictInt = Field(default=1, ge=1, le=50)
+    interval_seconds: StrictInt = Field(default=60, ge=5, le=86400)
+    continue_on_error: bool = False
+
+    @field_validator("loop_count", mode="before")
+    @classmethod
+    def check_loop_count_strict(cls, v: Any) -> int:
+        val = _validate_strict_int(v, field_name="loop_count", min_val=1, max_val=50)
+        return 1 if val is None else val
+
+    @field_validator("interval_seconds", mode="before")
+    @classmethod
+    def check_interval_seconds_strict(cls, v: Any) -> int:
+        val = _validate_strict_int(
+            v, field_name="interval_seconds", min_val=5, max_val=86400
+        )
+        return 60 if val is None else val
 
 
 class TestRegexRequest(BaseModel):

@@ -38,7 +38,8 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs, { type Dayjs } from "dayjs";
 import { fetchAccounts, type Account } from "../api/accounts";
-import { fetchGroups, type Group } from "../api/groups";
+import { GroupSelect } from "../components/GroupSelect";
+import { SEND_STRATEGY_LABELS, getDisplayLabel } from "../utils/displayLabels";
 import {
   addTaskSetItem,
   createTaskSet,
@@ -398,10 +399,6 @@ export function TaskSets() {
     queryKey: ["accounts", "task-sets-picker"],
     queryFn: () => fetchAccounts(0, 200),
   });
-  const { data: groupsData } = useQuery({
-    queryKey: ["groups", "task-sets-picker"],
-    queryFn: () => fetchGroups(0, 200),
-  });
 
   const allAccounts: Account[] = useMemo(
     () =>
@@ -409,10 +406,6 @@ export function TaskSets() {
         (acc) => acc.account_type === "user"
       ),
     [accountsData]
-  );
-  const activeGroups: Group[] = useMemo(
-    () => ((groupsData?.items ?? []) as Group[]).filter((g) => g.is_active),
-    [groupsData]
   );
   const allTags = useMemo(
     () => Array.from(new Set(allAccounts.flatMap((a) => a.tags ?? []))),
@@ -654,7 +647,6 @@ export function TaskSets() {
     setForm.resetFields();
     setForm.setFieldsValue({
       is_active: true,
-      group_id: activeGroups[0]?.id,
     });
     setSetModalOpen(true);
   };
@@ -1545,7 +1537,7 @@ export function TaskSets() {
                         {it.messages?.map((m) => m.content).join(" → ") || it.message_content}
                       </Typography.Text>
                       <Space size={4} wrap>
-                        <Tag>{it.send_strategy}</Tag>
+                        <Tag>{getDisplayLabel(SEND_STRATEGY_LABELS, it.send_strategy)}</Tag>
                         <Tag>{it.messages?.length || 1} 条</Tag>
                         {it.normalize_dot_prefix && <Tag color="gold">。→.</Tag>}
                         {it.skip_duplicate_enqueue && <Tag color="green">去重</Tag>}
@@ -1612,13 +1604,7 @@ export function TaskSets() {
             label="共享目标群组"
             rules={[{ required: true, message: "请选择目标群组" }]}
           >
-            <Select
-              placeholder="选择目标群组"
-              options={activeGroups.map((g) => ({
-                label: `${g.name}${g.can_send ? "" : "（待校验）"}`,
-                value: g.id,
-              }))}
-            />
+            <GroupSelect fallbackGroupName={editingSet?.group_name} />
           </Form.Item>
           <Form.Item name="description" label="方案描述">
             <Input.TextArea rows={2} placeholder="简要说明该挂机方案适用场景" />
@@ -1654,9 +1640,9 @@ export function TaskSets() {
             <Form.Item name="default_trigger_type" label="默认触发类型" style={{ flex: 1 }}>
               <Select
                 options={[
-                  { label: "Cron（每日/定时）", value: "cron" },
-                  { label: "Interval（固定间隔）", value: "interval" },
-                  { label: "Date（一次性）", value: "date" },
+                  { label: "按日 / 按周定时", value: "cron" },
+                  { label: "固定间隔", value: "interval" },
+                  { label: "一次性定时", value: "date" },
                 ]}
               />
             </Form.Item>
@@ -1755,10 +1741,10 @@ export function TaskSets() {
             <Form.Item name="send_strategy" label="多消息发送策略" style={{ flex: 1 }}>
               <Select
                 options={[
-                  { label: "fixed（按序全发）", value: "fixed" },
-                  { label: "all（按序全发）", value: "all" },
-                  { label: "random（随机 1 条）", value: "random" },
-                  { label: "round_robin（按号轮换）", value: "round_robin" },
+                  { label: "按序发送（固定）", value: "fixed" },
+                  { label: "按序全部发送", value: "all" },
+                  { label: "随机发送 1 条", value: "random" },
+                  { label: "按账号轮流发送", value: "round_robin" },
                 ]}
               />
             </Form.Item>
@@ -1855,8 +1841,8 @@ export function TaskSets() {
                       <Form.Item name="conflict_policy" label="互斥策略" style={{ flex: 1 }}>
                         <Select
                           options={[
-                            { label: "block_when_busy（推荐）", value: "block_when_busy" },
-                            { label: "ignore_busy", value: "ignore_busy" },
+                            { label: "忙碌时避让（推荐）", value: "block_when_busy" },
+                            { label: "忙碌时仍继续", value: "ignore_busy" },
                           ]}
                         />
                       </Form.Item>
@@ -2156,9 +2142,9 @@ export function TaskSets() {
               <Form.Item name="trigger_type" label="触发类型">
                 <Select
                   options={[
-                    { label: "Cron（每日/定时）", value: "cron" },
-                    { label: "Interval（固定间隔）", value: "interval" },
-                    { label: "Date（一次性）", value: "date" },
+                    { label: "按日 / 按周定时", value: "cron" },
+                    { label: "固定间隔", value: "interval" },
+                    { label: "一次性定时", value: "date" },
                   ]}
                 />
               </Form.Item>

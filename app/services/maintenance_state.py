@@ -28,10 +28,15 @@ class MaintenanceBlockedError(RuntimeError):
 class AdmissionHandle:
     """原子在途引用计数句柄；支持显式移交与幂等释放，防止提前返回漏计。"""
 
-    def __init__(self, gate: "MaintenanceGate", kind: str) -> None:
+    def __init__(self, gate: "MaintenanceGate", kind: str, admitted_generation: int = 0) -> None:
         self._gate = gate
         self._kind = kind
+        self._admitted_generation = admitted_generation
         self._released = False
+
+    @property
+    def admitted_generation(self) -> int:
+        return self._admitted_generation
 
     @property
     def released(self) -> bool:
@@ -69,6 +74,7 @@ class MaintenanceGate:
         self._zero_event = asyncio.Event()
         self._zero_event.set()
         self._drain_cancel_event = asyncio.Event()
+        self._drain_started_event = asyncio.Event()
 
     def _ensure_loop_primitives(self) -> None:
         loop = asyncio.get_running_loop()
@@ -80,6 +86,14 @@ class MaintenanceGate:
         if sum(self._in_flight.values()) == 0:
             self._zero_event.set()
         self._drain_cancel_event = asyncio.Event()
+        self._drain_started_event = asyncio.Event()
+        if self.state != MaintenanceState.IDLE:
+            self._drain_started_event.set()
+
+    @property
+    def drain_started_event(self) -> asyncio.Event:
+        self._ensure_loop_primitives()
+        return self._drain_started_event
 
     def is_blocking(self) -> bool:
         return self.state != MaintenanceState.IDLE
@@ -110,7 +124,7 @@ class MaintenanceGate:
                 return None
             self._in_flight[kind] += 1
             self._zero_event.clear()
-            return AdmissionHandle(self, kind)
+            return AdmissionHandle(self, kind, admitted_generation=self.generation)
 
     @asynccontextmanager
     async def admit(self, kind: str):
@@ -155,6 +169,7 @@ class MaintenanceGate:
             self.reason = reason
             self.started_at = datetime.now(timezone.utc)
             self._drain_cancel_event.clear()
+            self._drain_started_event.set()
             return True, "", self.get_memory_counts()
 
     async def abort_drain_to_idle(self, drain_id: Optional[str] = None) -> bool:
@@ -173,6 +188,7 @@ class MaintenanceGate:
             self.reason = None
             self.started_at = None
             self._drain_cancel_event.set()
+            self._drain_started_event.clear()
             return True
 
     async def transition_draining_to_submitting_with_gen(
@@ -220,6 +236,7 @@ class MaintenanceGate:
             self.reason = reason
             if self.started_at is None:
                 self.started_at = datetime.now(timezone.utc)
+            self._drain_started_event.set()
             return True
 
     async def mark_unknown(
@@ -247,6 +264,7 @@ class MaintenanceGate:
             self.reason = reason
             if self.started_at is None:
                 self.started_at = datetime.now(timezone.utc)
+            self._drain_started_event.set()
             return True
 
     async def mark_idle(
@@ -274,6 +292,7 @@ class MaintenanceGate:
             self.expected_target_sha = None
             self.reason = None
             self.started_at = None
+            self._drain_started_event.clear()
             return True
 
     async def reset_unknown_to_idle(self) -> tuple[bool, str]:
@@ -291,6 +310,7 @@ class MaintenanceGate:
             self.expected_target_sha = None
             self.reason = None
             self.started_at = None
+            self._drain_started_event.clear()
             return True, "已人工解除维护未知阻断状态并恢复调度"
 
     async def wait_memory_zero_step(self, timeout: float = 0.2) -> bool:
@@ -365,6 +385,7 @@ class MaintenanceGate:
         self._zero_event = asyncio.Event()
         self._zero_event.set()
         self._drain_cancel_event = asyncio.Event()
+        self._drain_started_event = asyncio.Event()
 
 
 maintenance_gate = MaintenanceGate()

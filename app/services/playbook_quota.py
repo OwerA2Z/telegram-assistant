@@ -14,13 +14,17 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.playbook import Playbook, PlaybookQuotaPeriod, PlaybookTriggerType
+from app.models.playbook_manual_batch import (
+    ACTIVE_MANUAL_BATCH_STATUSES,
+    PlaybookManualBatch,
+)
 from app.models.playbook_run import (
     ACTIVE_PLAYBOOK_RUN_STATUSES,
     QUOTA_COUNTING_PLAYBOOK_RUN_STATUSES,
     PlaybookRun,
     PlaybookRunStatus,
 )
-from app.schemas.playbook import PlaybookQuotaStatus
+from app.schemas.playbook import PlaybookManualBatchSummary, PlaybookQuotaStatus
 from app.services.task_set_schedule import ALLOWED_CRON_KEYS, parse_iso_datetime
 from app.services.template_renderer import get_app_timezone
 
@@ -155,6 +159,7 @@ class PlaybookRuntimeMeta:
     quota_status: PlaybookQuotaStatus
     active_run_id: Optional[int] = None
     last_run_status: Optional[str] = None
+    active_manual_batch: Optional[PlaybookManualBatchSummary] = None
 
 
 def _is_sqlite_session(db: AsyncSession) -> bool:
@@ -438,6 +443,36 @@ async def batch_get_playbook_runtime_meta(
             if pb_id is not None:
                 last_status_map[int(pb_id)] = st.value if hasattr(st, "value") else str(st)
 
+    # 2b. 批量查每个剧本当前活跃的手动循环批次（零 N+1）
+    active_batches_res = await db.execute(
+        select(PlaybookManualBatch)
+        .where(
+            PlaybookManualBatch.playbook_id.in_(pb_ids),
+            PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES),
+        )
+        .order_by(PlaybookManualBatch.id.desc())
+    )
+    active_batch_map: dict[int, PlaybookManualBatchSummary] = {}
+    for batch in active_batches_res.scalars().all():
+        if batch.playbook_id is None or int(batch.playbook_id) in active_batch_map:
+            continue
+        active_batch_map[int(batch.playbook_id)] = PlaybookManualBatchSummary(
+            id=batch.id,
+            status=batch.status,
+            total_rounds=int(batch.total_rounds),
+            executed_rounds=int(batch.executed_rounds),
+            completed_rounds=int(batch.completed_rounds),
+            failed_rounds=int(batch.failed_rounds),
+            current_round=int(batch.current_round),
+            interval_seconds=int(batch.interval_seconds),
+            continue_on_error=bool(batch.continue_on_error),
+            current_run_id=batch.current_run_id,
+            next_round_at=_from_db_utc(batch.next_round_at),
+            stop_reason=batch.stop_reason,
+            started_at=_from_db_utc(batch.started_at),
+            completed_at=_from_db_utc(batch.completed_at),
+        )
+
     # 3. 批量聚合启用周期配额的剧本计数
     windows_by_pb: dict[int, tuple[datetime, datetime, datetime, datetime]] = {}
     for pb in pb_list:
@@ -504,5 +539,6 @@ async def batch_get_playbook_runtime_meta(
             quota_status=q_status,
             active_run_id=active_run_map.get(pb.id),
             last_run_status=last_status_map.get(pb.id),
+            active_manual_batch=active_batch_map.get(pb.id),
         )
     return meta_map

@@ -84,6 +84,9 @@ class Playbook(Base, TimestampMixin):
     roles_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}", nullable=False)
     steps_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]", nullable=False)
     on_failure_steps_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]", nullable=False)
+    output_template_mounts_json: Mapped[str] = mapped_column(
+        Text, default="[]", server_default="[]", nullable=False
+    )
 
     last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 

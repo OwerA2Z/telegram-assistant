@@ -24,6 +24,7 @@ import {
 } from "../api/logs";
 import { fetchTasks, type Task } from "../api/tasks";
 import { fetchAccounts, type Account } from "../api/accounts";
+import { LOG_STATUS_LABELS, getDisplayMeta } from "../utils/displayLabels";
 
 export function Logs() {
   const qc = useQueryClient();
@@ -95,16 +96,10 @@ export function Logs() {
     },
   });
 
-  const statusColor: Record<string, string> = {
-    success: "green",
-    failed: "red",
-    pending: "orange",
-  };
-
   const taskOptions = useMemo(
     () =>
       (tasksData?.items ?? []).map((item: Task) => ({
-        label: item.name || `Task ${item.id}`,
+        label: item.name || `任务 #${item.id}`,
         value: item.id,
       })),
     [tasksData]
@@ -113,7 +108,7 @@ export function Logs() {
   const accountOptions = useMemo(
     () =>
       (accountsData?.items ?? []).map((item: Account) => ({
-        label: item.name || item.phone || `账号 ${item.id}`,
+        label: item.name || item.phone || `账号 #${item.id}`,
         value: item.id,
       })),
     [accountsData]
@@ -125,32 +120,32 @@ export function Logs() {
   const selectedIds = selectedRowKeys.map((key) => Number(key));
 
   const columns = [
-    { title: "ID", dataIndex: "id", width: 70 },
+    { title: "编号", dataIndex: "id", width: 70 },
     {
       title: "来源（任务 / 剧本）",
       width: 170,
       render: (_: unknown, record: MessageLog) => {
         if (record.playbook_run_id) {
-          return <Tag color="purple">剧本 Run #{record.playbook_run_id}</Tag>;
+          return <Tag color="purple">协同剧本运行 #{record.playbook_run_id}</Tag>;
         }
-        return record.task_name || (record.task_id ? `Task ${record.task_id}` : "测试发送");
+        return record.task_name || (record.task_id ? `任务 #${record.task_id}` : "手动测试发送");
       },
     },
     {
-      title: "账号",
+      title: "发送账号",
       width: 140,
       render: (_: unknown, record: MessageLog) =>
-        record.account_name || (record.account_id ? `账号 ${record.account_id}` : "-"),
+        record.account_name || (record.account_id ? `账号 #${record.account_id}` : "-"),
     },
     {
-      title: "群组",
+      title: "目标群组",
       width: 140,
       render: (_: unknown, record: MessageLog) =>
-        record.group_name || (record.group_id ? `群组 ${record.group_id}` : "-"),
+        record.group_name || (record.group_id ? `群组 #${record.group_id}` : "-"),
     },
-    { title: "消息内容", dataIndex: "message_content", width: 200, ellipsis: true },
+    { title: "发送内容", dataIndex: "message_content", width: 200, ellipsis: true },
     {
-      title: "Bot 回复摘要 / 变量",
+      title: "机器人回复与提取结果",
       width: 240,
       render: (_: unknown, record: MessageLog) => {
         const hasReply = Boolean(record.bot_reply_text);
@@ -177,28 +172,31 @@ export function Logs() {
       },
     },
     {
-      title: "状态",
+      title: "发送结果",
       dataIndex: "status",
-      width: 80,
-      render: (value: string) => <Tag color={statusColor[value] ?? "default"}>{value}</Tag>,
+      width: 100,
+      render: (value: string) => {
+        const meta = getDisplayMeta(LOG_STATUS_LABELS, value);
+        return <Tag color={meta.color}>{meta.label}</Tag>;
+      },
     },
     {
-      title: "错误信息",
+      title: "失败原因",
       dataIndex: "error_message",
       width: 220,
       render: (value?: string) =>
         value ? <Typography.Text copyable>{value}</Typography.Text> : "-",
     },
     {
-      title: "耗时(ms)",
+      title: "耗时（毫秒）",
       dataIndex: "execution_time_ms",
-      width: 90,
+      width: 108,
       render: (value?: number) => (value ? value.toFixed(0) : "-"),
     },
     {
-      title: "执行时间",
+      title: "发送时间",
       dataIndex: "executed_at",
-      width: 140,
+      width: 145,
       render: (value: string) => (value ? dayjs(value).format("MM-DD HH:mm:ss") : "-"),
     },
     {
@@ -223,7 +221,7 @@ export function Logs() {
     <div>
       <PageHeader
         title="发送日志"
-        subtitle="每 5 秒自动刷新，查看定时任务与协同剧本的发送记录、Bot 回复摘要与提取变量。"
+        subtitle="每 5 秒自动刷新，随时查看定时任务与协同剧本的发送记录、机器人回复内容与提取结果。"
       />
       <Space style={{ marginBottom: 16 }} wrap>
         <Select
@@ -237,9 +235,9 @@ export function Logs() {
             setSelectedRowKeys([]);
           }}
           options={[
-            { label: "成功", value: "success" },
-            { label: "失败", value: "failed" },
-            { label: "待处理", value: "pending" },
+            { label: "发送成功", value: "success" },
+            { label: "发送失败", value: "failed" },
+            { label: "待发送", value: "pending" },
           ]}
         />
         <Select
@@ -267,7 +265,7 @@ export function Logs() {
           options={accountOptions}
         />
         <InputNumber
-          placeholder="剧本 Run ID"
+          placeholder="剧本运行编号"
           min={1}
           style={{ width: 140 }}
           value={playbookRunId}

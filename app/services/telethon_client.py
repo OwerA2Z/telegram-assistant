@@ -15,6 +15,7 @@ from telethon.errors import (
 )
 from telethon.sessions import StringSession
 from telethon.tl.types import User
+from telethon.utils import get_peer_id
 
 from app.core.config import get_settings
 from app.services.session_store import decrypt_session, encrypt_session
@@ -41,6 +42,10 @@ def bind_telethon_db_factory(db_factory: Any) -> Iterator[None]:
 
 
 PENDING_CLIENT_TTL_SECONDS = 600
+
+
+class TelegramDialogsError(RuntimeError):
+    """拉取 Telegram 群组/频道列表失败（超时、限流、未授权或网络异常）。"""
 
 
 @dataclass
@@ -239,6 +244,134 @@ class TelethonManager:
         finally:
             await client.disconnect()
         return result
+
+    async def list_dialogs(
+        self,
+        encrypted_session: str,
+        *,
+        limit: int = 200,
+        timeout_seconds: float = 20.0,
+    ) -> dict[str, Any]:
+        """
+        使用独立短生命周期客户端只读拉取账号已加入的群组/频道列表：
+        - 保留 API 凭据与 Session 解密 Fail-Closed 语义；
+        - connect() + is_user_authorized() + get_dialogs(limit+1) 整体受统一 timeout_seconds 覆盖；
+        - finally 无论成功/超时/异常均执行有界 disconnect()，防止连接泄漏。
+        """
+        api_id, api_hash = await self._resolve_api_credentials()
+        try:
+            session_str = decrypt_session(encrypted_session)
+        except TelegramApiDecryptError:
+            raise
+        except Exception as exc:
+            raise TelegramDialogsError(f"账号会话解密失败，请重新登录：{exc}") from exc
+
+        if not session_str:
+            raise TelegramDialogsError("该账号缺少有效会话凭据，请先重新登录")
+
+        client = self._create_client(session_str, api_id=api_id, api_hash=api_hash)
+
+        async def _fetch() -> dict[str, Any]:
+            await client.connect()
+            if not await client.is_user_authorized():
+                raise TelegramDialogsError("该账号会话已失效或未登录，请先重新登录")
+
+            raw_dialogs = await client.get_dialogs(limit=limit + 1)
+            truncated = len(raw_dialogs) > limit
+            sliced_dialogs = list(raw_dialogs[:limit])
+
+            items: list[dict[str, Any]] = []
+            seen_chat_ids: set[int] = set()
+            for dialog in sliced_dialogs:
+                is_group = bool(getattr(dialog, "is_group", False))
+                is_channel = bool(getattr(dialog, "is_channel", False))
+                if not (is_group or is_channel):
+                    continue
+                entity = getattr(dialog, "entity", None)
+                if entity is None:
+                    continue
+                try:
+                    chat_id = int(get_peer_id(entity))
+                except Exception:
+                    fallback_id = getattr(dialog, "id", None)
+                    if fallback_id is None:
+                        fallback_id = getattr(entity, "id", None)
+                    if fallback_id is None:
+                        continue
+                    chat_id = int(fallback_id)
+
+                if chat_id in seen_chat_ids:
+                    continue
+                seen_chat_ids.add(chat_id)
+
+                megagroup = bool(getattr(entity, "megagroup", False))
+                broadcast = bool(getattr(entity, "broadcast", False))
+                is_forum = bool(getattr(entity, "forum", False))
+                if megagroup:
+                    chat_type = "supergroup"
+                elif is_channel and broadcast:
+                    chat_type = "channel"
+                else:
+                    chat_type = "group"
+
+                can_send_hint = True
+                creator = bool(getattr(entity, "creator", False))
+                admin_rights = getattr(entity, "admin_rights", None)
+                if chat_type == "channel":
+                    can_post = bool(creator or (admin_rights and getattr(admin_rights, "post_messages", False)))
+                    can_send_hint = can_post
+                else:
+                    banned = getattr(entity, "default_banned_rights", None)
+                    if banned is not None and bool(getattr(banned, "send_messages", False)):
+                        can_send_hint = bool(creator or admin_rights is not None)
+
+                title = str(
+                    getattr(dialog, "name", None)
+                    or getattr(dialog, "title", None)
+                    or getattr(entity, "title", None)
+                    or chat_id
+                ).strip()
+                raw_username = getattr(entity, "username", None)
+                username = str(raw_username).strip() if raw_username else None
+
+                items.append(
+                    {
+                        "chat_id": chat_id,
+                        "title": title or str(chat_id),
+                        "username": username,
+                        "chat_type": chat_type,
+                        "is_forum": is_forum,
+                        "can_send_hint": can_send_hint,
+                    }
+                )
+
+            return {
+                "items": items,
+                "truncated": truncated,
+            }
+
+        try:
+            return await asyncio.wait_for(_fetch(), timeout=timeout_seconds)
+        except TelegramDialogsError:
+            raise
+        except (TelegramApiDecryptError, TelegramApiCredentialError):
+            raise
+        except FloodWaitError as exc:
+            raise TelegramDialogsError(
+                f"Telegram 接口触发限流，请等待 {exc.seconds} 秒后重试"
+            ) from exc
+        except asyncio.TimeoutError as exc:
+            raise TelegramDialogsError(
+                "连接或拉取 Telegram 群组列表超时，请稍后重试"
+            ) from exc
+        except Exception as exc:
+            logger.error(f"Failed to list Telegram dialogs: {exc}")
+            raise TelegramDialogsError(f"拉取 Telegram 群组列表失败：{exc}") from exc
+        finally:
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=5.0)
+            except Exception as disc_exc:
+                logger.warning(f"Failed to disconnect Telegram client after list_dialogs: {disc_exc}")
 
     async def disconnect_phone(self, phone: str) -> None:
         state = self._clients.pop(phone, None)

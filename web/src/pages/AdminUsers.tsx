@@ -81,14 +81,14 @@ export function AdminUsers() {
   });
 
   const columns = [
-    { title: "ID", dataIndex: "id", width: 70 },
-    { title: "用户名", dataIndex: "username", width: 180 },
+    { title: "编号", dataIndex: "id", width: 70 },
+    { title: "管理员账号", dataIndex: "username", width: 180 },
     {
-      title: "状态",
+      title: "账号状态",
       dataIndex: "is_active",
       width: 100,
       render: (value: boolean) => (
-        <Tag color={value ? "green" : "red"}>{value ? "启用" : "禁用"}</Tag>
+        <Tag color={value ? "success" : "error"}>{value ? "已启用" : "已停用"}</Tag>
       ),
     },
     {
@@ -118,11 +118,11 @@ export function AdminUsers() {
                 setPasswordOpen(true);
               }}
             >
-              改密码
+              修改密码
             </Button>
             {record.is_active ? (
               <Popconfirm
-                title={isCurrentUser ? "不能禁用当前登录账号" : "确认禁用该管理员?"}
+                title={isCurrentUser ? "不能停用当前登录账号" : "确认停用该管理员？"}
                 onConfirm={() =>
                   !isCurrentUser &&
                   statusMut.mutate({ id: record.id, is_active: false })
@@ -130,7 +130,7 @@ export function AdminUsers() {
                 disabled={isCurrentUser}
               >
                 <Button size="small" danger disabled={isCurrentUser}>
-                  禁用
+                  停用
                 </Button>
               </Popconfirm>
             ) : (
@@ -151,7 +151,7 @@ export function AdminUsers() {
     <div>
       <PageHeader
         title="管理员管理"
-        subtitle="管理后台登录账号、密码与启停状态；当前登录账号允许改密码但不可禁用自身。"
+        subtitle="管理可登录后台的管理员账号、登录密码与启用状态；当前登录账号支持修改密码，但不能停用自己。"
         extra={
           <Button
             type="primary"

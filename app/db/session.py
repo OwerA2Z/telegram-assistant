@@ -33,6 +33,11 @@ async def get_db() -> AsyncSession:
             await session.close()
 
 
+def get_db_session_factory() -> async_sessionmaker[AsyncSession]:
+    """返回轻量会话工厂（不打开 DB Session，供跨网络 I/O 端点自行管理短事务，也便于测试覆写）。"""
+    return async_session_factory
+
+
 def make_session_factory(db: AsyncSession) -> async_sessionmaker[AsyncSession]:
     """基于当前请求 session 所绑定的引擎创建独立会话工厂（兼顾生产 PG 与测试隔离 SQLite）。"""
     bind = getattr(db, "bind", None)

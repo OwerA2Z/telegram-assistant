@@ -2,6 +2,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.schemas.output_template import OutputTemplateMountPointLiteral
 from app.schemas.playbook import PlaybookRoleConfig, PlaybookStepSchema
 from app.schemas.task import AccountSelectorSchema, TaskMessageItem, _validate_hhmm
 
@@ -59,6 +60,20 @@ class CommandSetTaskItem(BaseModel):
         return _validate_hhmm(v)
 
 
+class CommandSetOutputTemplateMount(BaseModel):
+    template_code: str = Field(min_length=1, max_length=100)
+    mount_point: OutputTemplateMountPointLiteral
+    enabled: bool = True
+
+    @field_validator("template_code")
+    @classmethod
+    def check_template_code_not_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("template_code 不能为空白字符串")
+        return cleaned
+
+
 class CommandSetPlaybookItem(BaseModel):
     code: str = Field(min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=200)
@@ -84,6 +99,8 @@ class CommandSetPlaybookItem(BaseModel):
     roles: dict[str, PlaybookRoleConfig] = Field(default_factory=dict)
     steps: list[PlaybookStepSchema] = Field(default_factory=list)
     on_failure_steps: list[PlaybookStepSchema] = Field(default_factory=list)
+    # Optional=None：旧版 JSON 省略该字段更新已有剧本时保留原挂载；显式传 [] 时才清空挂载
+    output_template_mounts: Optional[list[CommandSetOutputTemplateMount]] = None
 
     @field_validator("code")
     @classmethod

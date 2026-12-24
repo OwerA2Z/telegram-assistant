@@ -49,7 +49,7 @@ export function Login() {
             {appName}
           </Typography.Title>
           <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-            多账号定时任务与协同剧本调度管理后台
+            多账号定时发送与协同剧本管理后台
           </Typography.Text>
         </div>
         <Form layout="vertical" onFinish={onFinish} autoComplete="off">

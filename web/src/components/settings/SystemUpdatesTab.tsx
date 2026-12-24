@@ -42,22 +42,26 @@ const MAINTENANCE_STATE_META: Record<
   { color: string; text: string }
 > = {
   idle: { color: "green", text: "正常运行" },
-  draining: { color: "orange", text: "排空中（等待在途任务结束）" },
-  submitting_apply: { color: "processing", text: "正在向宿主机提交更新" },
-  updating: { color: "processing", text: "更新执行中" },
-  update_unknown: { color: "red", text: "更新状态未知（Fail-Closed 已阻断）" },
+  draining: { color: "orange", text: "等待在途任务结束" },
+  submitting_apply: { color: "processing", text: "正在提交更新请求" },
+  updating: { color: "processing", text: "正在更新重启" },
+  update_unknown: { color: "red", text: "更新状态待核对（已暂停新发送）" },
 };
 
-const JOB_STATUS_COLOR: Record<string, string> = {
-  succeeded: "green",
-  failed: "red",
-  preflight: "blue",
-  fetching: "blue",
-  building: "processing",
-  switching: "orange",
-  health_checking: "cyan",
-  pending: "default",
+const JOB_STATUS_META: Record<string, { color: string; text: string }> = {
+  succeeded: { color: "green", text: "更新成功" },
+  failed: { color: "red", text: "更新失败" },
+  cancelled: { color: "default", text: "已取消" },
+  preflight: { color: "blue", text: "更新前检查" },
+  fetching: { color: "blue", text: "拉取新版本" },
+  building: { color: "processing", text: "构建新版本" },
+  switching: { color: "orange", text: "切换并重启" },
+  health_checking: { color: "cyan", text: "健康核验中" },
+  pending: { color: "default", text: "等待开始" },
 };
+
+const getJobStatusMeta = (s: string) =>
+  JOB_STATUS_META[s] ?? { color: "default", text: s };
 
 const ACTIVE_JOB_STATUSES = new Set([
   "pending",
@@ -390,7 +394,7 @@ export function SystemUpdatesTab() {
               showIcon
               icon={<SyncOutlined spin />}
               style={{ marginBottom: 14 }}
-              message={`更新进行中（阶段：${latestJob.status}），尚未最终验收完成`}
+              message={`更新进行中（当前阶段：${getJobStatusMeta(latestJob.status).text}），尚未最终验收完成`}
               description={
                 latestJob.current_step ||
                 "正在等待宿主机更新器完成构建、切换与 4 项整站健康联合验收，验收全部通过后才会确认更新成功。"
@@ -436,7 +440,7 @@ export function SystemUpdatesTab() {
             showIcon
             icon={<ExclamationCircleOutlined />}
             style={{ marginBottom: 14 }}
-            message="更新状态未知 — 已启用 Fail-Closed 维护锁定"
+            message="更新状态待核对 — 已自动暂停新发送"
             description={
               <Space direction="vertical" size={8}>
                 <div>
@@ -500,7 +504,7 @@ export function SystemUpdatesTab() {
               </Space>
             </Descriptions.Item>
             <Descriptions.Item label="构建时间">
-              {updateStatus.build_time || "unknown"}
+              {updateStatus.build_time || "未记录"}
             </Descriptions.Item>
             <Descriptions.Item label="部署分支">
               <Tag>{updateStatus.branch}</Tag>
@@ -528,11 +532,11 @@ export function SystemUpdatesTab() {
                 <Tag>未检测</Tag>
               )}
             </Descriptions.Item>
-            <Descriptions.Item label="在途任务计数" span={{ xs: 1, sm: 2, md: 3 }}>
+            <Descriptions.Item label="当前运行中任务" span={{ xs: 1, sm: 2, md: 3 }}>
               <Space size={8} wrap>
-                <Tag>直发 test-send: {updateStatus.in_flight_counts?.direct_send ?? 0}</Tag>
-                <Tag>队列执行: {updateStatus.in_flight_counts?.queue ?? 0}</Tag>
-                <Tag>协同剧本: {updateStatus.in_flight_counts?.playbook ?? 0}</Tag>
+                <Tag>手动测试发送：{updateStatus.in_flight_counts?.direct_send ?? 0}</Tag>
+                <Tag>排队发送中：{updateStatus.in_flight_counts?.queue ?? 0}</Tag>
+                <Tag>协同剧本运行中：{updateStatus.in_flight_counts?.playbook ?? 0}</Tag>
               </Space>
               {updateStatus.mount_check_error && (
                 <div style={{ color: "#cf1322", fontSize: 12, marginTop: 4 }}>
@@ -609,8 +613,8 @@ export function SystemUpdatesTab() {
             title={
               <Space>
                 <span>最新更新任务：{latestJob.job_id}</span>
-                <Tag color={JOB_STATUS_COLOR[latestJob.status] ?? "default"}>
-                  {latestJob.status}
+                <Tag color={getJobStatusMeta(latestJob.status).color}>
+                  {getJobStatusMeta(latestJob.status).text}
                 </Tag>
                 {ACTIVE_JOB_STATUSES.has(latestJob.status) && <Spin size="small" />}
               </Space>
@@ -684,14 +688,15 @@ export function SystemUpdatesTab() {
               pagination={false}
               scroll={{ x: 820 }}
               columns={[
-                { title: "Job ID", dataIndex: "job_id", width: 170 },
+                { title: "更新编号", dataIndex: "job_id", width: 170 },
                 {
                   title: "状态",
                   dataIndex: "status",
                   width: 110,
-                  render: (s: string) => (
-                    <Tag color={JOB_STATUS_COLOR[s] ?? "default"}>{s}</Tag>
-                  ),
+                  render: (s: string) => {
+                    const m = getJobStatusMeta(s);
+                    return <Tag color={m.color}>{m.text}</Tag>;
+                  },
                 },
                 {
                   title: "版本变更",
@@ -783,7 +788,7 @@ export function SystemUpdatesTab() {
           <Space direction="vertical" size="middle" style={{ width: "100%" }}>
             <Alert type="warning" showIcon message={drainConfirmInfo.message} />
             <Descriptions bordered size="small" column={1}>
-              <Descriptions.Item label="直发 test-send 在途">
+              <Descriptions.Item label="手动测试发送中">
                 {drainConfirmInfo.in_flight_counts?.direct_send ?? 0}
               </Descriptions.Item>
               <Descriptions.Item label="消息队列执行中">

@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import hashlib
 import json
 import random
@@ -18,6 +18,12 @@ from app.models.account import Account
 from app.models.group import Group
 from app.models.message_log import LogStatus
 from app.models.playbook import Playbook
+from app.models.playbook_manual_batch import (
+    ACTIVE_MANUAL_BATCH_STATUSES,
+    PlaybookManualBatch,
+    PlaybookManualBatchStatus,
+)
+from app.models.playbook_output_template import PlaybookOutputTemplate
 from app.models.playbook_run import (
     ACTIVE_PLAYBOOK_RUN_STATUSES,
     PlaybookRun,
@@ -46,6 +52,10 @@ from app.services.message_engine import (
     message_engine,
 )
 from app.services.message_log_service import MessageLogService
+from app.services.playbook_output_template_service import (
+    expand_playbook_with_output_templates,
+    parse_playbook_mounts,
+)
 from app.services.playbook_quota import get_playbook_quota_status
 from app.services.regex_matcher import compute_retry_delay_in_subprocess
 from app.services.system_setting_service import SystemSettingService
@@ -77,14 +87,34 @@ class PlaybookCapacityBlockedError(ValueError):
         self.capacity_check = capacity_check
 
 
-class PlaybookAlreadyRunningError(ValueError):
-    """同剧本已有在途运行实例，阻止并发重入（R02）。"""
+class PlaybookInvalidConfigError(ValueError):
+    """CR-C03：剧本展开共用模板后的配置（如角色引用/步骤合法性）校验失败，发射前零发信拒绝。"""
 
-    def __init__(self, active_run_id: int, message: Optional[str] = None):
-        super().__init__(
-            message or f"该剧本当前已有运行中的实例 #{active_run_id}，请等待其完成或先中止后再触发"
-        )
+
+class PlaybookAlreadyRunningError(ValueError):
+    """同剧本已有在途运行实例或活跃手动循环批次，阻止并发重入（R02 / R11）。"""
+
+    def __init__(
+        self,
+        active_run_id: Optional[int],
+        message: Optional[str] = None,
+        *,
+        active_batch_id: Optional[int] = None,
+    ):
+        if message is None:
+            if active_batch_id is not None:
+                message = (
+                    f"该剧本当前已有进行中的手动循环批次 #{active_batch_id}，"
+                    f"请等待其完成或先停止循环后再触发"
+                )
+            else:
+                message = (
+                    f"该剧本当前已有运行中的实例 #{active_run_id}，"
+                    f"请等待其完成或先中止后再触发"
+                )
+        super().__init__(message)
         self.active_run_id = active_run_id
+        self.active_batch_id = active_batch_id
 
 
 class PlaybookQuotaExceededError(ValueError):
@@ -297,6 +327,9 @@ class PlaybookExecutor:
         self._worker_task: Optional[asyncio.Task] = None
         self._running_tasks: dict[int, asyncio.Task] = {}
         self._cancel_events: dict[int, asyncio.Event] = {}
+        self._batch_tasks: dict[int, asyncio.Task] = {}
+        self._batch_stop_events: dict[int, asyncio.Event] = {}
+        self._active_batch_tokens: set[str] = set()
         self._stopping = False
         self._stop_event = asyncio.Event()
         self._db_factory: Any = None
@@ -403,14 +436,19 @@ class PlaybookExecutor:
     async def stop_worker(self) -> None:
         self._stopping = True
         self._stop_event.set()
+        for evt in list(self._batch_stop_events.values()):
+            evt.set()
         for evt in list(self._cancel_events.values()):
             evt.set()
         if self._worker_task:
             self._worker_task.cancel()
             await asyncio.gather(self._worker_task, return_exceptions=True)
             self._worker_task = None
-        if self._running_tasks:
-            pending = list(self._running_tasks.values())
+        pending: list[asyncio.Task] = [
+            *list(self._running_tasks.values()),
+            *list(self._batch_tasks.values()),
+        ]
+        if pending:
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*pending, return_exceptions=True),
@@ -426,7 +464,8 @@ class PlaybookExecutor:
     async def _maintenance_loop(self) -> None:
         db_factory = self._get_db_factory()
         try:
-            await self.recover_stale_runs_and_locks(db_factory)
+            # CR-C02：进程启动期显式执行 Fail-Closed 全量孤儿回收
+            await self.recover_stale_runs_and_locks(db_factory, startup_recovery=True)
         except Exception as exc:
             logger.exception(f"Initial playbook recovery error: {exc}")
 
@@ -441,7 +480,8 @@ class PlaybookExecutor:
                 )
                 if self._stopping:
                     break
-                await self.recover_stale_runs_and_locks(db_factory)
+                # CR-C02：运行期常规巡检仅回收心跳超时且未托管批次，绝不误杀新鲜非本地或提交登记窗口批次
+                await self.recover_stale_runs_and_locks(db_factory, startup_recovery=False)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -453,8 +493,10 @@ class PlaybookExecutor:
         *,
         lease_seconds: Optional[int] = None,
         inflight_leases: Optional[dict[int, int]] = None,
+        active_batch_tokens: Optional[set[str]] = None,
+        startup_recovery: bool = False,
     ) -> dict[str, int]:
-        """回收心跳超时的僵死 PlaybookRun 为 failed，同步收口在途 RUNNING 步骤（CR-C04），并清理关联及过期孤儿锁。"""
+        """回收心跳超时的僵死 PlaybookRun 与孤儿 PlaybookManualBatch（启动期 Fail-Closed / 巡检期仅回收超时未托管），同步收口在途 RUNNING 步骤（CR-C04），并清理关联及过期孤儿锁。"""
         if lease_seconds is not None:
             lease = int(lease_seconds)
         else:
@@ -476,6 +518,7 @@ class PlaybookExecutor:
         cutoff = now - timedelta(seconds=lease)
 
         recovered_runs = 0
+        recovered_batches = 0
         recovered_run_ids: list[int] = []
         released_locks = 0
         lock_tokens_to_release: list[str] = []
@@ -527,6 +570,64 @@ class PlaybookExecutor:
                         error_message="剧本执行进程中断，步骤已随自愈终止",
                     )
                 )
+
+            # R12 / CR-06 / CR-C02：区分启动期 Fail-Closed 回收与运行期常规超时巡检，
+            # 均使用带 token/status/(heartbeat) 谓词的原子条件 UPDATE，严禁旧 ORM 覆盖并发终态。
+            batch_res = await db.execute(
+                select(PlaybookManualBatch).where(
+                    PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES)
+                )
+            )
+            is_sqlite = db.bind is not None and db.bind.dialect.name == "sqlite"
+            cutoff_cmp = cutoff.replace(tzinfo=None) if is_sqlite else cutoff
+            for batch in batch_res.scalars().all():
+                tok = batch.execution_token
+                # 本进程仍托管的活跃批次一律跳过
+                if active_batch_tokens is not None and tok and tok in active_batch_tokens:
+                    continue
+                if not startup_recovery:
+                    hb_at = batch.heartbeat_at
+                    if hb_at is not None:
+                        hb_utc = (
+                            hb_at.replace(tzinfo=timezone.utc)
+                            if hb_at.tzinfo is None
+                            else hb_at.astimezone(timezone.utc)
+                        )
+                        if hb_utc >= cutoff:
+                            # 新鲜心跳（非本地活跃进程或提交后尚未登记窗口）：常规巡检跳过不误杀
+                            continue
+                conds = [
+                    PlaybookManualBatch.id == batch.id,
+                    PlaybookManualBatch.status == batch.status,
+                ]
+                if tok is None:
+                    conds.append(PlaybookManualBatch.execution_token.is_(None))
+                else:
+                    conds.append(PlaybookManualBatch.execution_token == tok)
+                if not startup_recovery:
+                    conds.append(
+                        or_(
+                            PlaybookManualBatch.heartbeat_at.is_(None),
+                            PlaybookManualBatch.heartbeat_at < cutoff_cmp,
+                        )
+                    )
+                upd_res = await db.execute(
+                    update(PlaybookManualBatch)
+                    .where(*conds)
+                    .values(
+                        status=PlaybookManualBatchStatus.CANCELLED,
+                        completed_at=now,
+                        next_round_at=None,
+                        stop_reason=(
+                            "服务重启，未完成手动循环批次已按安全策略自动终止"
+                            if startup_recovery
+                            else "手动循环批次心跳超时且无活跃执行器托管，已自动终止"
+                        ),
+                    )
+                )
+                if (upd_res.rowcount or 0) > 0:
+                    recovered_batches += 1
+
             await db.commit()
 
         for token in lock_tokens_to_release:
@@ -536,44 +637,91 @@ class PlaybookExecutor:
         async with db_factory() as db:
             released_locks += await AccountLockService.cleanup_expired_locks(db)
 
-        if recovered_runs or released_locks:
+        if recovered_runs or recovered_batches or released_locks:
             logger.warning(
                 f"Playbook recovery finished: recovered_runs={recovered_runs}, "
-                f"released_locks={released_locks}"
+                f"recovered_batches={recovered_batches}, released_locks={released_locks}"
             )
-        return {"recovered_runs": recovered_runs, "released_locks": released_locks}
+        return {
+            "recovered_runs": recovered_runs,
+            "recovered_batches": recovered_batches,
+            "released_locks": released_locks,
+        }
 
     class _RecoverStaleDescriptor:
-        """同时兼容 PlaybookExecutor.recover_stale_runs_and_locks(db_factory) 类调用与实例调用（自动启用在途租期上限保护）。"""
+        """同时兼容 PlaybookExecutor.recover_stale_runs_and_locks(db_factory) 类调用（默认启动期全量回收）与实例调用（默认常规超时巡检）。"""
 
         def __get__(self, instance, owner=None):
             if instance is None:
-                async def _cls_call(db_factory, *, lease_seconds: Optional[int] = None):
+                async def _cls_call(
+                    db_factory,
+                    *,
+                    lease_seconds: Optional[int] = None,
+                    startup_recovery: bool = True,
+                ):
                     return await owner._recover_stale_runs_and_locks_core(
                         db_factory,
                         lease_seconds=lease_seconds,
                         inflight_leases=None,
+                        active_batch_tokens=None,
+                        startup_recovery=startup_recovery,
                     )
                 return _cls_call
 
-            async def _inst_call(db_factory, *, lease_seconds: Optional[int] = None):
+            async def _inst_call(
+                db_factory,
+                *,
+                lease_seconds: Optional[int] = None,
+                startup_recovery: bool = False,
+            ):
                 return await instance._recover_stale_runs_and_locks_core(
                     db_factory,
                     lease_seconds=lease_seconds,
                     inflight_leases=instance._inflight_run_leases,
+                    active_batch_tokens=instance._active_batch_tokens,
+                    startup_recovery=startup_recovery,
                 )
             return _inst_call
 
     recover_stale_runs_and_locks = _RecoverStaleDescriptor()
 
     @staticmethod
-    def _build_snapshot(pb: Playbook, override_vars: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    async def _load_mounted_entries(
+        db, owner_user_id: int, pb: Playbook
+    ) -> list[tuple[dict[str, Any], PlaybookOutputTemplate]]:
+        mounts = parse_playbook_mounts(getattr(pb, "output_template_mounts_json", "[]"))
+        if not mounts:
+            return []
+        tids = sorted({int(m["template_id"]) for m in mounts})
+        res = await db.execute(
+            select(PlaybookOutputTemplate).where(
+                PlaybookOutputTemplate.owner_user_id == owner_user_id,
+                PlaybookOutputTemplate.id.in_(tids),
+            )
+        )
+        tpl_map = {t.id: t for t in res.scalars().all()}
+        return [(m, tpl_map[m["template_id"]]) for m in mounts if m["template_id"] in tpl_map]
+
+    @staticmethod
+    def _build_snapshot(
+        pb: Playbook,
+        override_vars: Optional[dict[str, Any]] = None,
+        mounted_entries: Optional[list[tuple[dict[str, Any], PlaybookOutputTemplate]]] = None,
+    ) -> dict[str, Any]:
         merged_vars = parse_json_dict(pb.vars_json)
         if override_vars:
             merged_vars.update(override_vars)
         hv_keywords = parse_json_list(pb.human_verify_keywords_json) or list(
             DEFAULT_HUMAN_VERIFY_KEYWORDS
         )
+        raw_steps = parse_json_list(pb.steps_json)
+        if mounted_entries:
+            expanded = expand_playbook_with_output_templates(raw_steps, mounted_entries)
+            effective_steps = expanded["effective_steps"]
+            output_template_warmup = expanded["output_template_warmup"]
+        else:
+            effective_steps = raw_steps
+            output_template_warmup = None
         return {
             "playbook_id": pb.id,
             "code": pb.code,
@@ -587,9 +735,180 @@ class PlaybookExecutor:
             "human_verify_keywords": hv_keywords,
             "vars": merged_vars,
             "roles": parse_json_dict(pb.roles_json),
-            "steps": parse_json_list(pb.steps_json),
+            "steps": effective_steps,
             "on_failure_steps": parse_json_list(pb.on_failure_steps_json),
+            "output_template_warmup": output_template_warmup,
         }
+
+    async def _prepare_launch_snapshot(
+        self,
+        db,
+        pb: Playbook,
+        owner_user_id: int,
+        *,
+        override_vars: Optional[dict[str, Any]],
+        enforce_rate_limit_check: bool,
+        ignore_rate_limit_check: bool,
+        effective_source: Literal["manual", "scheduled"],
+        enforce_quota_check: bool,
+        effective_ignore_quota: bool,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """共享发射前检查：配额校验、共用模板展开快照、任务集合有效性与三层限流动态预检。"""
+        if enforce_quota_check and not effective_ignore_quota:
+            quota_status = await get_playbook_quota_status(db, pb, now=now)
+            if quota_status.is_exhausted:
+                raise PlaybookQuotaExceededError(quota_status)
+
+        mounted_entries = await self._load_mounted_entries(db, owner_user_id, pb)
+        snapshot = self._build_snapshot(
+            pb, override_vars=override_vars, mounted_entries=mounted_entries
+        )
+        snapshot["enforce_rate_limit_check"] = bool(enforce_rate_limit_check)
+        snapshot["ignore_rate_limit_check"] = bool(ignore_rate_limit_check)
+        snapshot["trigger_source"] = effective_source
+        snapshot["ignore_quota_check"] = effective_ignore_quota
+        roles_cfg: dict[str, Any] = snapshot.get("roles") or {}
+
+        # CR-C03：发射前统一复核展开后的主步骤与失败清理步骤（涵盖手动单次/手动循环首轮与续轮/定时触发），
+        # 彻底杜绝绕过保存期校验或在真实发信后才因缺失角色/非法步骤失败。
+        from app.services.playbook_service import PlaybookService
+
+        try:
+            PlaybookService.validate_playbook_config(
+                code=pb.code or f"pb_{pb.id}",
+                trigger_type="manual",
+                trigger_config="{}",
+                roles=roles_cfg,
+                steps=snapshot.get("steps") or [],
+                on_failure_steps=snapshot.get("on_failure_steps") or [],
+                vars=snapshot.get("vars") or {},
+                exclusive_lock=bool(snapshot.get("exclusive_lock", True)),
+            )
+        except ValueError as exc:
+            raise PlaybookInvalidConfigError(f"剧本展开配置无效，已阻止启动：{exc}") from exc
+
+        # 步骤 A：集合有效性前置检查（不受 ignore_rate_limit_check 跳过，D2/D4）
+        ts_refs: list[tuple[str, int]] = []
+        for r_name, r_def in roles_cfg.items():
+            if not isinstance(r_def, dict):
+                continue
+            sel = r_def.get("selector") or {}
+            if str(sel.get("mode") or "by_tags").strip().lower() == "by_task_set":
+                raw_tid = sel.get("task_set_id")
+                if type(raw_tid) is not int or raw_tid < 1:
+                    raise TaskSetSelectorError(
+                        f"角色 '{r_name}' 引用的 task_set_id 无效",
+                        task_set_id=0,
+                        reason="not_found_or_forbidden",
+                    )
+                ts_refs.append((str(r_name), raw_tid))
+
+        if ts_refs:
+            ts_ids = sorted({tid for _, tid in ts_refs})
+            ts_res = await db.execute(
+                select(TaskSet).where(
+                    TaskSet.id.in_(ts_ids),
+                    TaskSet.owner_user_id == owner_user_id,
+                )
+            )
+            ts_map = {ts.id: ts for ts in ts_res.scalars().all()}
+            for r_name, tid in ts_refs:
+                ts = ts_map.get(tid)
+                if not ts:
+                    raise TaskSetSelectorError(
+                        f"角色 '{r_name}' 引用的任务集合 #{tid} 不存在或无权访问",
+                        task_set_id=tid,
+                        reason="not_found_or_forbidden",
+                    )
+                if not ts.is_active:
+                    raise TaskSetSelectorError(
+                        f"角色 '{r_name}' 引用的任务集合 '{ts.name}' (#{ts.id}) 已停用",
+                        task_set_id=ts.id,
+                        reason="inactive",
+                    )
+
+        # 步骤 B：限流动态实查（覆盖 by_tags 与 by_task_set 无 limit 动态角色 + 共用模板展开）
+        if enforce_rate_limit_check and not ignore_rate_limit_check:
+            from app.services.playbook_service import PlaybookService
+
+            has_unbounded_dynamic_role = any(
+                str((r_def.get("selector") or {}).get("mode") or "by_tags")
+                .strip()
+                .lower()
+                in ("by_tags", "by_task_set")
+                and (r_def.get("selector") or {}).get("limit") is None
+                for r_def in roles_cfg.values()
+                if isinstance(r_def, dict)
+            )
+            resolved_counts: Optional[dict[str, int]] = None
+            if has_unbounded_dynamic_role:
+                resolved_counts = {}
+                exclude_ids: set[int] = set()
+                for r_name, r_def in roles_cfg.items():
+                    if not isinstance(r_def, dict):
+                        continue
+                    selector = r_def.get("selector") or {}
+                    min_cnt = max(1, int(r_def.get("min_count") or 1))
+                    matched = await AccountSelectorService.resolve(
+                        db,
+                        owner_user_id,
+                        selector,
+                        exclude_account_ids=exclude_ids,
+                        enforce_active=True,
+                        require_logged_in=True,
+                        allow_task_set=True,
+                    )
+                    exclude_ids.update(acc.id for acc in matched)
+                    sel_mode = str(selector.get("mode") or "by_tags").strip().lower()
+                    if (
+                        sel_mode in ("by_tags", "by_task_set")
+                        and selector.get("limit") is None
+                    ):
+                        resolved_counts[r_name] = max(len(matched), min_cnt)
+
+            rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+            cap = PlaybookService.estimate_rate_capacity(
+                roles_cfg,
+                snapshot.get("steps") or [],
+                vars_map=snapshot.get("vars") or {},
+                resolved_role_counts=resolved_counts,
+                output_template_warmup=snapshot.get("output_template_warmup"),
+                **rl_overrides,
+            )
+            if not cap.is_sufficient:
+                raise PlaybookCapacityBlockedError(
+                    cap.warning or "当前限流配置容量不足，已阻止启动剧本",
+                    cap,
+                )
+
+        return snapshot
+
+    async def _batch_sync_hook(self, stage: str, batch_id: int, round_index: int) -> None:
+        """测试注入同步点（生产无副作用），用于在到期与续轮边界确定性复现双顺序竞态（AC15）。"""
+        return None
+
+    async def _conditional_update_batch(
+        self,
+        db_factory,
+        *,
+        batch_id: int,
+        execution_token: str,
+        values: dict[str, Any],
+    ) -> bool:
+        """单调终态保护：仅允许更新仍处于活跃态且 token 匹配的批次，绝不覆写已落盘终态（CR-05）。"""
+        async with db_factory() as db:
+            res = await db.execute(
+                update(PlaybookManualBatch)
+                .where(
+                    PlaybookManualBatch.id == batch_id,
+                    PlaybookManualBatch.execution_token == execution_token,
+                    PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES),
+                )
+                .values(**values)
+            )
+            await db.commit()
+            return (res.rowcount or 0) > 0
 
     async def trigger_run(
         self,
@@ -643,7 +962,7 @@ class PlaybookExecutor:
                     if not pb:
                         return None
 
-                    # 步骤 0a：同剧本在途运行防重入（无论手动还是定时均严格禁止并发重入）
+                    # 步骤 0a：同剧本在途运行与活跃手动循环批次防重入（无论手动还是定时均严格禁止并发重入）
                     active_res = await db.execute(
                         select(PlaybookRun.id)
                         .where(
@@ -657,113 +976,34 @@ class PlaybookExecutor:
                     if active_run_id is not None:
                         raise PlaybookAlreadyRunningError(int(active_run_id))
 
-                    # 步骤 0b：周期次数配额校验（统计当期 completed + active）
-                    if enforce_quota_check and not effective_ignore_quota:
-                        quota_status = await get_playbook_quota_status(db, pb, now=now)
-                        if quota_status.is_exhausted:
-                            raise PlaybookQuotaExceededError(quota_status)
-
-                    snapshot = self._build_snapshot(pb, override_vars=override_vars)
-                    snapshot["enforce_rate_limit_check"] = bool(enforce_rate_limit_check)
-                    snapshot["ignore_rate_limit_check"] = bool(ignore_rate_limit_check)
-                    snapshot["trigger_source"] = effective_source
-                    snapshot["ignore_quota_check"] = effective_ignore_quota
-                    roles_cfg: dict[str, Any] = snapshot.get("roles") or {}
-
-                    # 步骤 A：集合有效性前置检查（不受 ignore_rate_limit_check 跳过，D2/D4）
-                    ts_refs: list[tuple[str, int]] = []
-                    for r_name, r_def in roles_cfg.items():
-                        if not isinstance(r_def, dict):
-                            continue
-                        sel = r_def.get("selector") or {}
-                        if str(sel.get("mode") or "by_tags").strip().lower() == "by_task_set":
-                            raw_tid = sel.get("task_set_id")
-                            if type(raw_tid) is not int or raw_tid < 1:
-                                raise TaskSetSelectorError(
-                                    f"角色 '{r_name}' 引用的 task_set_id 无效",
-                                    task_set_id=0,
-                                    reason="not_found_or_forbidden",
-                                )
-                            ts_refs.append((str(r_name), raw_tid))
-
-                    if ts_refs:
-                        ts_ids = sorted({tid for _, tid in ts_refs})
-                        ts_res = await db.execute(
-                            select(TaskSet).where(
-                                TaskSet.id.in_(ts_ids),
-                                TaskSet.owner_user_id == owner_user_id,
-                            )
+                    active_batch_res = await db.execute(
+                        select(PlaybookManualBatch)
+                        .where(
+                            PlaybookManualBatch.playbook_id == pb.id,
+                            PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES),
                         )
-                        ts_map = {ts.id: ts for ts in ts_res.scalars().all()}
-                        for r_name, tid in ts_refs:
-                            ts = ts_map.get(tid)
-                            if not ts:
-                                raise TaskSetSelectorError(
-                                    f"角色 '{r_name}' 引用的任务集合 #{tid} 不存在或无权访问",
-                                    task_set_id=tid,
-                                    reason="not_found_or_forbidden",
-                                )
-                            if not ts.is_active:
-                                raise TaskSetSelectorError(
-                                    f"角色 '{r_name}' 引用的任务集合 '{ts.name}' (#{ts.id}) 已停用",
-                                    task_set_id=ts.id,
-                                    reason="inactive",
-                                )
-
-                    # 步骤 B：限流动态实查（覆盖 by_tags 与 by_task_set 无 limit 动态角色，D5）
-                    if enforce_rate_limit_check and not ignore_rate_limit_check:
-                        from app.services.playbook_service import PlaybookService
-
-                        has_unbounded_dynamic_role = any(
-                            str((r_def.get("selector") or {}).get("mode") or "by_tags")
-                            .strip()
-                            .lower()
-                            in ("by_tags", "by_task_set")
-                            and (r_def.get("selector") or {}).get("limit") is None
-                            for r_def in roles_cfg.values()
-                            if isinstance(r_def, dict)
+                        .order_by(PlaybookManualBatch.id.desc())
+                        .limit(1)
+                    )
+                    active_batch = active_batch_res.scalar_one_or_none()
+                    if active_batch is not None:
+                        raise PlaybookAlreadyRunningError(
+                            active_batch.current_run_id,
+                            active_batch_id=int(active_batch.id),
                         )
-                        resolved_counts: Optional[dict[str, int]] = None
-                        if has_unbounded_dynamic_role:
-                            resolved_counts = {}
-                            exclude_ids: set[int] = set()
-                            for r_name, r_def in roles_cfg.items():
-                                if not isinstance(r_def, dict):
-                                    continue
-                                selector = r_def.get("selector") or {}
-                                min_cnt = max(1, int(r_def.get("min_count") or 1))
-                                matched = await AccountSelectorService.resolve(
-                                    db,
-                                    owner_user_id,
-                                    selector,
-                                    exclude_account_ids=exclude_ids,
-                                    enforce_active=True,
-                                    require_logged_in=True,
-                                    allow_task_set=True,
-                                )
-                                exclude_ids.update(acc.id for acc in matched)
-                                sel_mode = (
-                                    str(selector.get("mode") or "by_tags").strip().lower()
-                                )
-                                if (
-                                    sel_mode in ("by_tags", "by_task_set")
-                                    and selector.get("limit") is None
-                                ):
-                                    resolved_counts[r_name] = max(len(matched), min_cnt)
 
-                        rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
-                        cap = PlaybookService.estimate_rate_capacity(
-                            roles_cfg,
-                            snapshot.get("steps") or [],
-                            vars_map=snapshot.get("vars") or {},
-                            resolved_role_counts=resolved_counts,
-                            **rl_overrides,
-                        )
-                        if not cap.is_sufficient:
-                            raise PlaybookCapacityBlockedError(
-                                cap.warning or "当前限流配置容量不足，已阻止启动剧本",
-                                cap,
-                            )
+                    snapshot = await self._prepare_launch_snapshot(
+                        db,
+                        pb,
+                        owner_user_id,
+                        override_vars=override_vars,
+                        enforce_rate_limit_check=enforce_rate_limit_check,
+                        ignore_rate_limit_check=ignore_rate_limit_check,
+                        effective_source=effective_source,
+                        enforce_quota_check=enforce_quota_check,
+                        effective_ignore_quota=effective_ignore_quota,
+                        now=now,
+                    )
 
                     run = PlaybookRun(
                         playbook_id=pb.id,
@@ -782,8 +1022,8 @@ class PlaybookExecutor:
                     )
                     pb.last_run_at = now
                     db.add(run)
-                    await db.flush()
                     if effective_source == "scheduled":
+                        await db.flush()
                         pb.last_schedule_status = "triggered"
                         pb.last_schedule_message = f"已定时触发运行 #{run.id}"
                         pb.last_schedule_checked_at = now
@@ -815,37 +1055,986 @@ class PlaybookExecutor:
         async with db_factory() as db:
             return await db.get(PlaybookRun, run_id)
 
+    async def start_manual_batch(
+        self,
+        playbook_id: int,
+        owner_user_id: int,
+        db_factory,
+        *,
+        loop_count: int,
+        interval_seconds: int,
+        continue_on_error: bool = False,
+        override_vars: Optional[dict[str, Any]] = None,
+        wait_completion: bool = False,
+        enforce_rate_limit_check: bool = True,
+        ignore_rate_limit_check: bool = False,
+        enforce_quota_check: bool = True,
+        ignore_quota_check: bool = False,
+    ) -> Optional[tuple[PlaybookManualBatch, PlaybookRun]]:
+        """
+        R10–R13 / CR-05 / CR-06：
+        - 同一串行边界 + 单事务原子建 PlaybookManualBatch 与首轮 PlaybookRun；
+        - 记录准入时的 MaintenanceGate.generation，供后续轮次核验（即便排空后撤销也硬停）；
+        - 轮间间隔释放 AccountExclusiveLock 与 maintenance_gate 句柄，且保持同剧本防重入。
+        """
+        admit_handle = await maintenance_gate.try_admit("playbook")
+        if admit_handle is None:
+            raise MaintenanceBlockedError("系统正在维护排空或更新中，暂不接受新的手动循环批次")
+
+        start_maintenance_generation = admit_handle.admitted_generation
+        handed_off = False
+        batch_token = secrets.token_urlsafe(32)
+        run_token = secrets.token_urlsafe(32)
+
+        try:
+            async with self._get_playbook_trigger_lock(playbook_id):
+                now = self._now_wall()
+                async with db_factory() as db:
+                    pb_stmt = select(Playbook).where(
+                        Playbook.id == playbook_id,
+                        Playbook.owner_user_id == owner_user_id,
+                    )
+                    try:
+                        bind = db.get_bind()
+                        if bind is not None and bind.dialect.name != "sqlite":
+                            pb_stmt = pb_stmt.with_for_update()
+                    except Exception:
+                        pass
+                    res = await db.execute(pb_stmt)
+                    pb = res.scalar_one_or_none()
+                    if not pb:
+                        return None
+
+                    active_run_id = (
+                        await db.execute(
+                            select(PlaybookRun.id)
+                            .where(
+                                PlaybookRun.playbook_id == pb.id,
+                                PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
+                            )
+                            .order_by(PlaybookRun.id.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if active_run_id is not None:
+                        raise PlaybookAlreadyRunningError(int(active_run_id))
+
+                    active_batch = (
+                        await db.execute(
+                            select(PlaybookManualBatch)
+                            .where(
+                                PlaybookManualBatch.playbook_id == pb.id,
+                                PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES),
+                            )
+                            .order_by(PlaybookManualBatch.id.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if active_batch is not None:
+                        raise PlaybookAlreadyRunningError(
+                            active_batch.current_run_id,
+                            active_batch_id=int(active_batch.id),
+                        )
+
+                    snapshot = await self._prepare_launch_snapshot(
+                        db,
+                        pb,
+                        owner_user_id,
+                        override_vars=override_vars,
+                        enforce_rate_limit_check=enforce_rate_limit_check,
+                        ignore_rate_limit_check=ignore_rate_limit_check,
+                        effective_source="manual",
+                        enforce_quota_check=enforce_quota_check,
+                        effective_ignore_quota=bool(ignore_quota_check),
+                        now=now,
+                    )
+
+                    batch = PlaybookManualBatch(
+                        playbook_id=pb.id,
+                        owner_user_id=owner_user_id,
+                        total_rounds=int(loop_count),
+                        executed_rounds=1,
+                        completed_rounds=0,
+                        failed_rounds=0,
+                        current_round=1,
+                        interval_seconds=int(interval_seconds),
+                        continue_on_error=bool(continue_on_error),
+                        ignore_rate_limit_check=bool(ignore_rate_limit_check),
+                        ignore_quota_check=bool(ignore_quota_check),
+                        override_vars_json=json.dumps(override_vars or {}, ensure_ascii=False),
+                        status=PlaybookManualBatchStatus.RUNNING,
+                        execution_token=batch_token,
+                        heartbeat_at=now,
+                        started_at=now,
+                        created_at=now,
+                    )
+                    db.add(batch)
+                    await db.flush()
+
+                    run = PlaybookRun(
+                        playbook_id=pb.id,
+                        owner_user_id=owner_user_id,
+                        snapshot_json=json.dumps(snapshot, ensure_ascii=False),
+                        resolved_roles_json="{}",
+                        context_vars_json=json.dumps(snapshot["vars"], ensure_ascii=False),
+                        current_step_index=0,
+                        status=PlaybookRunStatus.PENDING,
+                        trigger_source="manual",
+                        ignore_quota_check=bool(ignore_quota_check),
+                        manual_batch_id=batch.id,
+                        batch_round_index=1,
+                        batch_total_rounds=int(loop_count),
+                        execution_token=run_token,
+                        heartbeat_at=now,
+                        started_at=now,
+                        created_at=now,
+                    )
+                    db.add(run)
+                    await db.flush()
+
+                    batch.current_run_id = run.id
+                    pb.last_run_at = now
+                    # CR-C02：提交前提前登记本地活跃 token（异常回滚时清理），彻底消除 commit->register 间隙
+                    self._active_batch_tokens.add(batch_token)
+                    try:
+                        await db.commit()
+                    except Exception:
+                        self._active_batch_tokens.discard(batch_token)
+                        raise
+
+                    batch_id = batch.id
+                    run_id = run.id
+
+            batch_stop_event = asyncio.Event()
+            self._batch_stop_events[batch_id] = batch_stop_event
+
+            cancel_event = asyncio.Event()
+            self._cancel_events[run_id] = cancel_event
+
+            first_run_task = asyncio.create_task(
+                self._execute_run(
+                    run_id,
+                    run_token,
+                    db_factory,
+                    cancel_event,
+                    admission_handle=admit_handle,
+                )
+            )
+            handed_off = True
+            self._running_tasks[run_id] = first_run_task
+            first_run_task.add_done_callback(
+                lambda _t, rid=run_id: self._running_tasks.pop(rid, None)
+            )
+
+            batch_task = asyncio.create_task(
+                self._drive_manual_batch(
+                    batch_id=batch_id,
+                    playbook_id=playbook_id,
+                    owner_user_id=owner_user_id,
+                    total_rounds=int(loop_count),
+                    interval_seconds=int(interval_seconds),
+                    continue_on_error=bool(continue_on_error),
+                    execution_token=batch_token,
+                    start_maintenance_generation=start_maintenance_generation,
+                    first_run_id=run_id,
+                    first_run_task=first_run_task,
+                    db_factory=db_factory,
+                    stop_event=batch_stop_event,
+                )
+            )
+            self._batch_tasks[batch_id] = batch_task
+            batch_task.add_done_callback(
+                lambda _t, bid=batch_id: self._batch_tasks.pop(bid, None)
+            )
+        finally:
+            if not handed_off:
+                await admit_handle.release()
+
+        if wait_completion:
+            await batch_task
+
+        async with db_factory() as db:
+            fresh_batch = await db.get(PlaybookManualBatch, batch_id)
+            fresh_run = await db.get(PlaybookRun, run_id)
+            assert fresh_batch is not None and fresh_run is not None
+            return fresh_batch, fresh_run
+
+    async def _drive_manual_batch(
+        self,
+        *,
+        batch_id: int,
+        playbook_id: int,
+        owner_user_id: int,
+        total_rounds: int,
+        interval_seconds: int,
+        continue_on_error: bool,
+        execution_token: str,
+        start_maintenance_generation: int,
+        first_run_id: int,
+        first_run_task: asyncio.Task,
+        db_factory,
+        stop_event: asyncio.Event,
+    ) -> None:
+        """手动循环批次后台驱动器（零跨 I/O DB Session、轮间释锁与释维护句柄、单调终态防覆写）。"""
+        cur_round = 1
+        cur_run_id = first_run_id
+        cur_run_task = first_run_task
+        completed_rounds = 0
+        failed_rounds = 0
+
+        try:
+            while True:
+                try:
+                    await cur_run_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.error(
+                        f"PlaybookManualBatch {batch_id} round {cur_round} task exception: {exc}"
+                    )
+
+                run_status = PlaybookRunStatus.FAILED.value
+                run_error: Optional[str] = None
+                async with db_factory() as db:
+                    run_row = await db.get(PlaybookRun, cur_run_id)
+                    if run_row is not None:
+                        run_status = str(run_row.status)
+                        run_error = run_row.error_message
+
+                if run_status == PlaybookRunStatus.COMPLETED.value:
+                    completed_rounds += 1
+                elif run_status == PlaybookRunStatus.FAILED.value:
+                    failed_rounds += 1
+
+                now = self._now_wall()
+
+                # 1. P1 反挂机暂停最高优先级硬终止（无视 continue_on_error）
+                if run_status == PlaybookRunStatus.HUMAN_PAUSED.value:
+                    await self._conditional_update_batch(
+                        db_factory,
+                        batch_id=batch_id,
+                        execution_token=execution_token,
+                        values={
+                            "status": PlaybookManualBatchStatus.HUMAN_PAUSED,
+                            "completed_rounds": completed_rounds,
+                            "failed_rounds": failed_rounds,
+                            "next_round_at": None,
+                            "completed_at": now,
+                            "heartbeat_at": now,
+                            "stop_reason": (
+                                f"第 {cur_round}/{total_rounds} 轮触发反挂机人工核验暂停，已硬性终止后续轮次"
+                            ),
+                        },
+                    )
+                    return
+
+                # 2. 单轮被取消 / 管理员停止批次 / 服务关停
+                if (
+                    run_status == PlaybookRunStatus.CANCELLED.value
+                    or stop_event.is_set()
+                    or self._stop_event.is_set()
+                ):
+                    await self._conditional_update_batch(
+                        db_factory,
+                        batch_id=batch_id,
+                        execution_token=execution_token,
+                        values={
+                            "status": PlaybookManualBatchStatus.CANCELLED,
+                            "completed_rounds": completed_rounds,
+                            "failed_rounds": failed_rounds,
+                            "next_round_at": None,
+                            "completed_at": now,
+                            "heartbeat_at": now,
+                            "stop_reason": (
+                                "服务关停，循环批次已终止"
+                                if self._stop_event.is_set()
+                                else f"第 {cur_round}/{total_rounds} 轮已取消或收到停止指令"
+                            ),
+                        },
+                    )
+                    return
+
+                # 3. 普通失败且未勾选失败后继续
+                if run_status != PlaybookRunStatus.COMPLETED.value and not continue_on_error:
+                    await self._conditional_update_batch(
+                        db_factory,
+                        batch_id=batch_id,
+                        execution_token=execution_token,
+                        values={
+                            "status": PlaybookManualBatchStatus.FAILED,
+                            "completed_rounds": completed_rounds,
+                            "failed_rounds": failed_rounds,
+                            "next_round_at": None,
+                            "completed_at": now,
+                            "heartbeat_at": now,
+                            "stop_reason": (
+                                f"第 {cur_round}/{total_rounds} 轮执行失败："
+                                f"{(run_error or '执行失败')[:500]}"
+                            ),
+                        },
+                    )
+                    return
+
+                # 4. 已完成最后一轮
+                if cur_round >= total_rounds:
+                    summary = (
+                        f"全部 {total_rounds} 轮已执行完成（成功 {completed_rounds} 轮，失败 {failed_rounds} 轮）"
+                        if failed_rounds > 0
+                        else f"全部 {total_rounds} 轮执行完成"
+                    )
+                    await self._conditional_update_batch(
+                        db_factory,
+                        batch_id=batch_id,
+                        execution_token=execution_token,
+                        values={
+                            "status": PlaybookManualBatchStatus.COMPLETED,
+                            "completed_rounds": completed_rounds,
+                            "failed_rounds": failed_rounds,
+                            "next_round_at": None,
+                            "completed_at": now,
+                            "heartbeat_at": now,
+                            "stop_reason": summary,
+                        },
+                    )
+                    return
+
+                # 5. CR-06 检查点 1：轮间切换前核验维护排空与代次变化（即便运行中排空后撤销仍硬停）
+                if (
+                    maintenance_gate.is_blocking()
+                    or maintenance_gate.generation != start_maintenance_generation
+                ):
+                    await self._conditional_update_batch(
+                        db_factory,
+                        batch_id=batch_id,
+                        execution_token=execution_token,
+                        values={
+                            "status": PlaybookManualBatchStatus.CANCELLED,
+                            "completed_rounds": completed_rounds,
+                            "failed_rounds": failed_rounds,
+                            "next_round_at": None,
+                            "completed_at": now,
+                            "heartbeat_at": now,
+                            "stop_reason": "批次运行期间系统曾发起维护排空，已硬性终止后续轮次",
+                        },
+                    )
+                    return
+
+                # 6. 进入轮间等待态（此刻已完全释放独占锁与维护准入句柄）
+                next_round_at = now + timedelta(seconds=interval_seconds)
+                entered_wait = await self._conditional_update_batch(
+                    db_factory,
+                    batch_id=batch_id,
+                    execution_token=execution_token,
+                    values={
+                        "status": PlaybookManualBatchStatus.WAITING_NEXT_ROUND,
+                        "completed_rounds": completed_rounds,
+                        "failed_rounds": failed_rounds,
+                        "next_round_at": next_round_at,
+                        "heartbeat_at": now,
+                    },
+                )
+                if not entered_wait:
+                    return
+
+                # CR-06 检查点 2：分段睡眠刷新批次心跳，并监听排空开始事件毫秒级即时唤醒
+                deadline_mono = self._now_mono() + float(interval_seconds)
+                while True:
+                    if stop_event.is_set() or self._stop_event.is_set():
+                        await self._conditional_update_batch(
+                            db_factory,
+                            batch_id=batch_id,
+                            execution_token=execution_token,
+                            values={
+                                "status": PlaybookManualBatchStatus.CANCELLED,
+                                "next_round_at": None,
+                                "completed_at": self._now_wall(),
+                                "heartbeat_at": self._now_wall(),
+                                "stop_reason": (
+                                    "服务关停，轮间等待已终止"
+                                    if self._stop_event.is_set()
+                                    else "管理员手动停止循环"
+                                ),
+                            },
+                        )
+                        return
+                    if (
+                        maintenance_gate.is_blocking()
+                        or maintenance_gate.generation != start_maintenance_generation
+                    ):
+                        await self._conditional_update_batch(
+                            db_factory,
+                            batch_id=batch_id,
+                            execution_token=execution_token,
+                            values={
+                                "status": PlaybookManualBatchStatus.CANCELLED,
+                                "next_round_at": None,
+                                "completed_at": self._now_wall(),
+                                "heartbeat_at": self._now_wall(),
+                                "stop_reason": "系统进入维护排空，已即时终止轮间等待与后续轮次",
+                            },
+                        )
+                        return
+
+                    remaining = deadline_mono - self._now_mono()
+                    if remaining <= 0:
+                        break
+                    chunk = min(remaining, 15.0)
+                    woke_cleanly = await self._interruptible_sleep(
+                        chunk,
+                        stop_event,
+                        self._stop_event,
+                        maintenance_gate.drain_started_event,
+                    )
+                    if not woke_cleanly:
+                        continue
+                    if deadline_mono - self._now_mono() > 0:
+                        hb_ok = await self._conditional_update_batch(
+                            db_factory,
+                            batch_id=batch_id,
+                            execution_token=execution_token,
+                            values={"heartbeat_at": self._now_wall()},
+                        )
+                        if not hb_ok:
+                            return
+
+                await self._batch_sync_hook(
+                    "after_sleep_before_lock", batch_id, cur_round + 1
+                )
+
+                # 7. CR-05 + CR-06 检查点 3：共享串行边界 + 正向 5 项核对 + CAS 条件更新同事务建下一轮
+                next_run_id, next_run_task = await self._trigger_batch_next_round(
+                    batch_id=batch_id,
+                    playbook_id=playbook_id,
+                    owner_user_id=owner_user_id,
+                    expected_round=cur_round + 1,
+                    execution_token=execution_token,
+                    start_maintenance_generation=start_maintenance_generation,
+                    db_factory=db_factory,
+                )
+                if next_run_id is None or next_run_task is None:
+                    return
+
+                cur_round += 1
+                cur_run_id = next_run_id
+                cur_run_task = next_run_task
+        except asyncio.CancelledError:
+            try:
+                await self._conditional_update_batch(
+                    db_factory,
+                    batch_id=batch_id,
+                    execution_token=execution_token,
+                    values={
+                        "status": PlaybookManualBatchStatus.CANCELLED,
+                        "next_round_at": None,
+                        "completed_at": self._now_wall(),
+                        "heartbeat_at": self._now_wall(),
+                        "stop_reason": "服务关停或批次驱动被取消",
+                    },
+                )
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            logger.exception(f"PlaybookManualBatch {batch_id} driver unexpected error: {exc}")
+            try:
+                await self._conditional_update_batch(
+                    db_factory,
+                    batch_id=batch_id,
+                    execution_token=execution_token,
+                    values={
+                        "status": PlaybookManualBatchStatus.FAILED,
+                        "next_round_at": None,
+                        "completed_at": self._now_wall(),
+                        "heartbeat_at": self._now_wall(),
+                        "stop_reason": f"手动循环驱动异常：{str(exc)[:500]}",
+                    },
+                )
+            except Exception:
+                pass
+        finally:
+            self._active_batch_tokens.discard(execution_token)
+            self._batch_stop_events.pop(batch_id, None)
+
+    async def _trigger_batch_next_round(
+        self,
+        *,
+        batch_id: int,
+        playbook_id: int,
+        owner_user_id: int,
+        expected_round: int,
+        execution_token: str,
+        start_maintenance_generation: int,
+        db_factory,
+    ) -> tuple[Optional[int], Optional[asyncio.Task]]:
+        """CR-05 & CR-06：与停止路径共用同剧本串行锁，正向核对 5 项条件并 CAS 同事务建新 Run。"""
+        admit_handle = await maintenance_gate.try_admit("playbook")
+        if (
+            admit_handle is None
+            or admit_handle.admitted_generation != start_maintenance_generation
+        ):
+            if admit_handle is not None:
+                await admit_handle.release()
+            await self._conditional_update_batch(
+                db_factory,
+                batch_id=batch_id,
+                execution_token=execution_token,
+                values={
+                    "status": PlaybookManualBatchStatus.CANCELLED,
+                    "next_round_at": None,
+                    "completed_at": self._now_wall(),
+                    "heartbeat_at": self._now_wall(),
+                    "stop_reason": "批次运行期间系统曾发起维护排空，已硬性终止后续轮次",
+                },
+            )
+            return None, None
+
+        handed_off = False
+        next_run_token = secrets.token_urlsafe(32)
+        next_run_id: Optional[int] = None
+
+        try:
+            async with self._get_playbook_trigger_lock(playbook_id):
+                now = self._now_wall()
+                async with db_factory() as db:
+                    pb_stmt = select(Playbook).where(
+                        Playbook.id == playbook_id,
+                        Playbook.owner_user_id == owner_user_id,
+                    )
+                    try:
+                        bind = db.get_bind()
+                        if bind is not None and bind.dialect.name != "sqlite":
+                            pb_stmt = pb_stmt.with_for_update()
+                    except Exception:
+                        pass
+                    pb = (await db.execute(pb_stmt)).scalar_one_or_none()
+
+                    batch = await db.get(PlaybookManualBatch, batch_id)
+                    # 正向核对 5 项条件（CR-05）：任一不符立即放弃，绝不建新 Run
+                    if (
+                        batch is None
+                        or batch.owner_user_id != owner_user_id
+                        or batch.playbook_id != playbook_id
+                        or batch.execution_token != execution_token
+                        or batch.status != PlaybookManualBatchStatus.WAITING_NEXT_ROUND
+                        or int(batch.current_round) != expected_round - 1
+                        or expected_round > int(batch.total_rounds)
+                    ):
+                        await db.rollback()
+                        return None, None
+
+                    # 锁内复核维护代次
+                    if (
+                        maintenance_gate.is_blocking()
+                        or maintenance_gate.generation != start_maintenance_generation
+                    ):
+                        await db.execute(
+                            update(PlaybookManualBatch)
+                            .where(
+                                PlaybookManualBatch.id == batch_id,
+                                PlaybookManualBatch.execution_token == execution_token,
+                                PlaybookManualBatch.status == PlaybookManualBatchStatus.WAITING_NEXT_ROUND,
+                            )
+                            .values(
+                                status=PlaybookManualBatchStatus.CANCELLED,
+                                next_round_at=None,
+                                completed_at=now,
+                                heartbeat_at=now,
+                                stop_reason="批次运行期间系统曾发起维护排空，已硬性终止后续轮次",
+                            )
+                        )
+                        await db.commit()
+                        return None, None
+
+                    if pb is None:
+                        await db.execute(
+                            update(PlaybookManualBatch)
+                            .where(
+                                PlaybookManualBatch.id == batch_id,
+                                PlaybookManualBatch.execution_token == execution_token,
+                                PlaybookManualBatch.status == PlaybookManualBatchStatus.WAITING_NEXT_ROUND,
+                            )
+                            .values(
+                                status=PlaybookManualBatchStatus.FAILED,
+                                next_round_at=None,
+                                completed_at=now,
+                                heartbeat_at=now,
+                                stop_reason="所属剧本已被删除，已终止后续轮次",
+                            )
+                        )
+                        await db.commit()
+                        return None, None
+
+                    # 核对同剧本无活跃 Run 与其他活跃 Batch
+                    other_run_id = (
+                        await db.execute(
+                            select(PlaybookRun.id)
+                            .where(
+                                PlaybookRun.playbook_id == playbook_id,
+                                PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
+                            )
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if other_run_id is not None:
+                        await db.execute(
+                            update(PlaybookManualBatch)
+                            .where(
+                                PlaybookManualBatch.id == batch_id,
+                                PlaybookManualBatch.execution_token == execution_token,
+                                PlaybookManualBatch.status == PlaybookManualBatchStatus.WAITING_NEXT_ROUND,
+                            )
+                            .values(
+                                status=PlaybookManualBatchStatus.FAILED,
+                                next_round_at=None,
+                                completed_at=now,
+                                heartbeat_at=now,
+                                stop_reason=f"第 {expected_round} 轮启动前检测到在途运行 #{other_run_id}，已停止循环",
+                            )
+                        )
+                        await db.commit()
+                        return None, None
+
+                    other_batch_id = (
+                        await db.execute(
+                            select(PlaybookManualBatch.id)
+                            .where(
+                                PlaybookManualBatch.playbook_id == playbook_id,
+                                PlaybookManualBatch.id != batch_id,
+                                PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES),
+                            )
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if other_batch_id is not None:
+                        await db.execute(
+                            update(PlaybookManualBatch)
+                            .where(
+                                PlaybookManualBatch.id == batch_id,
+                                PlaybookManualBatch.execution_token == execution_token,
+                                PlaybookManualBatch.status == PlaybookManualBatchStatus.WAITING_NEXT_ROUND,
+                            )
+                            .values(
+                                status=PlaybookManualBatchStatus.FAILED,
+                                next_round_at=None,
+                                completed_at=now,
+                                heartbeat_at=now,
+                                stop_reason=f"检测到同剧本存在其他活跃循环批次 #{other_batch_id}，已停止当前批次",
+                            )
+                        )
+                        await db.commit()
+                        return None, None
+
+                    # 每轮开始前重新校验配额、任务集合与三层限流预检
+                    override_vars = parse_json_dict(batch.override_vars_json)
+                    try:
+                        snapshot = await self._prepare_launch_snapshot(
+                            db,
+                            pb,
+                            owner_user_id,
+                            override_vars=override_vars,
+                            enforce_rate_limit_check=True,
+                            ignore_rate_limit_check=bool(batch.ignore_rate_limit_check),
+                            effective_source="manual",
+                            enforce_quota_check=True,
+                            effective_ignore_quota=bool(batch.ignore_quota_check),
+                            now=now,
+                        )
+                    except PlaybookQuotaExceededError as exc:
+                        await db.execute(
+                            update(PlaybookManualBatch)
+                            .where(
+                                PlaybookManualBatch.id == batch_id,
+                                PlaybookManualBatch.execution_token == execution_token,
+                                PlaybookManualBatch.status == PlaybookManualBatchStatus.WAITING_NEXT_ROUND,
+                            )
+                            .values(
+                                status=PlaybookManualBatchStatus.QUOTA_STOPPED,
+                                next_round_at=None,
+                                completed_at=now,
+                                heartbeat_at=now,
+                                stop_reason=(
+                                    f"第 {expected_round}/{batch.total_rounds} 轮启动前周期配额已耗尽：{exc}"
+                                ),
+                            )
+                        )
+                        await db.commit()
+                        return None, None
+                    except (
+                        PlaybookCapacityBlockedError,
+                        TaskSetSelectorError,
+                        PlaybookInvalidConfigError,
+                    ) as exc:
+                        await db.execute(
+                            update(PlaybookManualBatch)
+                            .where(
+                                PlaybookManualBatch.id == batch_id,
+                                PlaybookManualBatch.execution_token == execution_token,
+                                PlaybookManualBatch.status == PlaybookManualBatchStatus.WAITING_NEXT_ROUND,
+                            )
+                            .values(
+                                status=PlaybookManualBatchStatus.FAILED,
+                                next_round_at=None,
+                                completed_at=now,
+                                heartbeat_at=now,
+                                stop_reason=(
+                                    f"第 {expected_round}/{batch.total_rounds} 轮前置预检未通过：{exc}"
+                                ),
+                            )
+                        )
+                        await db.commit()
+                        return None, None
+
+                    # 原子 CAS 条件更新批次状态为 running（CR-05）
+                    cas_res = await db.execute(
+                        update(PlaybookManualBatch)
+                        .where(
+                            PlaybookManualBatch.id == batch_id,
+                            PlaybookManualBatch.owner_user_id == owner_user_id,
+                            PlaybookManualBatch.playbook_id == playbook_id,
+                            PlaybookManualBatch.execution_token == execution_token,
+                            PlaybookManualBatch.status == PlaybookManualBatchStatus.WAITING_NEXT_ROUND,
+                            PlaybookManualBatch.current_round == expected_round - 1,
+                        )
+                        .values(
+                            status=PlaybookManualBatchStatus.RUNNING,
+                            current_round=expected_round,
+                            executed_rounds=PlaybookManualBatch.executed_rounds + 1,
+                            next_round_at=None,
+                            heartbeat_at=now,
+                        )
+                    )
+                    if (cas_res.rowcount or 0) != 1:
+                        await db.rollback()
+                        return None, None
+
+                    next_run = PlaybookRun(
+                        playbook_id=pb.id,
+                        owner_user_id=owner_user_id,
+                        snapshot_json=json.dumps(snapshot, ensure_ascii=False),
+                        resolved_roles_json="{}",
+                        context_vars_json=json.dumps(snapshot["vars"], ensure_ascii=False),
+                        current_step_index=0,
+                        status=PlaybookRunStatus.PENDING,
+                        trigger_source="manual",
+                        ignore_quota_check=bool(batch.ignore_quota_check),
+                        manual_batch_id=batch_id,
+                        batch_round_index=expected_round,
+                        batch_total_rounds=int(batch.total_rounds),
+                        execution_token=next_run_token,
+                        heartbeat_at=now,
+                        started_at=now,
+                        created_at=now,
+                    )
+                    db.add(next_run)
+                    await db.flush()
+
+                    await db.execute(
+                        update(PlaybookManualBatch)
+                        .where(PlaybookManualBatch.id == batch_id)
+                        .values(current_run_id=next_run.id)
+                    )
+                    pb.last_run_at = now
+                    await self._batch_sync_hook(
+                        "inside_lock_before_commit", batch_id, expected_round
+                    )
+                    await db.commit()
+                    next_run_id = next_run.id
+
+            assert next_run_id is not None
+            cancel_event = asyncio.Event()
+            self._cancel_events[next_run_id] = cancel_event
+            next_run_task = asyncio.create_task(
+                self._execute_run(
+                    next_run_id,
+                    next_run_token,
+                    db_factory,
+                    cancel_event,
+                    admission_handle=admit_handle,
+                )
+            )
+            handed_off = True
+            self._running_tasks[next_run_id] = next_run_task
+            next_run_task.add_done_callback(
+                lambda _t, rid=next_run_id: self._running_tasks.pop(rid, None)
+            )
+            return next_run_id, next_run_task
+        finally:
+            if not handed_off:
+                await admit_handle.release()
+
+    async def cancel_manual_batch(
+        self,
+        batch_id: int,
+        owner_user_id: int,
+        db_factory,
+    ) -> tuple[bool, str, Optional[PlaybookManualBatch]]:
+        """
+        CR-05：与续轮共用同剧本串行锁，单事务内原子收敛批次与当前活跃 Run；
+        已处于终态的批次幂等返回，绝不覆写原终态（如 human_paused / completed / quota_stopped）。
+        """
+        async with db_factory() as db:
+            probe = (
+                await db.execute(
+                    select(PlaybookManualBatch).where(
+                        PlaybookManualBatch.id == batch_id,
+                        PlaybookManualBatch.owner_user_id == owner_user_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if probe is None:
+                return False, "手动循环批次不存在", None
+            playbook_id = probe.playbook_id
+
+        lock_cm = (
+            self._get_playbook_trigger_lock(playbook_id)
+            if playbook_id is not None
+            else nullcontext()
+        )
+        run_id_to_cancel: Optional[int] = None
+        lock_token_to_release: Optional[str] = None
+        already_terminal_status: Optional[str] = None
+
+        async with lock_cm:
+            async with db_factory() as db:
+                if playbook_id is not None:
+                    pb_stmt = select(Playbook).where(Playbook.id == playbook_id)
+                    try:
+                        bind = db.get_bind()
+                        if bind is not None and bind.dialect.name != "sqlite":
+                            pb_stmt = pb_stmt.with_for_update()
+                    except Exception:
+                        pass
+                    await db.execute(pb_stmt)
+
+                batch = (
+                    await db.execute(
+                        select(PlaybookManualBatch).where(
+                            PlaybookManualBatch.id == batch_id,
+                            PlaybookManualBatch.owner_user_id == owner_user_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if batch is None:
+                    return False, "手动循环批次不存在", None
+
+                if batch.status not in ACTIVE_MANUAL_BATCH_STATUSES:
+                    already_terminal_status = str(batch.status)
+                else:
+                    now = self._now_wall()
+                    batch.status = PlaybookManualBatchStatus.CANCELLED
+                    batch.completed_at = now
+                    batch.next_round_at = None
+                    batch.heartbeat_at = now
+                    batch.stop_reason = "管理员手动停止循环"
+
+                    if batch.current_run_id is not None:
+                        cur_run = await db.get(PlaybookRun, batch.current_run_id)
+                        if cur_run is not None and cur_run.status in ACTIVE_PLAYBOOK_RUN_STATUSES:
+                            cur_run.status = PlaybookRunStatus.CANCELLED
+                            cur_run.completed_at = now
+                            cur_run.error_message = "所属手动循环批次已由管理员停止"
+                            run_id_to_cancel = cur_run.id
+                            lock_token_to_release = cur_run.lock_token
+                    await db.commit()
+
+        if already_terminal_status is not None:
+            async with db_factory() as db:
+                fresh = await db.get(PlaybookManualBatch, batch_id)
+            return True, f"当前批次已处于终态（{already_terminal_status}）", fresh
+
+        batch_stop_evt = self._batch_stop_events.get(batch_id)
+        if batch_stop_evt is not None:
+            batch_stop_evt.set()
+        if run_id_to_cancel is not None:
+            run_cancel_evt = self._cancel_events.get(run_id_to_cancel)
+            if run_cancel_evt is not None:
+                run_cancel_evt.set()
+        if lock_token_to_release:
+            async with db_factory() as db:
+                await AccountLockService.release_locks_by_token(db, lock_token_to_release)
+
+        async with db_factory() as db:
+            fresh = await db.get(PlaybookManualBatch, batch_id)
+            return True, "手动循环批次已停止", fresh
+
     async def cancel_run(
         self,
         run_id: int,
         owner_user_id: int,
         db_factory,
     ) -> tuple[bool, str, Optional[PlaybookRun]]:
-        """紧急中止运行并立即按 lock_token 释放全员互斥锁。"""
-        lock_token_to_release: Optional[str] = None
+        """紧急中止运行并立即按 lock_token 释放全员互斥锁；若归属手动循环批次则同锁同事务同步终结批次（CR-05）。"""
         async with db_factory() as db:
-            res = await db.execute(
-                select(PlaybookRun).where(
-                    PlaybookRun.id == run_id,
-                    PlaybookRun.owner_user_id == owner_user_id,
+            probe = (
+                await db.execute(
+                    select(PlaybookRun).where(
+                        PlaybookRun.id == run_id,
+                        PlaybookRun.owner_user_id == owner_user_id,
+                    )
                 )
-            )
-            run = res.scalar_one_or_none()
-            if not run:
+            ).scalar_one_or_none()
+            if not probe:
                 return False, "剧本运行记录不存在", None
+            probe_playbook_id = probe.playbook_id
+            probe_batch_id = probe.manual_batch_id
 
-            if run.status not in ACTIVE_PLAYBOOK_RUN_STATUSES:
-                return False, f"当前运行已处于终态（{run.status}），无需中止", run
+        lock_cm = (
+            self._get_playbook_trigger_lock(probe_playbook_id)
+            if (probe_batch_id is not None and probe_playbook_id is not None)
+            else nullcontext()
+        )
+        lock_token_to_release: Optional[str] = None
+        batch_id_to_stop: Optional[int] = None
 
-            run.status = PlaybookRunStatus.CANCELLED
-            run.completed_at = datetime.now(timezone.utc)
-            run.error_message = "管理员手动中止运行"
-            lock_token_to_release = run.lock_token
-            await db.commit()
+        async with lock_cm:
+            async with db_factory() as db:
+                if probe_batch_id is not None and probe_playbook_id is not None:
+                    pb_stmt = select(Playbook).where(Playbook.id == probe_playbook_id)
+                    try:
+                        bind = db.get_bind()
+                        if bind is not None and bind.dialect.name != "sqlite":
+                            pb_stmt = pb_stmt.with_for_update()
+                    except Exception:
+                        pass
+                    await db.execute(pb_stmt)
+
+                res = await db.execute(
+                    select(PlaybookRun).where(
+                        PlaybookRun.id == run_id,
+                        PlaybookRun.owner_user_id == owner_user_id,
+                    )
+                )
+                run = res.scalar_one_or_none()
+                if not run:
+                    return False, "剧本运行记录不存在", None
+
+                if run.status not in ACTIVE_PLAYBOOK_RUN_STATUSES:
+                    return False, f"当前运行已处于终态（{run.status}），无需中止", run
+
+                now = self._now_wall()
+                run.status = PlaybookRunStatus.CANCELLED
+                run.completed_at = now
+                run.error_message = "管理员手动中止运行"
+                lock_token_to_release = run.lock_token
+
+                if run.manual_batch_id is not None:
+                    batch = await db.get(PlaybookManualBatch, run.manual_batch_id)
+                    if batch is not None and batch.status in ACTIVE_MANUAL_BATCH_STATUSES:
+                        batch.status = PlaybookManualBatchStatus.CANCELLED
+                        batch.completed_at = now
+                        batch.next_round_at = None
+                        batch.heartbeat_at = now
+                        batch.stop_reason = "管理员手动中止当前轮次，已同步终止后续循环"
+                        batch_id_to_stop = batch.id
+                await db.commit()
 
         cancel_event = self._cancel_events.get(run_id)
         if cancel_event is not None:
             cancel_event.set()
+        if batch_id_to_stop is not None:
+            b_evt = self._batch_stop_events.get(batch_id_to_stop)
+            if b_evt is not None:
+                b_evt.set()
 
         if lock_token_to_release:
             async with db_factory() as db:
@@ -950,6 +2139,7 @@ class PlaybookExecutor:
         db_factory,
         *,
         heartbeat_interval: Optional[float] = None,
+        manual_batch_id: Optional[int] = None,
     ) -> None:
         raw_interval = (
             heartbeat_interval
@@ -968,15 +2158,29 @@ class PlaybookExecutor:
             if not completed or stop_event.is_set() or abort_event.is_set():
                 return
             try:
+                now_hb = datetime.now(timezone.utc)
                 updated = await self._conditional_update_run(
                     db_factory,
                     run_id=run_id,
                     execution_token=execution_token,
-                    values={"heartbeat_at": datetime.now(timezone.utc)},
+                    values={"heartbeat_at": now_hb},
                 )
                 if not updated:
                     abort_event.set()
                     return
+
+                # CR-C02：活跃轮次运行期间同步刷新父手动批次心跳，防止长轮次跨租期被巡检误判超时
+                if manual_batch_id is not None:
+                    async with db_factory() as db:
+                        await db.execute(
+                            update(PlaybookManualBatch)
+                            .where(
+                                PlaybookManualBatch.id == manual_batch_id,
+                                PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES),
+                            )
+                            .values(heartbeat_at=now_hb)
+                        )
+                        await db.commit()
 
                 if exclusive_lock and lock_token:
                     async with db_factory() as db:
@@ -1085,6 +2289,7 @@ class PlaybookExecutor:
                 ):
                     return
                 owner_user_id = run.owner_user_id
+                run_manual_batch_id = run.manual_batch_id
                 snapshot = parse_json_dict(run.snapshot_json)
                 group_id = snapshot.get("group_id")
                 group = await db.get(Group, group_id) if group_id else None
@@ -1159,6 +2364,7 @@ class PlaybookExecutor:
                         snapshot.get("steps") or [],
                         vars_map=snapshot.get("vars") or {},
                         resolved_role_counts=actual_counts,
+                        output_template_warmup=snapshot.get("output_template_warmup"),
                         **rl_overrides,
                     )
                     if not cap.is_sufficient:
@@ -1261,6 +2467,7 @@ class PlaybookExecutor:
                         abort_event=abort_event,
                         db_factory=db_factory,
                         heartbeat_interval=run_heartbeat_interval,
+                        manual_batch_id=run_manual_batch_id,
                     )
                 )
 
@@ -1319,6 +2526,7 @@ class PlaybookExecutor:
                         abort_event=abort_event,
                         db_factory=db_factory,
                         heartbeat_interval=run_heartbeat_interval,
+                        manual_batch_id=run_manual_batch_id,
                     )
                 )
 
@@ -1360,6 +2568,8 @@ class PlaybookExecutor:
                 "account_groups": {},
                 "window_deadlines": {},
                 "executed_steps_count": 0,
+                "output_template_warmup": snapshot.get("output_template_warmup"),
+                "template_warmup_consumed_accounts": set(),
             }
             main_steps: list[dict[str, Any]] = list(snapshot.get("steps") or [])
             with bind_message_engine_db_factory(db_factory), bind_telethon_db_factory(db_factory):
@@ -1887,12 +3097,37 @@ class PlaybookExecutor:
                 )
                 await db.commit()
 
-        pre_send_cmd_tpl = step.get("pre_send_command")
-        has_pre_send = isinstance(pre_send_cmd_tpl, str) and bool(pre_send_cmd_tpl.strip())
-        pre_send_delay_seconds = (
+        step_pre_send_cmd_tpl = step.get("pre_send_command")
+        step_has_pre_send = isinstance(step_pre_send_cmd_tpl, str) and bool(
+            step_pre_send_cmd_tpl.strip()
+        )
+        step_pre_send_delay_seconds = (
             max(0.0, float(step["pre_send_delay_seconds"]))
             if step.get("pre_send_delay_seconds") is not None
             else DEFAULT_PRE_SEND_DELAY_SECONDS
+        )
+        tpl_warmup_cfg = (
+            run_state.get("output_template_warmup") if phase == "main" else None
+        )
+        tpl_warmup_cmd = (
+            str(tpl_warmup_cfg.get("pre_send_command") or "").strip()
+            if isinstance(tpl_warmup_cfg, dict)
+            else ""
+        )
+        tpl_warmup_delay = (
+            max(
+                0.0,
+                float(
+                    tpl_warmup_cfg.get("pre_send_delay_seconds")
+                    if tpl_warmup_cfg.get("pre_send_delay_seconds") is not None
+                    else DEFAULT_PRE_SEND_DELAY_SECONDS
+                ),
+            )
+            if tpl_warmup_cmd and isinstance(tpl_warmup_cfg, dict)
+            else 0.0
+        )
+        consumed_warmup_accounts: set[int] = run_state.setdefault(
+            "template_warmup_consumed_accounts", set()
         )
         raw_retry_kws = (
             [str(k).strip() for k in (wait_reply.get("retry_keywords") or []) if str(k).strip()]
@@ -2165,6 +3400,21 @@ class PlaybookExecutor:
             retry_attempts_used = 0
             retry_recheck_ids: set[int] = set()
             member_deadline_stop = False
+
+            # CR-03：步骤自带 pre_send_command 优先且保持原有执行次数；否则若挂载 before_first_send 模板，
+            # 仅在该账号本次运行首次实际发信前执行一次唤醒。
+            if step_has_pre_send:
+                has_pre_send = True
+                pre_send_cmd_tpl = step_pre_send_cmd_tpl
+                pre_send_delay_seconds = step_pre_send_delay_seconds
+            elif tpl_warmup_cmd and account_id not in consumed_warmup_accounts:
+                has_pre_send = True
+                pre_send_cmd_tpl = tpl_warmup_cmd
+                pre_send_delay_seconds = tpl_warmup_delay
+            else:
+                has_pre_send = False
+                pre_send_cmd_tpl = None
+                pre_send_delay_seconds = 0.0
 
             while True:
                 if cancel_event.is_set() or self._stop_event.is_set():
@@ -2574,6 +3824,8 @@ class PlaybookExecutor:
                         if run_state.get("p1_cursor_msg_id") is None:
                             run_state["p1_cursor_msg_id"] = pre_sent_msg_id
                         pre_send_done = True
+                        # CR-03：唤醒消息成功发出并拿到正整数 ID 后立即记为该账号已消费，防止同步骤重试/内层循环/后续步骤重复唤醒
+                        consumed_warmup_accounts.add(account.id)
 
                         # 前置间隔期间使用专用 P1 反挂机观察器，覆盖前置 1 引发的自证（CR-PLAN-01）
                         if pre_send_delay_seconds > 0:

@@ -134,11 +134,11 @@ export function WorkerAndPlaybookTab() {
 
       <Card
         loading={workerLoading && !workerData}
-        title="任务队列执行器（Worker）"
+        title="后台发送队列运行保护"
         extra={
           <Space size={6} wrap>
-            <Tag color="green">调度与重试项：即时热生效</Tag>
-            <Tag color="blue">租期/心跳/锁组：新任务立即生效，在途任务按原租期安全完成</Tag>
+            <Tag color="green">轮询与重试：保存即生效</Tag>
+            <Tag color="blue">超时与锁定参数：仅对新任务生效，运行中任务不受影响</Tag>
           </Space>
         }
       >
@@ -146,35 +146,35 @@ export function WorkerAndPlaybookTab() {
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
-          message="安全约束与在途保护说明"
-          description="为避免正常执行被误判僵死或失锁，系统强制要求「账号锁 TTL >= 心跳间隔 × 3」且「运行租期 >= 心跳间隔 × 3」。运行中调整租期或心跳时，在途任务按启动时快照继续执行并受最大租期上限保护，不会被缩租误杀。"
+          message="参数保护说明"
+          description="为了防止正在运行的任务被误判卡死，系统要求「账号锁定时长」和「单次任务最长运行保护」都不小于「心跳保活间隔 × 3」。修改时正在发送中的任务会按旧参数安全跑完。"
         />
 
         <Form form={workerForm} layout="vertical" onFinish={handleSubmitWorker}>
           <Divider orientation="left" plain>
-            在途敏感租期 / 心跳 / 锁组（新任务立即生效，在途任务按原租期安全完成）
+            心跳保活与超时保护（新任务立即生效）
           </Divider>
           <Space size="middle" wrap align="start">
             <Form.Item
               name="queue_heartbeat_interval_seconds"
-              label="心跳续租间隔（秒，5~600）"
+              label="心跳保活间隔（秒，5~600）"
               rules={[{ required: true, message: "请输入心跳间隔" }]}
             >
               <InputNumber min={5} max={600} precision={0} style={{ width: 210 }} />
             </Form.Item>
             <Form.Item
               name="queue_lock_ttl_seconds"
-              label="账号锁 TTL（秒，>= 心跳×3）"
+              label="账号锁定时长（秒，>= 心跳×3）"
               dependencies={["queue_heartbeat_interval_seconds"]}
               rules={[
-                { required: true, message: "请输入账号锁 TTL" },
+                { required: true, message: "请输入账号锁定时长" },
                 ({ getFieldValue }) => ({
                   validator(_, value) {
                     const hb = Number(getFieldValue("queue_heartbeat_interval_seconds") || 0);
                     if (value !== undefined && Number(value) >= hb * 3) {
                       return Promise.resolve();
                     }
-                    return Promise.reject(new Error(`必须 >= 心跳间隔的 3 倍（${hb * 3}s）`));
+                    return Promise.reject(new Error(`必须 >= 心跳间隔的 3 倍（${hb * 3}秒）`));
                   },
                 }),
               ]}
@@ -183,17 +183,17 @@ export function WorkerAndPlaybookTab() {
             </Form.Item>
             <Form.Item
               name="queue_running_lease_seconds"
-              label="任务运行租期（秒，>= 心跳×3）"
+              label="任务异常超时保护（秒，>= 心跳×3）"
               dependencies={["queue_heartbeat_interval_seconds"]}
               rules={[
-                { required: true, message: "请输入任务运行租期" },
+                { required: true, message: "请输入任务异常超时保护" },
                 ({ getFieldValue }) => ({
                   validator(_, value) {
                     const hb = Number(getFieldValue("queue_heartbeat_interval_seconds") || 0);
                     if (value !== undefined && Number(value) >= hb * 3) {
                       return Promise.resolve();
                     }
-                    return Promise.reject(new Error(`必须 >= 心跳间隔的 3 倍（${hb * 3}s）`));
+                    return Promise.reject(new Error(`必须 >= 心跳间隔的 3 倍（${hb * 3}秒）`));
                   },
                 }),
               ]}
@@ -203,40 +203,40 @@ export function WorkerAndPlaybookTab() {
           </Space>
 
           <Divider orientation="left" plain>
-            调度并发与重试策略（即时热生效）
+            并发与限流等待策略（保存即生效）
           </Divider>
           <Space size="middle" wrap align="start">
             <Form.Item
               name="queue_poll_interval_seconds"
-              label="队列轮询间隔（秒，0.2~60）"
+              label="队列检查间隔（秒，0.2~60）"
               rules={[{ required: true }]}
             >
               <InputNumber min={0.2} max={60} step={0.2} style={{ width: 210 }} />
             </Form.Item>
             <Form.Item
               name="queue_max_concurrency"
-              label="最大并发任务数（1~200）"
+              label="同时发送最大任务数（1~200）"
               rules={[{ required: true }]}
             >
               <InputNumber min={1} max={200} precision={0} style={{ width: 210 }} />
             </Form.Item>
             <Form.Item
               name="queue_shutdown_timeout_seconds"
-              label="停机排空超时（秒，1~600）"
+              label="关停时等待收尾时间（秒，1~600）"
               rules={[{ required: true }]}
             >
               <InputNumber min={1} max={600} step={1} style={{ width: 210 }} />
             </Form.Item>
             <Form.Item
               name="flood_wait_max_sleep_seconds"
-              label="FloodWait 自动等待上限（秒，0~3600）"
+              label="遇到官方限流最长等待（秒，0~3600）"
               rules={[{ required: true }]}
             >
               <InputNumber min={0} max={3600} precision={0} style={{ width: 210 }} />
             </Form.Item>
             <Form.Item
               name="rate_limit_max_deferrals"
-              label="限流最大顺延次数（0~100）"
+              label="限流顺延重试上限（次，0~100）"
               rules={[{ required: true }]}
             >
               <InputNumber min={0} max={100} precision={0} style={{ width: 210 }} />
@@ -272,11 +272,11 @@ export function WorkerAndPlaybookTab() {
 
       <Card
         loading={playbookLoading && !playbookData}
-        title="协同剧本引擎（Playbook Engine）"
+        title="协同剧本运行保护"
         extra={
           <Space size={6} wrap>
-            <Tag color="green">巡检 / 排空 / 正则超时：即时热生效</Tag>
-            <Tag color="blue">心跳与运行租期：新运行立即生效，在途运行按原租期安全完成</Tag>
+            <Tag color="green">巡检与等待参数：保存即生效</Tag>
+            <Tag color="blue">心跳与超时参数：新运行生效</Tag>
           </Space>
         }
       >
@@ -284,14 +284,14 @@ export function WorkerAndPlaybookTab() {
           <Space size="middle" wrap align="start">
             <Form.Item
               name="playbook_heartbeat_interval_seconds"
-              label="剧本心跳间隔（秒，5~600）"
+              label="剧本心跳保活间隔（秒，5~600）"
               rules={[{ required: true }]}
             >
               <InputNumber min={5} max={600} precision={0} style={{ width: 210 }} />
             </Form.Item>
             <Form.Item
               name="playbook_running_lease_seconds"
-              label="剧本运行租期（秒，>= 心跳×3）"
+              label="剧本异常超时保护（秒，>= 心跳×3）"
               dependencies={["playbook_heartbeat_interval_seconds"]}
               rules={[
                 { required: true },
@@ -301,7 +301,7 @@ export function WorkerAndPlaybookTab() {
                     if (value !== undefined && Number(value) >= hb * 3) {
                       return Promise.resolve();
                     }
-                    return Promise.reject(new Error(`必须 >= 剧本心跳间隔的 3 倍（${hb * 3}s）`));
+                    return Promise.reject(new Error(`必须 >= 剧本心跳间隔的 3 倍（${hb * 3}秒）`));
                   },
                 }),
               ]}
@@ -310,21 +310,21 @@ export function WorkerAndPlaybookTab() {
             </Form.Item>
             <Form.Item
               name="playbook_poll_interval_seconds"
-              label="自愈巡检基准间隔（秒，0.2~60）"
+              label="卡死自动恢复巡检间隔（秒，0.2~60）"
               rules={[{ required: true }]}
             >
               <InputNumber min={0.2} max={60} step={0.2} style={{ width: 210 }} />
             </Form.Item>
             <Form.Item
               name="playbook_drain_timeout_seconds"
-              label="独占排空等待超时（秒，1~600）"
+              label="开跑前等待其他任务结束时长（秒，1~600）"
               rules={[{ required: true }]}
             >
               <InputNumber min={1} max={600} step={1} style={{ width: 210 }} />
             </Form.Item>
             <Form.Item
               name="regex_test_timeout_seconds"
-              label="正则测试子进程超时（秒，0.2~30）"
+              label="回复匹配测试超时（秒，0.2~30）"
               rules={[{ required: true }]}
             >
               <InputNumber min={0.2} max={30} step={0.1} style={{ width: 210 }} />

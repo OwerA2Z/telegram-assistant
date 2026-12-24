@@ -11,29 +11,29 @@ export function SystemSettings() {
     <div>
       <PageHeader
         title="系统设置"
-        subtitle="统一管理系统时区、Telegram API、发送限流、执行器租期、日志策略与在线更新。"
+        subtitle="集中管理系统名称与时区、Telegram 接口配置、发送限流、运行保护、日志保留与在线更新。"
       />
       <Tabs
         defaultActiveKey="app-general"
         items={[
           {
             key: "app-general",
-            label: "基础与 Telegram API",
+            label: "基础与 Telegram 接入",
             children: <AppGeneralTab />,
           },
           {
             key: "rate-limit-queue",
-            label: "限流与队列",
+            label: "发送限流与排队",
             children: <RateLimitAndQueueTab />,
           },
           {
             key: "worker-playbook",
-            label: "执行器与剧本引擎",
+            label: "运行保护与剧本引擎",
             children: <WorkerAndPlaybookTab />,
           },
           {
             key: "logging",
-            label: "日志策略",
+            label: "运行日志设置",
             children: <LoggingTab />,
           },
           {

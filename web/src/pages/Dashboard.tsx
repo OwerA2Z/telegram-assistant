@@ -30,19 +30,8 @@ import { fetchTaskStats } from "../api/tasks";
 import { fetchLogs } from "../api/logs";
 import { fetchPlaybookStats, type PlaybookRun } from "../api/playbooks";
 import { PageHeader } from "../components/PageHeader";
+import { PLAYBOOK_RUN_STATUS_LABELS, getDisplayMeta } from "../utils/displayLabels";
 import { formatIsoInTimeZone } from "../utils/timezone";
-
-const RUN_STATUS_META: Record<string, { label: string; color: string }> = {
-  pending: { label: "排队中", color: "default" },
-  locking: { label: "申请锁", color: "processing" },
-  running: { label: "执行中", color: "processing" },
-  waiting: { label: "等待回复", color: "cyan" },
-  cleaning: { label: "清理中", color: "orange" },
-  completed: { label: "已完成", color: "green" },
-  failed: { label: "失败", color: "red" },
-  cancelled: { label: "已中止", color: "volcano" },
-  human_paused: { label: "人工暂停", color: "magenta" },
-};
 
 export function Dashboard() {
   const navigate = useNavigate();
@@ -52,8 +41,8 @@ export function Dashboard() {
     queryFn: () => fetchAccounts(0, 200),
   });
   const { data: groupsData, isLoading: loadingGrps } = useQuery({
-    queryKey: ["groups"],
-    queryFn: () => fetchGroups(0, 200),
+    queryKey: ["groups", "summary"],
+    queryFn: () => fetchGroups(0, 1),
   });
   const { data: taskStats, isLoading: loadingStats } = useQuery({
     queryKey: ["tasks", "stats"],
@@ -92,8 +81,8 @@ export function Dashboard() {
         title="运营总览"
         subtitle={
           <span>
-            实时聚合账号、定时任务与协同剧本运行态势
-            {playbookStats?.app_timezone ? `（系统时区：${playbookStats.app_timezone}）` : ""}
+            一眼查看账号在线情况、定时发送任务与协同剧本运行状态
+            {playbookStats?.app_timezone ? `（当前时区：${playbookStats.app_timezone}）` : ""}
           </span>
         }
         extra={
@@ -236,35 +225,39 @@ export function Dashboard() {
             pagination={false}
             dataSource={playbookStats.recent_runs}
             columns={[
-              { title: "Run", dataIndex: "id", width: 72, render: (v: number) => `#${v}` },
+              { title: "运行编号", dataIndex: "id", width: 88, render: (v: number) => `#${v}` },
               {
-                title: "剧本",
+                title: "剧本名称",
                 render: (_: unknown, r: PlaybookRun) => (
                   <Space size={6}>
                     <span style={{ fontWeight: 500 }}>{r.playbook_name || "-"}</span>
-                    {r.playbook_code && <Tag color="geekblue">{r.playbook_code}</Tag>}
+                    {r.batch_round_index && r.batch_total_rounds && (
+                      <Tag color="gold">
+                        第 {r.batch_round_index}/{r.batch_total_rounds} 轮
+                      </Tag>
+                    )}
                   </Space>
                 ),
               },
               {
-                title: "来源",
+                title: "触发方式",
                 dataIndex: "trigger_source",
-                width: 120,
+                width: 140,
                 render: (src: string, r: PlaybookRun) => (
                   <Space size={4}>
                     <Tag color={src === "scheduled" ? "blue" : "default"}>
-                      {src === "scheduled" ? "定时调度" : "手动执行"}
+                      {src === "scheduled" ? "定时自动" : "手动执行"}
                     </Tag>
-                    {r.ignore_quota_check && <Tag color="orange">强推</Tag>}
+                    {r.ignore_quota_check && <Tag color="orange">忽略配额</Tag>}
                   </Space>
                 ),
               },
               {
                 title: "状态",
                 dataIndex: "status",
-                width: 100,
+                width: 120,
                 render: (st: string) => {
-                  const meta = RUN_STATUS_META[st] ?? { label: st, color: "default" };
+                  const meta = getDisplayMeta(PLAYBOOK_RUN_STATUS_LABELS, st);
                   return <Tag color={meta.color}>{meta.label}</Tag>;
                 },
               },
@@ -335,7 +328,7 @@ export function Dashboard() {
           <Col xs={24} sm={12} lg={6}>
             <Card size="small" style={{ background: "#f8fafc", borderColor: "#e2e8f0" }}>
               <Statistic
-                title="手动任务（活跃/总数）"
+                title="单独任务（运行中/总数）"
                 value={`${taskStats?.manual_active ?? 0} / ${taskStats?.manual_total ?? 0}`}
                 prefix={<ClockCircleOutlined style={{ color: "#475569" }} />}
               />
@@ -344,7 +337,7 @@ export function Dashboard() {
           <Col xs={24} sm={12} lg={6}>
             <Card size="small" style={{ background: "#f8fafc", borderColor: "#e2e8f0" }}>
               <Statistic
-                title="集合派生任务（活跃/总数）"
+                title="集合托管任务（运行中/总数）"
                 value={`${taskStats?.managed_active ?? 0} / ${taskStats?.managed_total ?? 0}`}
                 prefix={<AppstoreOutlined style={{ color: "#475569" }} />}
               />

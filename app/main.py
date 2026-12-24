@@ -17,6 +17,7 @@ from app.api.auth import router as auth_router
 from app.api.command_sets import router as command_sets_router
 from app.api.groups import router as groups_router
 from app.api.logs import router as logs_router
+from app.api.output_templates import router as output_templates_router
 from app.api.playbooks import router as playbooks_router
 from app.api.system_settings import router as system_settings_router
 from app.api.system_updates import router as system_updates_router
@@ -295,6 +296,7 @@ app.include_router(accounts_router)
 app.include_router(groups_router)
 app.include_router(tasks_router)
 app.include_router(task_sets_router)
+app.include_router(output_templates_router)
 app.include_router(playbooks_router)
 app.include_router(command_sets_router)
 app.include_router(logs_router)

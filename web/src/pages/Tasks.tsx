@@ -23,7 +23,14 @@ import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs, { type Dayjs } from "dayjs";
 import { fetchAccounts, type Account } from "../api/accounts";
-import { fetchGroups, type Group } from "../api/groups";
+import { fetchAllGroups, type Group } from "../api/groups";
+import { GroupSelect } from "../components/GroupSelect";
+import {
+  SEND_STRATEGY_LABELS,
+  TASK_STATUS_LABELS,
+  TRIGGER_TYPE_LABELS,
+  getDisplayMeta,
+} from "../utils/displayLabels";
 import {
   batchDeleteTasks,
   createTask,
@@ -158,16 +165,17 @@ export function Tasks() {
   });
   const { data: accountsData } = useQuery({
     queryKey: ["accounts", "senders"],
-    queryFn: () => fetchAccounts(0, 100),
+    queryFn: () => fetchAccounts(0, 200),
   });
-  const { data: groupsData } = useQuery({
-    queryKey: ["groups", "targets"],
-    queryFn: () => fetchGroups(0, 100),
+  const { data: allGroupsData } = useQuery({
+    queryKey: ["groups", "all"],
+    queryFn: fetchAllGroups,
+    staleTime: 30_000,
   });
 
   const allAccounts: Account[] = accountsData?.items ?? [];
   const activeAccounts = allAccounts.filter((account: Account) => account.status === "active");
-  const groups = (groupsData?.items ?? []).filter((group: Group) => group.is_active);
+  const allGroupsList: Group[] = allGroupsData ?? [];
   const allTagOptions = Array.from(
     new Set(allAccounts.flatMap((a) => a.tags ?? []))
   ).map((t) => ({ label: t, value: t }));
@@ -420,28 +428,21 @@ export function Tasks() {
     setOpen(true);
   };
 
-  const statusColor: Record<string, string> = {
-    active: "green",
-    paused: "orange",
-    completed: "blue",
-    failed: "red",
-  };
-
   const accountNameMap = new Map(
     allAccounts.map((account: Account) => [
       account.id,
-      account.name || account.phone || `账号 ${account.id}`,
+      account.name || account.phone || `账号 #${account.id}`,
     ])
   );
   const groupNameMap = new Map(
-    (groupsData?.items ?? []).map((group: Group) => [
+    allGroupsList.map((group: Group) => [
       group.id,
-      group.name || `群组 ${group.id}`,
+      group.is_active ? group.name : `${group.name}（已停用）`,
     ])
   );
 
   const columns = [
-    { title: "ID", dataIndex: "id", width: 60 },
+    { title: "编号", dataIndex: "id", width: 64 },
     {
       title: "来源",
       width: 150,
@@ -459,7 +460,7 @@ export function Tasks() {
         ),
     },
     {
-      title: "名称 / Code",
+      title: "任务名称",
       width: 190,
       render: (_: unknown, record: Task) => (
         <div>
@@ -501,36 +502,40 @@ export function Tasks() {
         value ? groupNameMap.get(value) ?? `群组 ${value}` : "-",
     },
     {
-      title: "周期 / 策略",
-      width: 140,
-      render: (_: unknown, record: Task) => (
-        <Space direction="vertical" size={2}>
-          <Space size={4}>
-            <Tag>{record.trigger_type}</Tag>
-            <Tag color="default">{record.send_strategy}</Tag>
+      title: "执行周期 / 发送方式",
+      width: 175,
+      render: (_: unknown, record: Task) => {
+        const trigMeta = getDisplayMeta(TRIGGER_TYPE_LABELS, record.trigger_type);
+        const stratMeta = getDisplayMeta(SEND_STRATEGY_LABELS, record.send_strategy);
+        return (
+          <Space direction="vertical" size={2}>
+            <Space size={4} wrap>
+              <Tag color={trigMeta.color}>{trigMeta.label}</Tag>
+              <Tag color={stratMeta.color}>{stratMeta.label}</Tag>
+            </Space>
+            {record.daily_window_start && record.daily_window_end && (
+              <span style={{ fontSize: 12, color: "#666" }}>
+                每日时段 {record.daily_window_start}~{record.daily_window_end}
+              </span>
+            )}
           </Space>
-          {record.daily_window_start && record.daily_window_end && (
-            <span style={{ fontSize: 12, color: "#666" }}>
-              窗口 {record.daily_window_start}~{record.daily_window_end}
-            </span>
-          )}
-        </Space>
-      ),
+        );
+      },
     },
     {
-      title: "错峰 / 互斥",
-      width: 170,
+      title: "错峰与防冲突",
+      width: 175,
       render: (_: unknown, record: Task) => (
         <Space direction="vertical" size={2}>
           <span style={{ fontSize: 12 }}>
-            错峰 {record.stagger_min_seconds}~{record.stagger_max_seconds}s
+            错峰 {record.stagger_min_seconds}~{record.stagger_max_seconds}秒
           </span>
           <Space size={4} wrap>
             <Tag color={record.conflict_policy === "block_when_busy" ? "purple" : "default"}>
-              {record.conflict_policy === "block_when_busy" ? "互斥避让" : "忽略锁"}
+              {record.conflict_policy === "block_when_busy" ? "忙时自动避让" : "忽略忙碌直发"}
             </Tag>
-            {record.skip_duplicate_enqueue && <Tag color="green">去重</Tag>}
-            {record.normalize_dot_prefix && <Tag color="gold">。→.</Tag>}
+            {record.skip_duplicate_enqueue && <Tag color="green">防重复</Tag>}
+            {record.normalize_dot_prefix && <Tag color="gold">。转.</Tag>}
           </Space>
         </Space>
       ),
@@ -550,8 +555,11 @@ export function Tasks() {
     {
       title: "状态",
       dataIndex: "status",
-      width: 85,
-      render: (value: string) => <Tag color={statusColor[value] ?? "default"}>{value}</Tag>,
+      width: 100,
+      render: (value: string) => {
+        const meta = getDisplayMeta(TASK_STATUS_LABELS, value);
+        return <Tag color={meta.color}>{meta.label}</Tag>;
+      },
     },
     {
       title: "操作",
@@ -612,7 +620,7 @@ export function Tasks() {
     <div>
       <PageHeader
         title="任务管理"
-        subtitle="支持单账号与按标签池多账号错峰调度、每日活跃窗口与防重复入队；任务集合派生任务默认隔离展示。"
+        subtitle="按固定间隔或每天定时自动给群组发消息，支持多账号错峰、每日活跃时段与防重复排队。"
       />
       <Space
         style={{ marginBottom: 16, width: "100%", justifyContent: "space-between" }}
@@ -846,21 +854,19 @@ export function Tasks() {
               rules={[{ required: true, message: "请选择目标群组" }]}
               style={{ flex: 2 }}
             >
-              <Select
-                placeholder="选择已配置群组"
-                options={groups.map((group: Group) => ({
-                  label: `${group.name}${group.can_send ? "" : "（待校验）"}`,
-                  value: group.id,
-                }))}
+              <GroupSelect
+                fallbackGroupName={
+                  editRecord?.group_id ? groupNameMap.get(editRecord.group_id) : undefined
+                }
               />
             </Form.Item>
-            <Form.Item name="send_strategy" label="多消息发送策略" style={{ flex: 1 }}>
+            <Form.Item name="send_strategy" label="多条消息发送方式" style={{ flex: 1 }}>
               <Select
                 options={[
-                  { label: "fixed（按序全发）", value: "fixed" },
-                  { label: "all（按序全发）", value: "all" },
-                  { label: "random（随机抽 1 条）", value: "random" },
-                  { label: "round_robin（按号轮换 1 条）", value: "round_robin" },
+                  { label: "固定发送首条", value: "fixed" },
+                  { label: "按顺序全部发送", value: "all" },
+                  { label: "随机选 1 条发送", value: "random" },
+                  { label: "按账号轮流发 1 条", value: "round_robin" },
                 ]}
               />
             </Form.Item>
@@ -873,9 +879,9 @@ export function Tasks() {
           >
             <Select
               options={[
-                { label: "Interval (间隔)", value: "interval" },
-                { label: "Cron (定时)", value: "cron" },
-                { label: "Date (一次性)", value: "date" },
+                { label: "固定间隔循环", value: "interval" },
+                { label: "每天定时（Cron）", value: "cron" },
+                { label: "指定时间单次执行", value: "date" },
               ]}
             />
           </Form.Item>
@@ -997,11 +1003,11 @@ export function Tasks() {
                       <Form.Item name="stagger_max_seconds" label="账号间最大错峰(秒)" style={{ flex: 1 }}>
                         <InputNumber min={0} max={3600} style={{ width: "100%" }} />
                       </Form.Item>
-                      <Form.Item name="conflict_policy" label="互斥锁冲突策略" style={{ flex: 1 }}>
+                      <Form.Item name="conflict_policy" label="账号忙碌处理方式" style={{ flex: 1 }}>
                         <Select
                           options={[
-                            { label: "block_when_busy（避让协同剧本）", value: "block_when_busy" },
-                            { label: "ignore_busy（忽略锁继续发）", value: "ignore_busy" },
+                            { label: "账号忙碌时自动避让协同剧本", value: "block_when_busy" },
+                            { label: "忽略占用直接发送", value: "ignore_busy" },
                           ]}
                         />
                       </Form.Item>

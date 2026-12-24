@@ -190,9 +190,9 @@ export function RateLimitAndQueueTab() {
         }
       >
         <div style={{ marginBottom: 12, color: "#666" }}>
-          统一控制日常定时任务、任务集合与协同剧本的滑动窗口发信限流（含剧本容量预检与运行期复核）。修改保存后
-          <Typography.Text strong>立即热生效</Typography.Text>，无需修改 <code>.env</code> 或重启容器。单层填写{" "}
-          <Typography.Text strong>0</Typography.Text> 表示该层不限制；多小号协同剧本推荐放开单群限流（填{" "}
+          统一控制定时任务、任务集合和协同剧本的发信频率上限，防止短时间发送过多触发官方限制。保存后
+          <Typography.Text strong>立即生效</Typography.Text>，无需重启服务。某一层填{" "}
+          <Typography.Text strong>0</Typography.Text> 表示该层不限制；多账号协同剧本建议放宽单群上限（填{" "}
           <code>0</code> 或 <code>&gt;= 40</code>），保留单账号（如 <code>10</code>）与全局（如 <code>40~60</code>）防风控保护。
         </div>
 
@@ -312,11 +312,11 @@ export function RateLimitAndQueueTab() {
 
       <Card
         loading={queueLoading && !queueData}
-        title="Telegram 任务队列等待间隔"
-        extra={<Tag color="green">即时热生效</Tag>}
+        title="同账号连续发送间隔"
+        extra={<Tag color="green">保存即生效</Tag>}
       >
         <div style={{ marginBottom: 16, color: "#666" }}>
-          前一个任务完成后，后一个同账号任务才会进入这个随机等待区间。等待时间保存在队列记录中，服务重启不会丢失。
+          同一个账号完成上一条任务后，会在这段时间内随机停顿一会儿再发下一条，模拟真实人工节奏。服务重启不会丢失排队进度。
         </div>
         <Form
           form={queueForm}

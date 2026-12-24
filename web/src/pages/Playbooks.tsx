@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   Alert,
@@ -16,6 +16,7 @@ import {
   Modal,
   Popconfirm,
   Progress,
+  Radio,
   Row,
   Segmented,
   Select,
@@ -33,6 +34,9 @@ import {
 import type { MenuProps } from "antd";
 import {
   ApartmentOutlined,
+  AppstoreAddOutlined,
+  ArrowDownOutlined,
+  ArrowUpOutlined,
   CalendarOutlined,
   ClockCircleOutlined,
   CodeOutlined,
@@ -54,9 +58,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import { extractApiErrorMessage, type ApiBusinessError } from "../api/client";
 import {
+  cancelManualBatch,
   cancelPlaybookRun,
   createPlaybook,
   deletePlaybook,
+  fetchManualBatches,
   fetchPlaybookRunDetail,
   fetchPlaybookRuns,
   fetchPlaybooks,
@@ -67,21 +73,36 @@ import {
   updatePlaybook,
   type Playbook,
   type PlaybookCapacityCheck,
+  type PlaybookManualBatch,
   type PlaybookQuotaStatus,
   type PlaybookRoleConfig,
   type PlaybookRun,
   type PlaybookStep,
+  type RunPlaybookNowOptions,
   type TestRegexResult,
 } from "../api/playbooks";
+import {
+  fetchOutputTemplates,
+  type OutputTemplate,
+  type OutputTemplateMountPoint,
+  type PlaybookOutputTemplateMount,
+} from "../api/outputTemplates";
 import {
   exportCommandSet,
   importCommandSet,
   type CommandSetImportResult,
 } from "../api/commandSets";
-import { fetchGroups, type Group } from "../api/groups";
 import { fetchAccounts, type Account } from "../api/accounts";
 import { fetchAllTaskSets, type TaskSetSummary } from "../api/taskSets";
+import { GroupSelect } from "../components/GroupSelect";
+import { OutputTemplateManagerModal } from "../components/OutputTemplateManagerModal";
 import { PageHeader } from "../components/PageHeader";
+import {
+  MANUAL_BATCH_STATUS_LABELS,
+  OUTPUT_TEMPLATE_MOUNT_LABELS,
+  OUTPUT_TEMPLATE_TYPE_LABELS,
+  getDisplayMeta,
+} from "../utils/displayLabels";
 import {
   PlaybookScheduleEditor,
   formatPlaybookScheduleSummary,
@@ -432,7 +453,7 @@ export function Playbooks() {
   const [cleanupJsonText, setCleanupJsonText] = useState("[]");
   const [cleanupLockedReason, setCleanupLockedReason] = useState<string | null>(null);
 
-  // 执行参数、周期配额与容量告警确认弹窗（D02 / D6=B / D7=A；无损保留类型并仅提交明确修改的参数）
+  // 执行参数、手动循环配置、周期配额与容量告警统一确认弹窗（D4 / D5 / D02）
   const [runModalRecord, setRunModalRecord] = useState<Playbook | null>(null);
   const [runModalVars, setRunModalVars] = useState<RunVarRowItem[]>([]);
   const [runModalCapacity, setRunModalCapacity] = useState<PlaybookCapacityCheck | null>(null);
@@ -441,6 +462,20 @@ export function Playbooks() {
   const [runModalQuotaStatus, setRunModalQuotaStatus] = useState<PlaybookQuotaStatus | null>(null);
   const [runModalQuotaMsg, setRunModalQuotaMsg] = useState<string | null>(null);
   const [forceIgnoreQuota, setForceIgnoreQuota] = useState(false);
+  const [runLoopCount, setRunLoopCount] = useState<number>(1);
+  const [runIntervalValue, setRunIntervalValue] = useState<number>(60);
+  const [runIntervalUnit, setRunIntervalUnit] = useState<"seconds" | "minutes">("seconds");
+  const [runContinueOnError, setRunContinueOnError] = useState<boolean>(false);
+
+  // 共用输出模板管理与剧本级挂载草稿（独立于主步骤流 steps_json，不破坏可视化无损编辑）
+  const [tplModalOpen, setTplModalOpen] = useState(false);
+  const [outputTemplateMounts, setOutputTemplateMounts] = useState<
+    PlaybookOutputTemplateMount[]
+  >([]);
+  const [selectedAddTplId, setSelectedAddTplId] = useState<number | undefined>(undefined);
+
+  // 轻量 1 秒倒计时节拍器（仅在有等待下一轮批次时启动）
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   // 正则测试器弹窗
   const [regexOpen, setRegexOpen] = useState(false);
@@ -462,7 +497,7 @@ export function Playbooks() {
     dryRun: boolean;
     requestSeq: number;
   } | null>(null);
-  // 弹窗会话版本、输入文本版本与请求序号，用于隔离迟到响应，避免覆盖新输入或新弹窗状态
+  // 弹窗会话版本、输入文本版本与请求序号，用于隔离迟到响应，避免覆盖新输入或新弹窗状态（CR-C06）
   const importSessionRef = useRef(0);
   const importInputRevisionRef = useRef(0);
   const importRequestSeqRef = useRef(0);
@@ -474,15 +509,20 @@ export function Playbooks() {
   const [filterPlaybookId, setFilterPlaybookId] = useState<number | undefined>(undefined);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
 
+  // CR-C05：包含 importOpen 在内的全部编辑/导入/执行/模板弹窗打开期间均暂停后台轮询
+  const anyModalOpen =
+    editOpen || Boolean(runModalRecord) || tplModalOpen || importOpen;
+
   const { data: playbooksData, isLoading } = useQuery({
     queryKey: ["playbooks"],
     queryFn: () => fetchPlaybooks(0, 200),
-    refetchInterval: editOpen || Boolean(runModalRecord) ? false : 15_000,
+    refetchInterval: anyModalOpen ? false : 3_000,
   });
 
-  const { data: groupsData } = useQuery({
-    queryKey: ["groups", "targets"],
-    queryFn: () => fetchGroups(0, 100),
+  const { data: outputTemplatesData } = useQuery({
+    queryKey: ["output-templates"],
+    queryFn: fetchOutputTemplates,
+    enabled: editOpen || tplModalOpen,
   });
 
   const { data: accountsData } = useQuery({
@@ -508,6 +548,13 @@ export function Playbooks() {
     refetchInterval: runsDrawerOpen ? 3000 : false,
   });
 
+  const { data: manualBatchesData, isLoading: manualBatchesLoading } = useQuery({
+    queryKey: ["playbook-manual-batches", filterPlaybookId],
+    queryFn: () => fetchManualBatches({ playbook_id: filterPlaybookId, limit: 20 }),
+    enabled: runsDrawerOpen,
+    refetchInterval: runsDrawerOpen ? 3000 : false,
+  });
+
   const { data: runDetail } = useQuery({
     queryKey: ["playbook-run-detail", selectedRunId],
     queryFn: () => fetchPlaybookRunDetail(selectedRunId!),
@@ -515,7 +562,38 @@ export function Playbooks() {
     refetchInterval: runsDrawerOpen && selectedRunId !== null ? 3000 : false,
   });
 
-  const groups: Group[] = groupsData?.items ?? [];
+  const allOutputTemplates: OutputTemplate[] = outputTemplatesData?.items ?? [];
+  const outputTemplateMap = useMemo(
+    () => new Map<number, OutputTemplate>(allOutputTemplates.map((t) => [t.id, t])),
+    [allOutputTemplates]
+  );
+
+  const hasWaitingBatch = useMemo(() => {
+    const inList = (playbooksData?.items ?? []).some(
+      (pb) => pb.active_manual_batch?.status === "waiting_next_round"
+    );
+    const inDrawer =
+      runsDrawerOpen &&
+      (manualBatchesData?.items ?? []).some((b) => b.status === "waiting_next_round");
+    return inList || inDrawer;
+  }, [playbooksData, manualBatchesData, runsDrawerOpen]);
+
+  useEffect(() => {
+    if (!hasWaitingBatch) return;
+    setNowTick(Date.now());
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasWaitingBatch]);
+
+  const formatCountdown = (nextRoundAt?: string | null): string => {
+    if (!nextRoundAt) return "";
+    const diffSec = Math.max(0, Math.ceil((dayjs(nextRoundAt).valueOf() - nowTick) / 1000));
+    if (diffSec < 60) return `${diffSec}秒后`;
+    const mins = Math.floor(diffSec / 60);
+    const secs = diffSec % 60;
+    return secs > 0 ? `${mins}分${secs}秒后` : `${mins}分钟后`;
+  };
+
   const allAccounts: Account[] = accountsData?.items ?? [];
   const allTaskSets: TaskSetSummary[] = taskSetsData ?? [];
   const taskSetMap = new Map<number, TaskSetSummary>(
@@ -564,14 +642,29 @@ export function Playbooks() {
       vars,
       ignoreRateLimitCheck,
       ignoreQuotaCheck,
+      loopOptions,
     }: {
       record: Playbook;
       vars?: Record<string, unknown>;
       ignoreRateLimitCheck?: boolean;
       ignoreQuotaCheck?: boolean;
-    }) => runPlaybookNow(record.id, vars, ignoreRateLimitCheck, ignoreQuotaCheck),
+      loopOptions?: RunPlaybookNowOptions;
+    }) =>
+      runPlaybookNow(
+        record.id,
+        vars,
+        ignoreRateLimitCheck,
+        ignoreQuotaCheck,
+        loopOptions
+      ),
     onSuccess: (res, variables) => {
-      message.success(`剧本已启动（Run #${res.run_id}）`);
+      if (res.batch_id) {
+        message.success(
+          `已启动手动循环执行（共 ${res.total_rounds} 轮，轮间间隔 ${res.interval_seconds} 秒，首轮运行 #${res.run_id}）`
+        );
+      } else {
+        message.success(`剧本已启动（运行 #${res.run_id}）`);
+      }
       setRunModalRecord(null);
       setRunModalBlockedMsg(null);
       setForceIgnoreRateLimit(false);
@@ -583,6 +676,7 @@ export function Playbooks() {
       setRunsDrawerOpen(true);
       qc.invalidateQueries({ queryKey: ["playbooks"] });
       qc.invalidateQueries({ queryKey: ["playbook-runs"] });
+      qc.invalidateQueries({ queryKey: ["playbook-manual-batches"] });
     },
     onError: (err: ApiBusinessError, variables) => {
       const respData = err.responseData as
@@ -593,16 +687,18 @@ export function Playbooks() {
             quota_status?: PlaybookQuotaStatus;
             already_running?: boolean;
             active_run_id?: number;
+            active_batch_id?: number;
           }
         | undefined;
       if (respData?.already_running) {
-        message.warning(err.message || "该剧本当前已有正在执行的实例");
+        message.warning(err.message || "该剧本当前已有正在执行的实例或循环批次");
+        setFilterPlaybookId(variables.record.id);
         if (respData.active_run_id) {
-          setFilterPlaybookId(variables.record.id);
           setSelectedRunId(respData.active_run_id);
-          setRunsDrawerOpen(true);
         }
+        setRunsDrawerOpen(true);
         qc.invalidateQueries({ queryKey: ["playbooks"] });
+        qc.invalidateQueries({ queryKey: ["playbook-manual-batches"] });
         return;
       }
       if (respData?.quota_blocked) {
@@ -651,11 +747,25 @@ export function Playbooks() {
     mutationFn: (runId: number) => cancelPlaybookRun(runId),
     onSuccess: (res) => {
       message.success(res.message || "运行已中止并解锁");
+      qc.invalidateQueries({ queryKey: ["playbooks"] });
       qc.invalidateQueries({ queryKey: ["playbook-runs"] });
+      qc.invalidateQueries({ queryKey: ["playbook-manual-batches"] });
       qc.invalidateQueries({ queryKey: ["playbook-run-detail"] });
       qc.invalidateQueries({ queryKey: ["accounts"] });
     },
     onError: (err: Error) => message.error(err.message || "中止运行失败"),
+  });
+
+  const cancelBatchMut = useMutation({
+    mutationFn: (batchId: number) => cancelManualBatch(batchId),
+    onSuccess: (res) => {
+      message.success(res.message || "手动循环批次已停止");
+      qc.invalidateQueries({ queryKey: ["playbooks"] });
+      qc.invalidateQueries({ queryKey: ["playbook-runs"] });
+      qc.invalidateQueries({ queryKey: ["playbook-manual-batches"] });
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+    },
+    onError: (err: Error) => message.error(err.message || "停止循环批次失败"),
   });
 
   const regexMut = useMutation({
@@ -815,6 +925,8 @@ export function Playbooks() {
     setCleanupValue([]);
     setCleanupJsonText("[]");
     setCleanupLockedReason(null);
+    setOutputTemplateMounts([]);
+    setSelectedAddTplId(undefined);
 
     setEditOpen(true);
   };
@@ -899,6 +1011,15 @@ export function Playbooks() {
       setCleanupMode("json");
       setCleanupLockedReason(cleanupLossless.reason ?? "包含高级配置，已锁定高级 JSON 模式");
     }
+
+    setOutputTemplateMounts(
+      (record.output_template_mounts ?? []).map((m) => ({
+        template_id: m.template_id,
+        mount_point: m.mount_point,
+        enabled: m.enabled,
+      }))
+    );
+    setSelectedAddTplId(undefined);
 
     setEditOpen(true);
   };
@@ -1071,6 +1192,7 @@ export function Playbooks() {
         roles,
         steps,
         on_failure_steps,
+        output_template_mounts: outputTemplateMounts,
       };
 
       if (editRecord) {
@@ -1084,70 +1206,46 @@ export function Playbooks() {
   };
 
   const handleClickExecute = (record: Playbook) => {
-    if (record.active_run_id) {
-      message.warning(`该剧本当前已有运行中实例 #${record.active_run_id}，已为您打开运行时间线`);
+    if (record.active_run_id || record.active_manual_batch) {
+      const hint = record.active_manual_batch
+        ? `该剧本当前有进行中的手动循环（第 ${record.active_manual_batch.current_round}/${record.active_manual_batch.total_rounds} 轮），已为您打开运行记录`
+        : `该剧本当前已有运行中实例 #${record.active_run_id}，已为您打开运行记录`;
+      message.warning(hint);
       setFilterPlaybookId(record.id);
-      setSelectedRunId(record.active_run_id);
+      setSelectedRunId(record.active_run_id ?? record.active_manual_batch?.current_run_id ?? null);
       setRunsDrawerOpen(true);
       return;
     }
 
-    const hasVars = record.vars && Object.keys(record.vars).length > 0;
     const capInsufficient = record.capacity_check && !record.capacity_check.is_sufficient;
     const staticUnknownOnly = isStaticUnknownOnlyTaskSet(record, record.capacity_check);
     const quotaExhausted = Boolean(record.quota_status?.is_exhausted);
 
-    if (quotaExhausted) {
-      const qs = record.quota_status!;
+    // D4：点击「执行」统一打开执行弹窗（默认循环 1 次，次数 > 1 时展开轮间间隔与失败策略）
+    setRunModalRecord(record);
+    setRunModalVars(varsObjectToRunRows(record.vars ?? {}));
+    setRunModalCapacity(record.capacity_check ?? null);
+    setRunModalBlockedMsg(
+      capInsufficient && !staticUnknownOnly
+        ? (record.capacity_check?.warning ?? "限流容量不足")
+        : null
+    );
+    setForceIgnoreRateLimit(false);
+    setRunModalQuotaStatus(record.quota_status ?? null);
+    if (quotaExhausted && record.quota_status) {
+      const qs = record.quota_status;
       const periodText = qs.quota_period === "daily" ? "今日" : "本周";
-      setRunModalRecord(record);
-      setRunModalVars(varsObjectToRunRows(record.vars ?? {}));
-      setRunModalCapacity(record.capacity_check ?? null);
-      setRunModalBlockedMsg(
-        capInsufficient && !staticUnknownOnly
-          ? (record.capacity_check?.warning ?? "限流容量不足")
-          : null
-      );
-      setForceIgnoreRateLimit(false);
-      setRunModalQuotaStatus(qs);
       setRunModalQuotaMsg(
         `该剧本${periodText}已执行 ${qs.used_count}/${qs.quota_max_runs} 次，已达到周期配额上限。`
       );
-      setForceIgnoreQuota(false);
-      return;
-    }
-
-    // CR-01：仅含任务集合且静态人数未知（非已知超限）时，无变量直接首发正常请求交后端实查；有变量弹中性参数窗不预勾选强制放行
-    if (staticUnknownOnly) {
-      if (hasVars) {
-        setRunModalRecord(record);
-        setRunModalVars(varsObjectToRunRows(record.vars ?? {}));
-        setRunModalCapacity(record.capacity_check ?? null);
-        setRunModalBlockedMsg(null);
-        setForceIgnoreRateLimit(false);
-        setRunModalQuotaStatus(record.quota_status ?? null);
-        setRunModalQuotaMsg(null);
-        setForceIgnoreQuota(false);
-        return;
-      }
-      runNowMut.mutate({ record });
-      return;
-    }
-
-    if (hasVars || capInsufficient) {
-      setRunModalRecord(record);
-      setRunModalVars(varsObjectToRunRows(record.vars ?? {}));
-      setRunModalCapacity(record.capacity_check ?? null);
-      setRunModalBlockedMsg(
-        capInsufficient ? (record.capacity_check?.warning ?? "限流容量不足") : null
-      );
-      setForceIgnoreRateLimit(false);
-      setRunModalQuotaStatus(record.quota_status ?? null);
+    } else {
       setRunModalQuotaMsg(null);
-      setForceIgnoreQuota(false);
-      return;
     }
-    runNowMut.mutate({ record });
+    setForceIgnoreQuota(false);
+    setRunLoopCount(1);
+    setRunIntervalValue(60);
+    setRunIntervalUnit("seconds");
+    setRunContinueOnError(false);
   };
 
   const handleConfirmRunModal = () => {
@@ -1164,9 +1262,32 @@ export function Playbooks() {
       return;
     }
     if (needForceRateLimit && !forceIgnoreRateLimit) {
-      message.warning("请先勾选确认强制放行限流预检，或前往「系统设置 → 限流与队列」调整限流阈值后重试");
+      message.warning("请先勾选确认强制放行限流预检，或前往「系统设置 → 发送限流与排队」调整限流阈值后重试");
       return;
     }
+
+    const normalizedLoopCount = Math.trunc(Number(runLoopCount || 1));
+    if (!Number.isInteger(normalizedLoopCount) || normalizedLoopCount < 1 || normalizedLoopCount > 50) {
+      message.error("循环次数必须为 1 ~ 50 之间的整数");
+      return;
+    }
+    let loopOptions: RunPlaybookNowOptions | undefined;
+    if (normalizedLoopCount > 1) {
+      const rawSecs =
+        runIntervalUnit === "minutes"
+          ? Math.round(Number(runIntervalValue || 0) * 60)
+          : Math.round(Number(runIntervalValue || 0));
+      if (!Number.isInteger(rawSecs) || rawSecs < 5 || rawSecs > 86400) {
+        message.error("轮间间隔必须在 5 秒 ~ 24 小时（86400 秒）之间");
+        return;
+      }
+      loopOptions = {
+        loop_count: normalizedLoopCount,
+        interval_seconds: rawSecs,
+        continue_on_error: runContinueOnError,
+      };
+    }
+
     let overrideVars: Record<string, unknown> | undefined;
     try {
       overrideVars = buildDirtyRunVarsOverride(runModalVars);
@@ -1179,6 +1300,7 @@ export function Playbooks() {
       vars: overrideVars,
       ignoreRateLimitCheck: needForceRateLimit ? forceIgnoreRateLimit : false,
       ignoreQuotaCheck: needForceQuota ? forceIgnoreQuota : false,
+      loopOptions,
     });
   };
 
@@ -1412,30 +1534,54 @@ export function Playbooks() {
 
   const columns = [
     {
-      title: "剧本名称 / Code",
-      width: 195,
-      render: (_: unknown, record: Playbook) => (
-        <div>
-          <Space size={6} align="center" wrap>
-            <span style={{ fontWeight: 600, color: "#0f172a" }}>{record.name}</span>
-            {record.active_run_id && (
-              <Badge status="processing" text={<span style={{ fontSize: 12, color: "#2563eb" }}>运行中</span>} />
+      title: "剧本名称",
+      width: 215,
+      render: (_: unknown, record: Playbook) => {
+        const batch = record.active_manual_batch;
+        const batchMeta = batch
+          ? getDisplayMeta(MANUAL_BATCH_STATUS_LABELS, batch.status)
+          : null;
+        return (
+          <div>
+            <Space size={6} align="center" wrap>
+              <span style={{ fontWeight: 600, color: "#0f172a" }}>{record.name}</span>
+              {record.active_run_id && !batch && (
+                <Badge
+                  status="processing"
+                  text={<span style={{ fontSize: 12, color: "#2563eb" }}>运行中</span>}
+                />
+              )}
+            </Space>
+            <div style={{ marginTop: 4 }}>
+              <Tag color="geekblue" style={{ marginInlineEnd: 4 }}>
+                {record.code}
+              </Tag>
+              <Tag color={record.is_active ? "green" : "default"}>
+                {record.is_active ? "已启用" : "已暂停"}
+              </Tag>
+              {record.output_template_mounts && record.output_template_mounts.length > 0 && (
+                <Tag color="gold">
+                  已挂 {record.output_template_mounts.filter((m) => m.enabled).length} 模板
+                </Tag>
+              )}
+            </div>
+            {batch && batchMeta && (
+              <div style={{ marginTop: 4 }}>
+                <Tag color={batchMeta.color} style={{ marginInlineEnd: 4 }}>
+                  循环 {batch.current_round}/{batch.total_rounds} 轮 · {batchMeta.label}
+                  {batch.status === "waiting_next_round" && batch.next_round_at
+                    ? `（${formatCountdown(batch.next_round_at)}）`
+                    : ""}
+                </Tag>
+              </div>
             )}
-          </Space>
-          <div style={{ marginTop: 4 }}>
-            <Tag color="geekblue" style={{ marginInlineEnd: 4 }}>
-              {record.code}
-            </Tag>
-            <Tag color={record.is_active ? "green" : "default"}>
-              {record.is_active ? "启用" : "暂停"}
-            </Tag>
           </div>
-        </div>
-      ),
+        );
+      },
     },
     {
-      title: "目标群 / Bot",
-      width: 125,
+      title: "目标群组 / 机器人",
+      width: 135,
       render: (_: unknown, record: Playbook) => (
         <div>
           <div style={{ color: "#1e293b", fontWeight: 500 }}>
@@ -1683,27 +1829,44 @@ export function Playbooks() {
         ];
 
         return (
-          <Space size={6}>
-            <Tooltip
-              title={
-                record.active_run_id
-                  ? `运行中（Run #${record.active_run_id}），点击查看时间线`
-                  : record.quota_status?.is_exhausted
-                  ? "本周期配额已满，点击可查看配额或强制执行"
-                  : "立即触发执行"
-              }
-            >
-              <Button
-                size="small"
-                type="primary"
-                ghost={Boolean(record.active_run_id || record.quota_status?.is_exhausted)}
-                icon={<PlayCircleOutlined />}
-                loading={runNowMut.isPending}
-                onClick={() => handleClickExecute(record)}
+          <Space size={6} wrap>
+            {record.active_manual_batch ? (
+              <Popconfirm
+                title={`确认立即停止循环（当前第 ${record.active_manual_batch.current_round}/${record.active_manual_batch.total_rounds} 轮）？`}
+                description="将立即终止后续轮次；若本轮正在执行，也会同步中止并释放账号锁。"
+                onConfirm={() => cancelBatchMut.mutate(record.active_manual_batch!.id)}
               >
-                {record.active_run_id ? "查看" : "执行"}
-              </Button>
-            </Tooltip>
+                <Button
+                  size="small"
+                  danger
+                  icon={<StopOutlined />}
+                  loading={cancelBatchMut.isPending}
+                >
+                  停止循环
+                </Button>
+              </Popconfirm>
+            ) : (
+              <Tooltip
+                title={
+                  record.active_run_id
+                    ? `运行中（运行 #${record.active_run_id}），点击查看详情`
+                    : record.quota_status?.is_exhausted
+                    ? "本周期配额已满，点击可查看配额或强制执行"
+                    : "单次或循环执行该剧本"
+                }
+              >
+                <Button
+                  size="small"
+                  type="primary"
+                  ghost={Boolean(record.active_run_id || record.quota_status?.is_exhausted)}
+                  icon={<PlayCircleOutlined />}
+                  loading={runNowMut.isPending}
+                  onClick={() => handleClickExecute(record)}
+                >
+                  {record.active_run_id ? "查看" : "执行"}
+                </Button>
+              </Tooltip>
+            )}
             <Button
               size="small"
               icon={<EditOutlined />}
@@ -1777,9 +1940,15 @@ export function Playbooks() {
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <PageHeader
         title="协同剧本"
-        subtitle={`支持可视化多角色编排、定时调度与按日/按周周期配额控制（系统时区：${defaultAppTimezone}）`}
+        subtitle={`支持多账号按步骤协同执行、共用输出模板挂载、单次/循环手动执行及定时配额管理（当前时区：${defaultAppTimezone}）`}
         extra={
           <>
+            <Button
+              icon={<AppstoreAddOutlined />}
+              onClick={() => setTplModalOpen(true)}
+            >
+              共用输出模板
+            </Button>
             <Dropdown menu={{ items: toolsMenuItems }} trigger={["click"]}>
               <Button icon={<ToolOutlined />}>工具箱</Button>
             </Dropdown>
@@ -1859,7 +2028,7 @@ export function Playbooks() {
             <Input
               allowClear
               prefix={<SearchOutlined style={{ color: "#94a3b8" }} />}
-              placeholder="搜索剧本名称、Code 或描述"
+              placeholder="搜索剧本名称、唯一标识或说明"
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
               style={{ width: 250 }}
@@ -1957,38 +2126,37 @@ export function Playbooks() {
                     </Form.Item>
                     <Space style={{ width: "100%" }} size="middle" align="start">
                       <Form.Item name="group_id" label="目标群组" style={{ flex: 1 }}>
-                        <Select
+                        <GroupSelect
                           allowClear
-                          placeholder="选择目标群"
-                          options={groups.map((g) => ({ label: g.name, value: g.id }))}
+                          fallbackGroupName={editRecord?.group_name}
                         />
                       </Form.Item>
-                      <Form.Item name="bot_identifier" label="目标 Bot (@username 或 ID)" style={{ flex: 1 }}>
+                      <Form.Item name="bot_identifier" label="目标机器人（@用户名或数字 ID）" style={{ flex: 1 }}>
                         <Input placeholder="@your_game_bot" />
                       </Form.Item>
                     </Space>
                     <Space size="large" wrap>
-                      <Form.Item name="exclusive_lock" label="启用账号互斥锁" valuePropName="checked">
+                      <Form.Item name="exclusive_lock" label="执行时锁定账号防冲突" valuePropName="checked">
                         <Switch />
                       </Form.Item>
-                      <Form.Item name="max_lock_ttl_seconds" label="锁最大 TTL(秒)">
+                      <Form.Item name="max_lock_ttl_seconds" label="最长锁定保护（秒）">
                         <InputNumber min={30} max={86400} />
                       </Form.Item>
                       <Form.Item
                         name="cancel_queued_conflict_tasks"
-                        label="加锁时取消冲突待发队列"
+                        label="执行时取消同账号冲突排队任务"
                         valuePropName="checked"
                       >
                         <Switch />
                       </Form.Item>
                       <Form.Item
                         name="normalize_dot_prefix"
-                        label="句号前缀规范化（。→.）"
+                        label="自动把开头中文句号转为英文点（。→.）"
                         valuePropName="checked"
                       >
                         <Switch />
                       </Form.Item>
-                      <Form.Item name="is_active" label="启用" valuePropName="checked">
+                      <Form.Item name="is_active" label="启用剧本" valuePropName="checked">
                         <Switch />
                       </Form.Item>
                     </Space>
@@ -2438,6 +2606,204 @@ export function Playbooks() {
                 children: renderDualModeStepsTab(false),
               },
               {
+                key: "output_templates",
+                label: `共用输出模板 (${outputTemplateMounts.length})`,
+                forceRender: true,
+                children: (
+                  <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                    <Alert
+                      type="info"
+                      showIcon
+                      message="共用输出模板会在每次运行展开时自动生效，不会改写「主步骤流」中的原始步骤，保持可视化步骤编辑器完全无损。若某步骤本身已配置步骤级前置唤醒，则优先使用步骤自带配置，不会重复发两次唤醒消息。"
+                    />
+                    <Space wrap>
+                      <Select
+                        style={{ width: 360 }}
+                        placeholder="选择要挂载的共用输出模板"
+                        value={selectedAddTplId}
+                        onChange={(v) => setSelectedAddTplId(v)}
+                        options={allOutputTemplates.map((t) => ({
+                          value: t.id,
+                          label: `${t.name}（${getDisplayMeta(OUTPUT_TEMPLATE_TYPE_LABELS, t.template_type).label}${t.is_active ? "" : " · 已停用"}）`,
+                        }))}
+                      />
+                      <Button
+                        type="primary"
+                        icon={<PlusOutlined />}
+                        disabled={!selectedAddTplId}
+                        onClick={() => {
+                          if (!selectedAddTplId) return;
+                          const tpl = outputTemplateMap.get(selectedAddTplId);
+                          if (!tpl) return;
+                          const mp = tpl.default_mount_point;
+                          const exists = outputTemplateMounts.some(
+                            (m) => m.template_id === tpl.id && m.mount_point === mp
+                          );
+                          if (exists) {
+                            message.warning("该模板已在同一挂载位置挂载，无需重复添加");
+                            return;
+                          }
+                          setOutputTemplateMounts((prev) => [
+                            ...prev,
+                            { template_id: tpl.id, mount_point: mp, enabled: true },
+                          ]);
+                          setSelectedAddTplId(undefined);
+                        }}
+                      >
+                        挂载到当前剧本
+                      </Button>
+                      <Button
+                        icon={<AppstoreAddOutlined />}
+                        onClick={() => setTplModalOpen(true)}
+                      >
+                        管理全部共用模板
+                      </Button>
+                    </Space>
+
+                    {outputTemplateMounts.length === 0 ? (
+                      <Card size="small">
+                        <Typography.Text type="secondary">
+                          暂未挂载共用输出模板。可从上方下拉选择内置的「长修行防吞消息唤醒」或自定义片段模板。
+                        </Typography.Text>
+                      </Card>
+                    ) : (
+                      <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                        {outputTemplateMounts.map((m, idx) => {
+                          const tpl = outputTemplateMap.get(m.template_id);
+                          const mpOptions: Array<{ value: OutputTemplateMountPoint; label: string }> =
+                            tpl?.template_type === "pre_send_warmup"
+                              ? [{ value: "before_first_send", label: "首条发信前" }]
+                              : [
+                                  { value: "before_steps", label: "主流程开始前" },
+                                  { value: "after_steps", label: "主流程结束后" },
+                                ];
+                          return (
+                            <Card key={`${m.template_id}-${m.mount_point}-${idx}`} size="small">
+                              <div
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  gap: 12,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <Space size={8} wrap>
+                                  <Tag color="blue">#{idx + 1}</Tag>
+                                  <Typography.Text strong>
+                                    {tpl ? tpl.name : `模板 #${m.template_id}`}
+                                  </Typography.Text>
+                                  {tpl && (
+                                    <Tag
+                                      color={
+                                        getDisplayMeta(
+                                          OUTPUT_TEMPLATE_TYPE_LABELS,
+                                          tpl.template_type
+                                        ).color
+                                      }
+                                    >
+                                      {
+                                        getDisplayMeta(
+                                          OUTPUT_TEMPLATE_TYPE_LABELS,
+                                          tpl.template_type
+                                        ).label
+                                      }
+                                    </Tag>
+                                  )}
+                                  {tpl && !tpl.is_active && <Tag color="warning">模板全局已停用</Tag>}
+                                </Space>
+                                <Space size={8} wrap>
+                                  <Select
+                                    size="small"
+                                    style={{ width: 145 }}
+                                    value={m.mount_point}
+                                    options={mpOptions}
+                                    onChange={(nextMp) =>
+                                      setOutputTemplateMounts((prev) =>
+                                        prev.map((item, i) =>
+                                          i === idx ? { ...item, mount_point: nextMp } : item
+                                        )
+                                      )
+                                    }
+                                  />
+                                  <Switch
+                                    size="small"
+                                    checked={m.enabled}
+                                    checkedChildren="启用"
+                                    unCheckedChildren="停用"
+                                    onChange={(checked) =>
+                                      setOutputTemplateMounts((prev) =>
+                                        prev.map((item, i) =>
+                                          i === idx ? { ...item, enabled: checked } : item
+                                        )
+                                      )
+                                    }
+                                  />
+                                  <Button
+                                    size="small"
+                                    icon={<ArrowUpOutlined />}
+                                    disabled={idx === 0}
+                                    onClick={() =>
+                                      setOutputTemplateMounts((prev) => {
+                                        const arr = [...prev];
+                                        [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+                                        return arr;
+                                      })
+                                    }
+                                  />
+                                  <Button
+                                    size="small"
+                                    icon={<ArrowDownOutlined />}
+                                    disabled={idx === outputTemplateMounts.length - 1}
+                                    onClick={() =>
+                                      setOutputTemplateMounts((prev) => {
+                                        const arr = [...prev];
+                                        [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
+                                        return arr;
+                                      })
+                                    }
+                                  />
+                                  <Button
+                                    size="small"
+                                    danger
+                                    icon={<DeleteOutlined />}
+                                    onClick={() =>
+                                      setOutputTemplateMounts((prev) =>
+                                        prev.filter((_, i) => i !== idx)
+                                      )
+                                    }
+                                  />
+                                </Space>
+                              </div>
+                              {tpl?.template_type === "pre_send_warmup" && (
+                                <Typography.Text
+                                  type="secondary"
+                                  style={{ fontSize: 12, display: "block", marginTop: 6 }}
+                                >
+                                  效果预览：每个账号发出首条正式指令前，先发送「
+                                  {tpl.config.pre_send_command}」并停顿{" "}
+                                  {tpl.config.pre_send_delay_seconds ?? 1.5} 秒
+                                </Typography.Text>
+                              )}
+                              {tpl?.template_type === "step_snippet" && (
+                                <Typography.Text
+                                  type="secondary"
+                                  style={{ fontSize: 12, display: "block", marginTop: 6 }}
+                                >
+                                  效果预览：在「
+                                  {getDisplayMeta(OUTPUT_TEMPLATE_MOUNT_LABELS, m.mount_point).label}
+                                  」自动插入 {tpl.config.steps?.length ?? 0} 条步骤
+                                </Typography.Text>
+                              )}
+                            </Card>
+                          );
+                        })}
+                      </Space>
+                    )}
+                  </Space>
+                ),
+              },
+              {
                 key: "cleanup",
                 label: "失败清理步骤",
                 forceRender: true,
@@ -2635,6 +3001,91 @@ export function Playbooks() {
             })}
           </Card>
         )}
+
+        <Card
+          size="small"
+          title="执行次数与循环间隔（单次 / 循环合一）"
+          style={{ marginBottom: 12 }}
+        >
+          <Space direction="vertical" size={10} style={{ width: "100%" }}>
+            <Space align="center" wrap size={12}>
+              <span>执行次数：</span>
+              <InputNumber
+                min={1}
+                max={50}
+                precision={0}
+                value={runLoopCount}
+                onChange={(v) => setRunLoopCount(Number(v ?? 1))}
+                style={{ width: 110 }}
+                addonAfter="次"
+              />
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                默认 1 次为普通单次执行；填 2~50 次将按轮次循环执行并在轮间自动释放账号锁
+              </Typography.Text>
+            </Space>
+
+            {runLoopCount > 1 && (
+              <>
+                <Space align="center" wrap size={12}>
+                  <span>轮间间隔：</span>
+                  <InputNumber
+                    min={runIntervalUnit === "minutes" ? 1 : 5}
+                    max={runIntervalUnit === "minutes" ? 1440 : 86400}
+                    precision={0}
+                    value={runIntervalValue}
+                    onChange={(v) => setRunIntervalValue(Number(v ?? 5))}
+                    style={{ width: 130 }}
+                  />
+                  <Radio.Group
+                    size="small"
+                    value={runIntervalUnit}
+                    optionType="button"
+                    onChange={(e) => {
+                      const nextUnit = e.target.value as "seconds" | "minutes";
+                      if (nextUnit === "minutes" && runIntervalUnit === "seconds") {
+                        setRunIntervalValue(Math.max(1, Math.round(runIntervalValue / 60)));
+                      } else if (nextUnit === "seconds" && runIntervalUnit === "minutes") {
+                        setRunIntervalValue(Math.max(5, runIntervalValue * 60));
+                      }
+                      setRunIntervalUnit(nextUnit);
+                    }}
+                    options={[
+                      { label: "秒", value: "seconds" },
+                      { label: "分钟", value: "minutes" },
+                    ]}
+                  />
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    支持 5 秒 ~ 24 小时，等待期间不占用账号锁
+                  </Typography.Text>
+                </Space>
+
+                <Space align="center" size={8}>
+                  <Switch
+                    size="small"
+                    checked={runContinueOnError}
+                    onChange={setRunContinueOnError}
+                  />
+                  <span style={{ fontSize: 13 }}>
+                    单轮普通失败后继续执行下一轮（遇反挂机验证暂停、手动停止或系统维护排空一律立即终止）
+                  </span>
+                </Space>
+
+                {runModalQuotaStatus &&
+                  runModalQuotaStatus.quota_period !== "none" &&
+                  runModalQuotaStatus.remaining_count != null &&
+                  !runModalQuotaStatus.is_exhausted &&
+                  runLoopCount > runModalQuotaStatus.remaining_count && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      message={`当前周期剩余配额仅 ${runModalQuotaStatus.remaining_count} 次，少于计划的 ${runLoopCount} 轮`}
+                      description="每轮开始前都会重新核对剩余配额；未勾选忽略配额时，跑完剩余配额后会自动停止后续轮次。"
+                    />
+                  )}
+              </>
+            )}
+          </Space>
+        </Card>
 
         <Space direction="vertical" size={8} style={{ width: "100%" }}>
           {needForceQuota && (
@@ -2887,15 +3338,24 @@ export function Playbooks() {
               pagination={false}
               dataSource={importPreview.items}
               columns={[
-                { title: "类型", dataIndex: "resource_type", width: 100 },
-                { title: "Code", dataIndex: "code", width: 180 },
+                {
+                  title: "资源类型",
+                  dataIndex: "resource_type",
+                  width: 110,
+                  render: (v: string) => (
+                    <Tag>{v === "playbook" ? "协同剧本" : v === "task" ? "定时任务" : v}</Tag>
+                  ),
+                },
+                { title: "唯一标识", dataIndex: "code", width: 180 },
                 { title: "名称", dataIndex: "name" },
                 {
-                  title: "动作",
+                  title: "变更动作",
                   dataIndex: "action",
                   width: 90,
                   render: (v: string) => (
-                    <Tag color={v === "create" ? "green" : "blue"}>{v}</Tag>
+                    <Tag color={v === "create" ? "green" : "blue"}>
+                      {v === "create" ? "新增" : v === "update" ? "更新" : v}
+                    </Tag>
                   ),
                 },
               ]}
@@ -2936,11 +3396,87 @@ export function Playbooks() {
 
       {/* 运行记录与步骤时间线抽屉 */}
       <Drawer
-        title="协同剧本运行记录与步骤时间线"
+        title="协同剧本运行记录与循环批次"
         open={runsDrawerOpen}
-        width={980}
+        width={1000}
         onClose={() => setRunsDrawerOpen(false)}
       >
+        {(manualBatchesData?.items?.length ?? 0) > 0 && (
+          <Card
+            size="small"
+            title="手动循环执行批次"
+            style={{ marginBottom: 14 }}
+          >
+            <Table<PlaybookManualBatch>
+              size="small"
+              rowKey="id"
+              loading={manualBatchesLoading}
+              dataSource={manualBatchesData?.items ?? []}
+              pagination={false}
+              columns={[
+                { title: "批次", dataIndex: "id", width: 70, render: (v: number) => `#${v}` },
+                { title: "剧本名称", dataIndex: "playbook_name", width: 160, ellipsis: true },
+                {
+                  title: "进度",
+                  width: 150,
+                  render: (_: unknown, b: PlaybookManualBatch) => (
+                    <span>
+                      第 {b.current_round}/{b.total_rounds} 轮（成 {b.completed_rounds} / 败{" "}
+                      {b.failed_rounds}）
+                    </span>
+                  ),
+                },
+                {
+                  title: "状态",
+                  dataIndex: "status",
+                  width: 180,
+                  render: (st: string, b: PlaybookManualBatch) => {
+                    const m = getDisplayMeta(MANUAL_BATCH_STATUS_LABELS, st);
+                    return (
+                      <Space size={4} wrap>
+                        <Tag color={m.color}>{m.label}</Tag>
+                        {st === "waiting_next_round" && b.next_round_at && (
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                            {formatCountdown(b.next_round_at)}
+                          </Typography.Text>
+                        )}
+                      </Space>
+                    );
+                  },
+                },
+                {
+                  title: "说明",
+                  dataIndex: "stop_reason",
+                  ellipsis: true,
+                  render: (v?: string | null) => v || "-",
+                },
+                {
+                  title: "操作",
+                  width: 105,
+                  render: (_: unknown, b: PlaybookManualBatch) =>
+                    ["running", "waiting_next_round"].includes(b.status) ? (
+                      <Popconfirm
+                        title="确认停止该手动循环批次？"
+                        onConfirm={() => cancelBatchMut.mutate(b.id)}
+                      >
+                        <Button
+                          size="small"
+                          danger
+                          icon={<StopOutlined />}
+                          loading={cancelBatchMut.isPending}
+                        >
+                          停止循环
+                        </Button>
+                      </Popconfirm>
+                    ) : (
+                      "-"
+                    ),
+                },
+              ]}
+            />
+          </Card>
+        )}
+
         <Table
           size="small"
           rowKey="id"
@@ -2948,18 +3484,32 @@ export function Playbooks() {
           dataSource={runsData?.items ?? []}
           pagination={false}
           columns={[
-            { title: "编号", dataIndex: "id", width: 72, render: (v: number) => `#${v}` },
-            { title: "剧本", dataIndex: "playbook_name", width: 170 },
+            { title: "运行编号", dataIndex: "id", width: 82, render: (v: number) => `#${v}` },
             {
-              title: "触发来源",
+              title: "剧本名称",
+              dataIndex: "playbook_name",
+              width: 190,
+              render: (name: string, r: PlaybookRun) => (
+                <Space size={4} wrap>
+                  <span>{name || "-"}</span>
+                  {r.batch_round_index && r.batch_total_rounds && (
+                    <Tag color="gold">
+                      第 {r.batch_round_index}/{r.batch_total_rounds} 轮
+                    </Tag>
+                  )}
+                </Space>
+              ),
+            },
+            {
+              title: "触发方式",
               dataIndex: "trigger_source",
               width: 120,
               render: (v: string, r: PlaybookRun) => (
                 <Space size={4} wrap>
                   <Tag color={v === "scheduled" ? "blue" : "default"}>
-                    {v === "scheduled" ? "定时调度" : "手动执行"}
+                    {v === "scheduled" ? "定时自动" : "手动执行"}
                   </Tag>
-                  {r.ignore_quota_check && <Tag color="orange">强推配额</Tag>}
+                  {r.ignore_quota_check && <Tag color="orange">忽略配额</Tag>}
                 </Space>
               ),
             },
@@ -3014,7 +3564,7 @@ export function Playbooks() {
           <Card
             size="small"
             style={{ marginTop: 16 }}
-            title={`Run #${runDetail.id} - ${runDetail.playbook_name || ""} 执行详情`}
+            title={`运行 #${runDetail.id} - ${runDetail.playbook_name || ""} 执行详情`}
             extra={
               <Space size={6}>
                 <Tag color={runDetail.trigger_source === "scheduled" ? "blue" : "default"}>
@@ -3120,6 +3670,11 @@ export function Playbooks() {
           </Card>
         )}
       </Drawer>
+
+      <OutputTemplateManagerModal
+        open={tplModalOpen}
+        onClose={() => setTplModalOpen(false)}
+      />
     </Space>
   );
 }

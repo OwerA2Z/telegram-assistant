@@ -68,6 +68,11 @@ class PlaybookRun(Base, TimestampMixin):
     ignore_quota_check: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    manual_batch_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("playbook_manual_batches.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    batch_round_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    batch_total_rounds: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     execution_token: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     lock_token: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     heartbeat_at: Mapped[Optional[datetime]] = mapped_column(

@@ -1,4 +1,5 @@
 import api from "./client";
+import type { PlaybookOutputTemplateMountOut } from "./outputTemplates";
 
 export interface PlaybookAccountSelector {
   mode: "explicit" | "by_tags" | "by_task_set";
@@ -167,6 +168,37 @@ export interface PlaybookQuotaStatus {
   timezone: string;
 }
 
+export interface PlaybookManualBatchSummary {
+  id: number;
+  status: string;
+  total_rounds: number;
+  executed_rounds: number;
+  completed_rounds: number;
+  failed_rounds: number;
+  current_round: number;
+  interval_seconds: number;
+  continue_on_error: boolean;
+  current_run_id?: number | null;
+  next_round_at?: string | null;
+  stop_reason?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface PlaybookManualBatch extends PlaybookManualBatchSummary {
+  playbook_id?: number | null;
+  playbook_name?: string | null;
+  playbook_code?: string | null;
+  ignore_rate_limit_check: boolean;
+  ignore_quota_check: boolean;
+  heartbeat_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface PlaybookManualBatchDetail extends PlaybookManualBatch {
+  runs: PlaybookRun[];
+}
+
 export interface Playbook {
   id: number;
   code: string;
@@ -186,6 +218,7 @@ export interface Playbook {
   quota_status?: PlaybookQuotaStatus | null;
   next_run_at?: string | null;
   active_run_id?: number | null;
+  active_manual_batch?: PlaybookManualBatchSummary | null;
   last_run_status?: string | null;
   last_schedule_status?: string | null;
   last_schedule_message?: string | null;
@@ -201,6 +234,7 @@ export interface Playbook {
   roles: Record<string, PlaybookRoleConfig>;
   steps: PlaybookStep[];
   on_failure_steps: PlaybookStep[];
+  output_template_mounts?: PlaybookOutputTemplateMountOut[];
   capacity_check?: PlaybookCapacityCheck | null;
   last_run_at?: string | null;
   created_at?: string | null;
@@ -237,6 +271,9 @@ export interface PlaybookRun {
   status: string;
   trigger_source: "manual" | "scheduled" | string;
   ignore_quota_check: boolean;
+  manual_batch_id?: number | null;
+  batch_round_index?: number | null;
+  batch_total_rounds?: number | null;
   current_step_index: number;
   resolved_roles: Record<string, number[]>;
   context_vars: Record<string, unknown>;
@@ -316,11 +353,28 @@ export async function fetchPlaybookStats() {
   return res.data.data as PlaybookStats;
 }
 
+export interface RunPlaybookNowOptions {
+  loop_count?: number;
+  interval_seconds?: number;
+  continue_on_error?: boolean;
+}
+
+export interface RunPlaybookNowResult {
+  run_id: number;
+  status: string;
+  batch_id?: number;
+  batch_status?: string;
+  total_rounds?: number;
+  current_round?: number;
+  interval_seconds?: number;
+}
+
 export async function runPlaybookNow(
   id: number,
   vars?: Record<string, unknown>,
   ignoreRateLimitCheck?: boolean,
-  ignoreQuotaCheck?: boolean
+  ignoreQuotaCheck?: boolean,
+  loopOptions?: RunPlaybookNowOptions
 ) {
   const payload: Record<string, unknown> = {};
   if (vars && Object.keys(vars).length > 0) {
@@ -332,8 +386,33 @@ export async function runPlaybookNow(
   if (ignoreQuotaCheck) {
     payload.ignore_quota_check = true;
   }
+  if (loopOptions?.loop_count && loopOptions.loop_count > 1) {
+    payload.loop_count = loopOptions.loop_count;
+    payload.interval_seconds = loopOptions.interval_seconds ?? 60;
+    payload.continue_on_error = Boolean(loopOptions.continue_on_error);
+  }
   const res = await api.post(`/api/playbooks/${id}/run-now`, payload);
-  return res.data.data as { run_id: number; status: string };
+  return res.data.data as RunPlaybookNowResult;
+}
+
+export async function fetchManualBatches(params: {
+  playbook_id?: number;
+  status?: string;
+  skip?: number;
+  limit?: number;
+} = {}) {
+  const res = await api.get("/api/playbooks/manual-batches", { params });
+  return res.data.data as { items: PlaybookManualBatch[]; total: number };
+}
+
+export async function fetchManualBatchDetail(batchId: number) {
+  const res = await api.get(`/api/playbooks/manual-batches/${batchId}`);
+  return res.data.data as PlaybookManualBatchDetail;
+}
+
+export async function cancelManualBatch(batchId: number) {
+  const res = await api.post(`/api/playbooks/manual-batches/${batchId}/cancel`);
+  return res.data as { success: boolean; message: string; data: PlaybookManualBatch };
 }
 
 export async function pausePlaybook(id: number) {

@@ -9,6 +9,7 @@ from app.services.maintenance_state import MaintenanceBlockedError
 from app.schemas.playbook import (
     PlaybookCreate,
     PlaybookListResponse,
+    PlaybookManualBatchListResponse,
     PlaybookRunListResponse,
     PlaybookRunNowRequest,
     PlaybookUpdate,
@@ -16,6 +17,8 @@ from app.schemas.playbook import (
     TestRegexResponse,
 )
 from app.services.group_service import GroupService
+from app.services.owner_lock import owner_write_guard
+from app.services.playbook_output_template_service import PlaybookOutputTemplateService
 from app.services.playbook_quota import batch_get_playbook_runtime_meta
 from app.services.playbook_service import PlaybookService
 from app.services.regex_matcher import test_regex_in_subprocess
@@ -25,6 +28,7 @@ from app.utils.response import error_response, success_response
 from app.workers.playbook_executor import (
     PlaybookAlreadyRunningError,
     PlaybookCapacityBlockedError,
+    PlaybookInvalidConfigError,
     PlaybookQuotaExceededError,
     playbook_executor,
 )
@@ -43,6 +47,9 @@ async def list_playbooks(
     total = await PlaybookService.count(db, current_user.id)
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, items)
+    tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
+        db, current_user.id, items
+    )
     tz = get_app_timezone()
     tz_label = str(getattr(tz, "key", None) or tz)
     return success_response(
@@ -52,6 +59,7 @@ async def list_playbooks(
                     pb,
                     rate_limit_overrides=rl_overrides,
                     runtime_meta=runtime_meta_map.get(pb.id),
+                    output_templates_map=tpl_map,
                 )
                 for pb in items
             ],
@@ -77,13 +85,15 @@ async def create_playbook(
         return error_response(f"剧本代码 '{body.code.strip()}' 已存在")
 
     try:
-        pb = await PlaybookService.create(
-            db,
-            owner_user_id=current_user.id,
-            sync_scheduler=False,
-            **body.model_dump(),
-        )
-        await db.commit()
+        # CR-04：与模板删除共享同 owner 串行保护至 commit，防止悬空挂载
+        async with owner_write_guard(db, current_user.id, scope="output_template_mounts"):
+            pb = await PlaybookService.create(
+                db,
+                owner_user_id=current_user.id,
+                sync_scheduler=False,
+                **body.model_dump(),
+            )
+            await db.commit()
     except ValueError as exc:
         await db.rollback()
         return error_response(str(exc))
@@ -96,11 +106,15 @@ async def create_playbook(
     target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
+    tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
+        db, current_user.id, [target_pb]
+    )
     return success_response(
         PlaybookService.build_playbook_out(
             target_pb,
             rate_limit_overrides=rl_overrides,
             runtime_meta=runtime_meta_map.get(target_pb.id),
+            output_templates_map=tpl_map,
         ).model_dump()
     )
 
@@ -182,14 +196,75 @@ async def get_playbook_run_detail(
 async def cancel_playbook_run(
     run_id: int,
     current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
 ):
     ok, msg, run = await playbook_executor.cancel_run(
-        run_id, current_user.id, async_session_factory
+        run_id, current_user.id, make_session_factory(db)
     )
     if not ok:
         return error_response(msg)
     return success_response(
         PlaybookService.build_run_out(run).model_dump() if run else {"run_id": run_id},
+        message=msg,
+    )
+
+
+@router.get("/manual-batches")
+async def list_manual_batches(
+    playbook_id: int | None = None,
+    status: str | None = None,
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    batches, total = await PlaybookService.list_manual_batches(
+        db,
+        current_user.id,
+        playbook_id=playbook_id,
+        status=status,
+        skip=skip,
+        limit=limit,
+    )
+    return success_response(
+        PlaybookManualBatchListResponse(
+            items=[PlaybookService.build_manual_batch_out(b) for b in batches],
+            total=total,
+        ).model_dump()
+    )
+
+
+@router.get("/manual-batches/{batch_id}")
+async def get_manual_batch_detail(
+    batch_id: int,
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    batch, runs = await PlaybookService.get_manual_batch_detail(
+        db, batch_id, current_user.id
+    )
+    if not batch:
+        return error_response("手动循环批次不存在")
+    return success_response(
+        PlaybookService.build_manual_batch_detail_out(batch, runs).model_dump()
+    )
+
+
+@router.post("/manual-batches/{batch_id}/cancel")
+async def cancel_manual_batch(
+    batch_id: int,
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    ok, msg, batch = await playbook_executor.cancel_manual_batch(
+        batch_id, current_user.id, make_session_factory(db)
+    )
+    if not ok:
+        return error_response(msg)
+    return success_response(
+        PlaybookService.build_manual_batch_out(batch).model_dump()
+        if batch
+        else {"batch_id": batch_id},
         message=msg,
     )
 
@@ -205,11 +280,15 @@ async def get_playbook(
         return error_response("Playbook not found")
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [pb])
+    tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
+        db, current_user.id, [pb]
+    )
     return success_response(
         PlaybookService.build_playbook_out(
             pb,
             rate_limit_overrides=rl_overrides,
             runtime_meta=runtime_meta_map.get(pb.id),
+            output_templates_map=tpl_map,
         ).model_dump()
     )
 
@@ -235,17 +314,19 @@ async def update_playbook(
             return error_response(f"剧本代码 '{updates['code']}' 已被占用")
 
     try:
-        pb = await PlaybookService.update(
-            db,
-            playbook_id,
-            current_user.id,
-            sync_scheduler=False,
-            **updates,
-        )
-        if not pb:
-            await db.rollback()
-            return error_response("Playbook not found")
-        await db.commit()
+        # CR-04：与模板删除共享同 owner 串行保护至 commit，防止悬空挂载
+        async with owner_write_guard(db, current_user.id, scope="output_template_mounts"):
+            pb = await PlaybookService.update(
+                db,
+                playbook_id,
+                current_user.id,
+                sync_scheduler=False,
+                **updates,
+            )
+            if not pb:
+                await db.rollback()
+                return error_response("Playbook not found")
+            await db.commit()
     except ValueError as exc:
         await db.rollback()
         return error_response(str(exc))
@@ -258,11 +339,15 @@ async def update_playbook(
     target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
+    tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
+        db, current_user.id, [target_pb]
+    )
     return success_response(
         PlaybookService.build_playbook_out(
             target_pb,
             rate_limit_overrides=rl_overrides,
             runtime_meta=runtime_meta_map.get(target_pb.id),
+            output_templates_map=tpl_map,
         ).model_dump()
     )
 
@@ -290,7 +375,42 @@ async def run_playbook_now(
     if not pb:
         return error_response("Playbook not found")
 
+    loop_count = int(body.loop_count) if body else 1
+    interval_seconds = int(body.interval_seconds) if body else 60
+    continue_on_error = bool(body.continue_on_error) if body else False
+
     try:
+        if loop_count > 1:
+            started = await playbook_executor.start_manual_batch(
+                playbook_id=pb.id,
+                owner_user_id=current_user.id,
+                db_factory=make_session_factory(db),
+                loop_count=loop_count,
+                interval_seconds=interval_seconds,
+                continue_on_error=continue_on_error,
+                override_vars=body.vars if body else None,
+                wait_completion=False,
+                enforce_quota_check=True,
+                ignore_quota_check=bool(body.ignore_quota_check) if body else False,
+                enforce_rate_limit_check=True,
+                ignore_rate_limit_check=bool(body.ignore_rate_limit_check) if body else False,
+            )
+            if not started:
+                return error_response("触发手动循环执行失败")
+            batch, run = started
+            return success_response(
+                {
+                    "run_id": run.id,
+                    "status": run.status,
+                    "batch_id": batch.id,
+                    "batch_status": batch.status,
+                    "total_rounds": batch.total_rounds,
+                    "current_round": batch.current_round,
+                    "interval_seconds": batch.interval_seconds,
+                },
+                message=f"已启动手动循环执行（共 {batch.total_rounds} 轮，轮间间隔 {batch.interval_seconds} 秒）",
+            )
+
         run = await playbook_executor.trigger_run(
             playbook_id=pb.id,
             owner_user_id=current_user.id,
@@ -304,13 +424,13 @@ async def run_playbook_now(
             ignore_rate_limit_check=bool(body.ignore_rate_limit_check) if body else False,
         )
     except PlaybookAlreadyRunningError as exc:
-        return error_response(
-            str(exc),
-            data={
-                "already_running": True,
-                "active_run_id": exc.active_run_id,
-            },
-        )
+        err_data: dict = {
+            "already_running": True,
+            "active_run_id": exc.active_run_id,
+        }
+        if exc.active_batch_id is not None:
+            err_data["active_batch_id"] = exc.active_batch_id
+        return error_response(str(exc), data=err_data)
     except PlaybookQuotaExceededError as exc:
         return error_response(
             str(exc),
@@ -328,6 +448,8 @@ async def run_playbook_now(
             },
         )
     except TaskSetSelectorError as exc:
+        return error_response(str(exc))
+    except PlaybookInvalidConfigError as exc:
         return error_response(str(exc))
     except MaintenanceBlockedError as exc:
         return error_response(str(exc))
@@ -352,11 +474,15 @@ async def pause_playbook(
     target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
+    tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
+        db, current_user.id, [target_pb]
+    )
     return success_response(
         PlaybookService.build_playbook_out(
             target_pb,
             rate_limit_overrides=rl_overrides,
             runtime_meta=runtime_meta_map.get(target_pb.id),
+            output_templates_map=tpl_map,
         ).model_dump()
     )
 
@@ -374,10 +500,14 @@ async def resume_playbook(
     target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
+    tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
+        db, current_user.id, [target_pb]
+    )
     return success_response(
         PlaybookService.build_playbook_out(
             target_pb,
             rate_limit_overrides=rl_overrides,
             runtime_meta=runtime_meta_map.get(target_pb.id),
+            output_templates_map=tpl_map,
         ).model_dump()
     )

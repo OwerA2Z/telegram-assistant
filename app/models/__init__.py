@@ -4,6 +4,17 @@ from app.models.admin_user import AdminUser
 from app.models.group import Group
 from app.models.message_log import LogStatus, MessageLog
 from app.models.playbook import Playbook, PlaybookTriggerType
+from app.models.playbook_manual_batch import (
+    ACTIVE_MANUAL_BATCH_STATUSES,
+    TERMINAL_MANUAL_BATCH_STATUSES,
+    PlaybookManualBatch,
+    PlaybookManualBatchStatus,
+)
+from app.models.playbook_output_template import (
+    PlaybookOutputTemplate,
+    PlaybookOutputTemplateMountPoint,
+    PlaybookOutputTemplateType,
+)
 from app.models.playbook_run import ACTIVE_PLAYBOOK_RUN_STATUSES, PlaybookRun, PlaybookRunStatus
 from app.models.playbook_run_step import PlaybookRunStep, PlaybookStepStatus
 from app.models.system_setting import SystemSetting
@@ -39,6 +50,13 @@ __all__ = [
     "LogStatus",
     "Playbook",
     "PlaybookTriggerType",
+    "PlaybookOutputTemplate",
+    "PlaybookOutputTemplateType",
+    "PlaybookOutputTemplateMountPoint",
+    "PlaybookManualBatch",
+    "PlaybookManualBatchStatus",
+    "ACTIVE_MANUAL_BATCH_STATUSES",
+    "TERMINAL_MANUAL_BATCH_STATUSES",
     "PlaybookRun",
     "PlaybookRunStatus",
     "ACTIVE_PLAYBOOK_RUN_STATUSES",

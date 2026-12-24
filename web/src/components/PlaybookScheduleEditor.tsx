@@ -883,7 +883,7 @@ export function PlaybookScheduleEditor({
               <Alert
                 type="info"
                 showIcon
-                message="配额计次口径：仅统计已完成（completed）与在途运行；执行失败、手动中止或反挂机暂停不扣次数，自动释放配额供下次补跑。定时满额将严格跳过，手动执行支持弹窗确认后强推。"
+                message="配额计次说明：仅统计已完成与正在执行的轮次；执行失败、手动中止或触发安全暂停不扣次数，系统会自动释放名额供下次补跑。定时满额将自动跳过，手动执行支持确认后强制执行。"
               />
             </>
           )}
@@ -932,7 +932,7 @@ export function PlaybookScheduleEditor({
                   placeholder='{} 或 {"seconds": 7200} 或 {"day_of_week": "mon-fri", "hour": 20, "minute": 0}'
                 />
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  底层沿用 APScheduler 标准参数：interval 使用 seconds，cron 使用 day_of_week/hour/minute，date 使用 run_date。
+                  高级参数说明：固定间隔使用 seconds，定时规则使用 day_of_week / hour / minute，一次性定时使用 run_date。
                 </Typography.Text>
               </Space>
             ),
