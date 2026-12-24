@@ -19,12 +19,22 @@ from app.models.playbook_run import (
 from app.models.playbook_run_step import PlaybookRunStep
 from app.models.task_set import TaskSet
 from app.schemas.playbook import (
+    DEFAULT_PRE_SEND_DELAY_SECONDS,
+    DEFAULT_RETRY_DEFAULT_DELAY_SECONDS,
+    DEFAULT_RETRY_DELAY_BUFFER_SECONDS,
+    DEFAULT_RETRY_DELAY_UNIT,
+    DEFAULT_RETRY_MAX_DELAY_SECONDS,
+    STEP_TOP_LEVEL_MISPLACED_RETRY_KEYS,
+    WAIT_REPLY_MISPLACED_PRE_SEND_KEYS,
     PlaybookCapacityCheck,
     PlaybookOut,
     PlaybookRunDetailOut,
     PlaybookRunOut,
     PlaybookRunStepOut,
     PlaybookStatsOut,
+    _validate_strict_finite_number,
+    _validate_strict_int,
+    _validate_strict_str_list,
 )
 from app.services.playbook_quota import (
     PlaybookRuntimeMeta,
@@ -174,6 +184,27 @@ def _clean_wait_reply_dict(wr: Any) -> Optional[dict[str, Any]]:
         out["allow_broadcast_keywords"] = list(d["allow_broadcast_keywords"])
     if d.get("keep_reply_for_wait"):
         out["keep_reply_for_wait"] = True
+    # 仅在启用占用延迟重试时持久化新键，确保旧剧本序列化 100% 字节一致
+    retry_kws = [str(k).strip() for k in (d.get("retry_keywords") or []) if str(k).strip()]
+    max_retry = d.get("max_retry_attempts")
+    if retry_kws and type(max_retry) is int and max_retry > 0:
+        out["retry_keywords"] = retry_kws
+        if d.get("retry_delay_regex") is not None and str(d["retry_delay_regex"]).strip():
+            out["retry_delay_regex"] = str(d["retry_delay_regex"])
+        out["retry_delay_unit"] = d.get("retry_delay_unit") or DEFAULT_RETRY_DELAY_UNIT
+        buf_val = d.get("retry_delay_buffer_seconds")
+        out["retry_delay_buffer_seconds"] = (
+            float(buf_val) if buf_val is not None else DEFAULT_RETRY_DELAY_BUFFER_SECONDS
+        )
+        def_val = d.get("retry_default_delay_seconds")
+        out["retry_default_delay_seconds"] = (
+            float(def_val) if def_val is not None else DEFAULT_RETRY_DEFAULT_DELAY_SECONDS
+        )
+        max_val = d.get("retry_max_delay_seconds")
+        out["retry_max_delay_seconds"] = (
+            float(max_val) if max_val is not None else DEFAULT_RETRY_MAX_DELAY_SECONDS
+        )
+        out["max_retry_attempts"] = max_retry
     return out
 
 
@@ -200,6 +231,11 @@ def _clean_step_dict(step: Any) -> dict[str, Any]:
             if val is not None and val != [] and val != "":
                 out[key] = val
         out["execution_mode"] = s.get("execution_mode") or "single"
+        pre_cmd = s.get("pre_send_command")
+        if isinstance(pre_cmd, str) and pre_cmd.strip():
+            out["pre_send_command"] = pre_cmd.strip()
+            if s.get("pre_send_delay_seconds") is not None:
+                out["pre_send_delay_seconds"] = float(s["pre_send_delay_seconds"])
         out["command"] = s.get("command") or ""
         if s.get("delay_between_members") is not None:
             out["delay_between_members"] = list(s["delay_between_members"])
@@ -656,6 +692,14 @@ class PlaybookService:
                         raise ValueError(
                             f"步骤 {step_path} 变量 {var_name} 正则无效: {exc}"
                         ) from exc
+                retry_delay_pat = wait_reply.get("retry_delay_regex")
+                if retry_delay_pat is not None and str(retry_delay_pat).strip():
+                    try:
+                        validate_regex_pattern(str(retry_delay_pat))
+                    except RegexValidationError as exc:
+                        raise ValueError(
+                            f"步骤 {step_path} wait_reply.retry_delay_regex 正则无效: {exc}"
+                        ) from exc
 
             if step_dict.get("type") == "wait":
                 for var_name, pattern in (step_dict.get("extract_vars") or {}).items():
@@ -710,6 +754,7 @@ class PlaybookService:
         steps: list[dict[str, Any]],
         on_failure_steps: list[dict[str, Any]],
         vars: Optional[dict[str, Any]] = None,
+        exclusive_lock: bool = True,
         quota_period: str = "none",
         quota_max_runs: Optional[int] = None,
         quota_reset_time: str = "00:00",
@@ -803,6 +848,27 @@ class PlaybookService:
                         s_dict["when"], step_path=step_path, field_name="when"
                     )
 
+                misplaced_top = sorted(
+                    k for k in STEP_TOP_LEVEL_MISPLACED_RETRY_KEYS if k in s_dict
+                )
+                if misplaced_top:
+                    raise ValueError(
+                        f"步骤 {step_path}: 占用重试字段 {', '.join(misplaced_top)} 必须配置在 wait_reply 对象内，禁止放在步骤顶层"
+                    )
+
+                if s_type != "send_command":
+                    if (
+                        s_dict.get("pre_send_command") is not None
+                        or s_dict.get("pre_send_delay_seconds") is not None
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: 非 send_command 步骤不允许配置 pre_send_command / pre_send_delay_seconds"
+                        )
+                    if s_dict.get("wait_reply") is not None:
+                        raise ValueError(
+                            f"步骤 {step_path}: 非 send_command 步骤不允许配置 wait_reply"
+                        )
+
                 if s_type == "send_command":
                     total_counter["steps"] += multiplier
                     if total_counter["steps"] > MAX_TOTAL_EXECUTED_STEPS:
@@ -859,6 +925,29 @@ class PlaybookService:
                     cmd = s_dict.get("command")
                     if not isinstance(cmd, str) or not cmd.strip():
                         raise ValueError(f"步骤 {step_path}: send_command 必须指定非空 command")
+
+                    raw_pre_cmd = s_dict.get("pre_send_command")
+                    raw_pre_delay = s_dict.get("pre_send_delay_seconds")
+                    if raw_pre_cmd is not None:
+                        if type(raw_pre_cmd) is not str or not raw_pre_cmd.strip():
+                            raise ValueError(
+                                f"步骤 {step_path}: pre_send_command 必须为非空字符串"
+                            )
+                        if len(raw_pre_cmd.strip()) > 200:
+                            raise ValueError(
+                                f"步骤 {step_path}: pre_send_command 长度不能超过 200 字符"
+                            )
+                    if raw_pre_delay is not None:
+                        _validate_strict_finite_number(
+                            raw_pre_delay,
+                            field_name=f"步骤 {step_path} pre_send_delay_seconds",
+                            min_val=0.0,
+                            max_val=30.0,
+                        )
+                        if raw_pre_cmd is None or not str(raw_pre_cmd).strip():
+                            raise ValueError(
+                                f"步骤 {step_path}: 配置 pre_send_delay_seconds 时必须同时配置 pre_send_command"
+                            )
 
                     delay_range = s_dict.get("delay_between_members")
                     if delay_range is not None:
@@ -926,11 +1015,109 @@ class PlaybookService:
                     wr = s_dict.get("wait_reply")
                     if wr is not None:
                         wr_dict = _as_dict(wr)
+                        bad_wr = sorted(
+                            k for k in WAIT_REPLY_MISPLACED_PRE_SEND_KEYS if k in wr_dict
+                        )
+                        if bad_wr:
+                            raise ValueError(
+                                f"步骤 {step_path}: wait_reply 中禁止配置 {', '.join(bad_wr)}，请移至步骤顶层"
+                            )
                         rmm = wr_dict.get("reply_match_mode")
                         if rmm is not None and rmm not in ("any", "direct_only", "direct_or_mention"):
                             raise ValueError(
                                 f"步骤 {step_path}: wait_reply.reply_match_mode '{rmm}' 无效"
                             )
+                        raw_retry_kws = _validate_strict_str_list(
+                            wr_dict.get("retry_keywords"),
+                            field_name=f"步骤 {step_path} wait_reply.retry_keywords",
+                        )
+                        clean_retry_kws = [k.strip() for k in raw_retry_kws if k.strip()]
+                        if raw_retry_kws and len(clean_retry_kws) != len(raw_retry_kws):
+                            raise ValueError(
+                                f"步骤 {step_path}: wait_reply.retry_keywords 不允许包含空白字符串"
+                            )
+                        raw_attempts = _validate_strict_int(
+                            wr_dict.get("max_retry_attempts"),
+                            field_name=f"步骤 {step_path} wait_reply.max_retry_attempts",
+                            min_val=0,
+                            max_val=10,
+                        )
+                        raw_regex = wr_dict.get("retry_delay_regex")
+                        if raw_regex is not None and type(raw_regex) is not str:
+                            raise ValueError(
+                                f"步骤 {step_path}: wait_reply.retry_delay_regex 必须为字符串"
+                            )
+                        raw_unit = wr_dict.get("retry_delay_unit")
+                        if raw_unit is not None and raw_unit not in ("minutes", "seconds"):
+                            raise ValueError(
+                                f"步骤 {step_path}: wait_reply.retry_delay_unit '{raw_unit}' 无效"
+                            )
+                        raw_buf = _validate_strict_finite_number(
+                            wr_dict.get("retry_delay_buffer_seconds"),
+                            field_name=f"步骤 {step_path} wait_reply.retry_delay_buffer_seconds",
+                            min_val=0.0,
+                            max_val=600.0,
+                        )
+                        raw_def = _validate_strict_finite_number(
+                            wr_dict.get("retry_default_delay_seconds"),
+                            field_name=f"步骤 {step_path} wait_reply.retry_default_delay_seconds",
+                            min_val=1.0,
+                            max_val=3600.0,
+                        )
+                        raw_max = _validate_strict_finite_number(
+                            wr_dict.get("retry_max_delay_seconds"),
+                            field_name=f"步骤 {step_path} wait_reply.retry_max_delay_seconds",
+                            min_val=1.0,
+                            max_val=3600.0,
+                        )
+                        has_delay_cfg = any(
+                            x is not None
+                            for x in (raw_regex, raw_unit, raw_buf, raw_def, raw_max)
+                        )
+                        enabled_kws = len(clean_retry_kws) > 0
+                        enabled_att = raw_attempts is not None and raw_attempts > 0
+                        if enabled_kws and not enabled_att:
+                            raise ValueError(
+                                f"步骤 {step_path}: 配置 retry_keywords 时必须设置 max_retry_attempts >= 1"
+                            )
+                        if enabled_att and not enabled_kws:
+                            raise ValueError(
+                                f"步骤 {step_path}: 设置 max_retry_attempts >= 1 时必须至少配置 1 个 retry_keywords"
+                            )
+                        if not enabled_kws and not enabled_att and has_delay_cfg:
+                            raise ValueError(
+                                f"步骤 {step_path}: 未启用占用重试时禁止残留 retry_delay_* 参数"
+                            )
+                        if raw_regex is not None:
+                            if not raw_regex.strip():
+                                raise ValueError(
+                                    f"步骤 {step_path}: wait_reply.retry_delay_regex 不能为空白字符串"
+                                )
+                            try:
+                                validate_regex_pattern(raw_regex)
+                            except RegexValidationError as exc:
+                                raise ValueError(
+                                    f"步骤 {step_path}: wait_reply.retry_delay_regex 无效: {exc}"
+                                ) from exc
+                        if enabled_kws and enabled_att:
+                            if not exclusive_lock:
+                                raise ValueError(
+                                    f"步骤 {step_path}: 启用占用延迟重试时必须开启账号独占锁 exclusive_lock=true"
+                                )
+                            eff_def = (
+                                raw_def
+                                if raw_def is not None
+                                else DEFAULT_RETRY_DEFAULT_DELAY_SECONDS
+                            )
+                            eff_max = (
+                                raw_max
+                                if raw_max is not None
+                                else DEFAULT_RETRY_MAX_DELAY_SECONDS
+                            )
+                            if eff_max < eff_def:
+                                raise ValueError(
+                                    f"步骤 {step_path}: retry_max_delay_seconds({eff_max}) 不能小于 retry_default_delay_seconds({eff_def})"
+                                )
 
                 elif s_type == "wait":
                     total_counter["steps"] += multiplier
@@ -1435,33 +1622,119 @@ class PlaybookService:
                     if isinstance(delay_range, list) and len(delay_range) == 2
                     else 0.0
                 )
-                next_st: _CapState = (list(evs), cur_t, cur_groups, pk_g, pk_a, unk)
-                send_t = cur_t
-                for idx, sl in enumerate(slots):
-                    if idx > 0 and min_delay > 0:
-                        send_t += min_delay
-                    next_st = _record_state_send(next_st, send_t, sl)
-
-                n_evs, n_t, n_groups, n_pg, n_pa, n_unk = next_st
-                if save_to:
-                    n_groups[str(save_to).strip()] = list(slots)
-                if append_to:
-                    g_key = str(append_to).strip()
-                    if g_key in n_groups and n_groups[g_key] is None:
-                        n_groups[g_key] = None
+                pre_cmd = s_dict.get("pre_send_command")
+                has_pre_send = isinstance(pre_cmd, str) and bool(pre_cmd.strip())
+                pre_delay = (
+                    max(0.0, float(s_dict["pre_send_delay_seconds"]))
+                    if s_dict.get("pre_send_delay_seconds") is not None
+                    else DEFAULT_PRE_SEND_DELAY_SECONDS
+                )
+                wr_cfg = _as_dict(s_dict.get("wait_reply")) if s_dict.get("wait_reply") else {}
+                raw_max_retry = wr_cfg.get("max_retry_attempts")
+                max_retry = int(raw_max_retry) if type(raw_max_retry) is int and raw_max_retry > 0 else 0
+                min_retry_gap = 0.0
+                if max_retry > 0:
+                    unit_mult = (
+                        60.0
+                        if (wr_cfg.get("retry_delay_unit") or DEFAULT_RETRY_DELAY_UNIT) == "minutes"
+                        else 1.0
+                    )
+                    buf_s = max(
+                        0.0,
+                        float(wr_cfg["retry_delay_buffer_seconds"])
+                        if wr_cfg.get("retry_delay_buffer_seconds") is not None
+                        else DEFAULT_RETRY_DELAY_BUFFER_SECONDS,
+                    )
+                    def_s = max(
+                        1.0,
+                        float(wr_cfg["retry_default_delay_seconds"])
+                        if wr_cfg.get("retry_default_delay_seconds") is not None
+                        else DEFAULT_RETRY_DEFAULT_DELAY_SECONDS,
+                    )
+                    max_s = max(
+                        def_s,
+                        float(wr_cfg["retry_max_delay_seconds"])
+                        if wr_cfg.get("retry_max_delay_seconds") is not None
+                        else DEFAULT_RETRY_MAX_DELAY_SECONDS,
+                    )
+                    if wr_cfg.get("retry_delay_regex") and str(wr_cfg["retry_delay_regex"]).strip():
+                        min_retry_gap = min(unit_mult + buf_s, def_s, max_s)
                     else:
-                        existing = list(n_groups.get(g_key) or [])
-                        seen_g = set(existing)
-                        for sl in slots:
-                            if sl not in seen_g:
-                                seen_g.add(sl)
-                                existing.append(sl)
-                        n_groups[g_key] = existing
-                exec_st: _CapState = (n_evs, n_t, n_groups, n_pg, n_pa, n_unk)
-                # 条件 send_command 若含正错峰，同时保留跳过路径（0s 推进）以防拉长前后间隔掩盖后续峰值
-                if has_when and n_t > cur_t:
-                    return [exec_st, (list(evs), cur_t, cur_groups, pk_g, pk_a, unk)]
-                return [exec_st]
+                        min_retry_gap = min(def_s, max_s)
+                batch_timeout_cap = (
+                    float(s_dict["batch_timeout_seconds"])
+                    if s_dict.get("batch_timeout_seconds") is not None
+                    else None
+                )
+                step_start_t = cur_t
+
+                member_frontier: list[_CapState] = [
+                    (list(evs), cur_t, cur_groups, pk_g, pk_a, unk)
+                ]
+                for idx, sl in enumerate(slots):
+                    next_member_frontier: list[_CapState] = []
+                    for m_st in member_frontier:
+                        m_evs, m_t, m_groups, m_pg, m_pa, m_unk = m_st
+                        send_t = m_t + (min_delay if idx > 0 and min_delay > 0 else 0.0)
+                        base_st: _CapState = (
+                            list(m_evs),
+                            m_t,
+                            {k: (list(v) if v is not None else None) for k, v in m_groups.items()},
+                            m_pg,
+                            m_pa,
+                            m_unk,
+                        )
+                        if has_pre_send:
+                            base_st = _record_state_send(base_st, send_t, sl)
+                            send_t += pre_delay
+                        st_k0 = _record_state_send(base_st, send_t, sl)
+                        next_member_frontier.append(st_k0)
+
+                        # CR-PLAN-07：短间隔重试（min_retry_gap < win_secs）按单成员推演 0..max_retry 全可达中间成功路径
+                        if max_retry > 0 and min_retry_gap < float(win_secs):
+                            cur_retry_st = st_k0
+                            retry_t = send_t
+                            for _k in range(1, max_retry + 1):
+                                retry_t += min_retry_gap
+                                if (
+                                    batch_timeout_cap is not None
+                                    and (retry_t - step_start_t) > batch_timeout_cap + eps
+                                ):
+                                    break
+                                cur_retry_st = _record_state_send(cur_retry_st, retry_t, sl)
+                                next_member_frontier.append(cur_retry_st)
+
+                    member_frontier = _dedup_and_bound_frontier(next_member_frontier)
+
+                exec_states: list[_CapState] = []
+                any_time_advanced = False
+                for m_st in member_frontier:
+                    n_evs, n_t, n_groups, n_pg, n_pa, n_unk = m_st
+                    if n_t > cur_t:
+                        any_time_advanced = True
+                    out_groups = {
+                        k: (list(v) if v is not None else None) for k, v in n_groups.items()
+                    }
+                    if save_to:
+                        out_groups[str(save_to).strip()] = list(slots)
+                    if append_to:
+                        g_key = str(append_to).strip()
+                        if g_key in out_groups and out_groups[g_key] is None:
+                            out_groups[g_key] = None
+                        else:
+                            existing = list(out_groups.get(g_key) or [])
+                            seen_g = set(existing)
+                            for sl in slots:
+                                if sl not in seen_g:
+                                    seen_g.add(sl)
+                                    existing.append(sl)
+                            out_groups[g_key] = existing
+                    exec_states.append((n_evs, n_t, out_groups, n_pg, n_pa, n_unk))
+
+                # 条件 send_command 若含正错峰/延时，同时保留跳过路径（0s 推进）以防拉长前后间隔掩盖后续峰值
+                if has_when and any_time_advanced:
+                    exec_states.append((list(evs), cur_t, cur_groups, pk_g, pk_a, unk))
+                return _dedup_and_bound_frontier(exec_states)
 
             if s_type == "wait":
                 if s_dict.get("mode", "fixed") == "fixed":
@@ -1908,6 +2181,7 @@ class PlaybookService:
             steps=raw_steps,
             on_failure_steps=raw_cleanup,
             vars=vars_plain,
+            exclusive_lock=bool(kwargs.get("exclusive_lock", True)),
             quota_period=quota_period,
             quota_max_runs=quota_max_runs,
             quota_reset_time=quota_reset_time,
@@ -2041,6 +2315,12 @@ class PlaybookService:
             else parse_json_list(pb.on_failure_steps_json)
         )
 
+        merged_exclusive_lock = (
+            bool(kwargs["exclusive_lock"])
+            if "exclusive_lock" in kwargs and kwargs["exclusive_lock"] is not None
+            else bool(pb.exclusive_lock)
+        )
+
         # CR-CODE-05 & CR-03：先校验原始结构与合并后的资源引用再落库，失败不触碰 ORM 对象
         PlaybookService.validate_playbook_config(
             code=merged_code,
@@ -2050,6 +2330,7 @@ class PlaybookService:
             steps=raw_steps,
             on_failure_steps=raw_cleanup,
             vars=merged_vars,
+            exclusive_lock=merged_exclusive_lock,
             quota_period=merged_quota_period,
             quota_max_runs=merged_quota_max_runs,
             quota_reset_time=merged_quota_reset_time,

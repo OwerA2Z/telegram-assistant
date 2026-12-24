@@ -125,7 +125,7 @@ class SendResult:
 @dataclass
 class InteractiveResult:
     success: bool
-    status: str  # success | failure | timeout | extract_failed | human_verify | send_failed | no_match | early_exit | aborted
+    status: str  # success | failure | timeout | extract_failed | human_verify | send_failed | no_match | early_exit | aborted | retry | completed
     sent_message_id: Optional[int] = None
     bot_reply_text: Optional[str] = None
     bot_reply_msg_id: Optional[int] = None
@@ -137,6 +137,7 @@ class InteractiveResult:
     execution_time_ms: float = 0.0
     human_verify_account_id: Optional[int] = None
     matched_via_broadcast: bool = False
+    max_seen_msg_id: Optional[int] = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -243,8 +244,8 @@ class _SendReplyCandidatePool:
     direct_candidates: list[tuple[Any, str]] = field(default_factory=list)
     mention_candidates: list[tuple[Any, str]] = field(default_factory=list)
     broadcast_candidates: list[tuple[Any, str]] = field(default_factory=list)
-    hv_direct_candidates: list[Any] = field(default_factory=list)
-    hv_broadcast_candidates: list[Any] = field(default_factory=list)
+    hv_direct_candidates: list[tuple[Any, Optional[int]]] = field(default_factory=list)
+    hv_broadcast_candidates: list[tuple[Any, Optional[int]]] = field(default_factory=list)
 
     def remove_ids(self, msg_ids: set[int]) -> None:
         if not msg_ids:
@@ -259,10 +260,10 @@ class _SendReplyCandidatePool:
             item for item in self.broadcast_candidates if getattr(item[0], "id", None) not in msg_ids
         ]
         self.hv_direct_candidates = [
-            m for m in self.hv_direct_candidates if getattr(m, "id", None) not in msg_ids
+            item for item in self.hv_direct_candidates if getattr(item[0], "id", None) not in msg_ids
         ]
         self.hv_broadcast_candidates = [
-            m for m in self.hv_broadcast_candidates if getattr(m, "id", None) not in msg_ids
+            item for item in self.hv_broadcast_candidates if getattr(item[0], "id", None) not in msg_ids
         ]
 
     def merge(self, other: "_SendReplyCandidatePool") -> None:
@@ -401,6 +402,8 @@ class MessageEngine:
     POLL_MAX_PAGES = POLL_MAX_PAGES
     TOPIC_FALLBACK_POLL_INTERVAL = TOPIC_FALLBACK_POLL_INTERVAL
     MAX_PENDING_RECHECK_IDS = MAX_PENDING_RECHECK_IDS
+    WATCH_CLOSE_TIMEOUT_SECONDS = 1.0
+    WATCH_FINAL_SWEEP_GRACE_SECONDS = 3.0
 
     def __init__(self, *, cache_clock: Optional[Callable[[], float]] = None) -> None:
         self._db_factory: Any = None
@@ -1417,6 +1420,232 @@ class MessageEngine:
         return None
 
     @staticmethod
+    def _resolve_p1_broadcast_target(
+        msg: Any,
+        text: str,
+        *,
+        self_acc_id: Optional[int],
+        self_user_id: Optional[int] = None,
+        self_username: Optional[str] = None,
+        self_first_name: Optional[str] = None,
+        self_full_name: Optional[str] = None,
+        account_name: Optional[str] = None,
+        self_extra_handles: Optional[Iterable[str]] = None,
+        own_account_names: Optional[dict[int, str]] = None,
+        ownership_token: Optional[str] = None,
+    ) -> tuple[bool, Optional[int]]:
+        """
+        CR-PLAN-01B / CR-CODE-01 统一广播 P1 身份裁决（正式轮询 / 跨分钟观察 / 普通 wait 共享）：
+        1. 权威 UID 实体（MessageEntityMentionName / TextUrl tg://user）最高优先，锁定对应文本跨度；
+           任一权威 UID 与当前观察账号 self_user_id 不符（或 self_user_id 未知）一律判外部身份冲突并拒绝归因，
+           绝不被文本昵称覆盖；
+        2. 其余非 UID Mention 实体与全文 @token（跳过 UID 锁定跨度与命令占位符）统一核对本方句柄与参与账号映射；
+           只要存在任何未归属己方/参与账号的外部 @token，即便同时提及观察账号也一律按身份冲突拒绝归因；
+        3. 若全部显式提及均属于己方/参与账号，精准归因唯一命中的参与账号（多参与号同时命中且含本方时归因本方）；
+        4. 纯文本无显式提及广播：先匹配唯一参与账号名称，其次沿用本方姓名 / 归属标识 / 无归属共享广播规则。
+        """
+        self_handles: set[str] = set()
+        raw_self_handles: list[Any] = [self_username, account_name, self_first_name, self_full_name]
+        if self_extra_handles is not None:
+            raw_self_handles.extend(self_extra_handles)
+        for raw in raw_self_handles:
+            if isinstance(raw, str) and raw.strip():
+                self_handles.add(raw.strip().lstrip("@").lower())
+
+        participant_handle_map: dict[str, set[int]] = {}
+        for aid, name in (own_account_names or {}).items():
+            if isinstance(name, str) and name.strip():
+                norm = name.strip().lstrip("@").lower()
+                if norm:
+                    participant_handle_map.setdefault(norm, set()).add(int(aid))
+
+        uid_entity_spans: list[tuple[int, int]] = []
+
+        def _overlaps_uid_span(start_idx: int, end_idx: int) -> bool:
+            return any(start_idx < ue and end_idx > us for us, ue in uid_entity_spans)
+
+        self_uid_hit = False
+        external_uid_hit = False
+        non_uid_mention_entities: list[Any] = []
+        entities = getattr(msg, "entities", None) or []
+
+        for ent in entities:
+            ent_uid = getattr(ent, "user_id", None)
+            if ent_uid is None:
+                ent_uid = MessageEngine._extract_tg_user_id_from_url(getattr(ent, "url", None))
+            if ent_uid is not None:
+                offset = getattr(ent, "offset", None)
+                length = getattr(ent, "length", None)
+                if isinstance(offset, int) and isinstance(length, int) and length > 0:
+                    py_span = MessageEngine._utf16_span_to_py_span(text, offset, length)
+                    if py_span is not None:
+                        uid_entity_spans.append(py_span)
+                if self_user_id is not None and int(ent_uid) == int(self_user_id):
+                    self_uid_hit = True
+                else:
+                    external_uid_hit = True
+                continue
+            cls_name = type(ent).__name__
+            if "Mention" in cls_name:
+                non_uid_mention_entities.append(ent)
+
+        if external_uid_hit:
+            return False, None
+
+        explicit_tokens: set[str] = set()
+        for ent in non_uid_mention_entities:
+            offset = getattr(ent, "offset", None)
+            length = getattr(ent, "length", None)
+            if isinstance(offset, int) and isinstance(length, int) and length > 0:
+                py_span = MessageEngine._utf16_span_to_py_span(text, offset, length)
+                if py_span is None:
+                    continue
+                py_start, py_end = py_span
+                if _overlaps_uid_span(py_start, py_end):
+                    continue
+                if MessageEngine._is_command_placeholder_mention(text, py_start):
+                    continue
+                tok = text[py_start:py_end].strip().lstrip("@").lower()
+                if tok:
+                    explicit_tokens.add(tok)
+
+        for match in re.finditer(
+            r"(?<![A-Za-z0-9_])@([^\s@,:：，。!！?？()（）\[\]【】]+)", text
+        ):
+            if _overlaps_uid_span(match.start(), match.end()):
+                continue
+            if MessageEngine._is_command_placeholder_mention(text, match.start()):
+                continue
+            tok = match.group(1).strip().lower()
+            if tok:
+                explicit_tokens.add(tok)
+
+        self_at_hit = False
+        external_at_hit = False
+        matched_acc_ids: set[int] = set()
+        for tok in explicit_tokens:
+            is_self_tok = tok in self_handles
+            p_ids = participant_handle_map.get(tok) or set()
+            if is_self_tok:
+                self_at_hit = True
+                if self_acc_id is not None:
+                    matched_acc_ids.add(int(self_acc_id))
+            if p_ids:
+                matched_acc_ids.update(p_ids)
+            if not is_self_tok and not p_ids:
+                external_at_hit = True
+
+        if external_at_hit:
+            return False, None
+
+        if self_uid_hit or self_at_hit or matched_acc_ids:
+            if self_uid_hit and self_acc_id is not None:
+                matched_acc_ids.add(int(self_acc_id))
+            if len(matched_acc_ids) == 1:
+                return True, next(iter(matched_acc_ids))
+            if len(matched_acc_ids) > 1:
+                if self_acc_id is not None and int(self_acc_id) in matched_acc_ids:
+                    return True, int(self_acc_id)
+                return False, None
+            return True, self_acc_id
+
+        # 纯文本无显式提及广播：先判唯一参与账号名称，再回退本方/归属/共享广播规则
+        name_hits = [
+            int(aid)
+            for aid, name in (own_account_names or {}).items()
+            if isinstance(name, str) and name.strip() and name.strip() in text
+        ]
+        if len(name_hits) == 1:
+            return True, name_hits[0]
+
+        mentions_self_name = (
+            (bool(account_name) and account_name in text)
+            or (bool(self_first_name) and self_first_name in text)
+            or (bool(self_full_name) and self_full_name in text)
+        )
+        if (
+            mentions_self_name
+            or (ownership_token is not None and ownership_token in text)
+            or ownership_token is None
+        ):
+            return True, self_acc_id
+        return False, None
+
+    @staticmethod
+    async def _await_with_stop(
+        coro: Awaitable[Any],
+        *,
+        stop_event: Optional[asyncio.Event],
+        deadline: Optional[float] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> tuple[bool, bool, Any]:
+        """
+        CR-CODE-04：在 stop_event 与 deadline 双重约束下等待任意异步 Telegram I/O，
+        返回 (aborted_by_stop, timed_out, result)，取消/超窗时立即取消挂起任务。
+        """
+        now_fn = clock or asyncio.get_running_loop().time
+        if stop_event is not None and stop_event.is_set():
+            close_fn = getattr(coro, "close", None)
+            if callable(close_fn):
+                close_fn()
+            return True, False, None
+        timeout: Optional[float] = None
+        if deadline is not None:
+            rem = float(deadline) - now_fn()
+            if rem <= 0:
+                close_fn = getattr(coro, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                return False, True, None
+            timeout = rem
+
+        io_task = asyncio.ensure_future(coro)
+        stop_task: Optional[asyncio.Task[Any]] = None
+        wait_set: set[asyncio.Future[Any]] = {io_task}
+        if stop_event is not None:
+            stop_task = asyncio.ensure_future(stop_event.wait())
+            wait_set.add(stop_task)
+        try:
+            done, pending = await asyncio.wait(
+                wait_set,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task is not None and stop_task in done:
+                io_task.cancel()
+                try:
+                    await io_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                return True, False, None
+            if io_task in done:
+                if stop_task is not None and not stop_task.done():
+                    stop_task.cancel()
+                    try:
+                        await stop_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                return False, False, io_task.result()
+            for t in pending:
+                t.cancel()
+            for t in pending:
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+            return False, True, None
+        except asyncio.CancelledError:
+            for t in wait_set:
+                if not t.done():
+                    t.cancel()
+            for t in wait_set:
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+            raise
+
+    @staticmethod
     async def _interruptible_sleep(seconds: float, stop_event: Optional[asyncio.Event]) -> bool:
         if seconds <= 0:
             return True
@@ -1489,6 +1718,12 @@ class MessageEngine:
         success_keywords: Optional[list[str]] = None,
         failure_keywords: Optional[list[str]] = None,
         human_verify_keywords: Optional[list[str]] = None,
+        retry_keywords: Optional[list[str]] = None,
+        p1_after_message_id: Optional[int] = None,
+        recheck_message_ids: Optional[set[int]] = None,
+        own_sent_msg_ids: Optional[set[int]] = None,
+        own_sent_msg_accounts: Optional[dict[int, int]] = None,
+        own_account_names: Optional[dict[int, str]] = None,
         match_contains: Optional[str] = None,
         reply_match_mode: str = "any",
         ownership_match: Optional[str] = None,
@@ -1713,18 +1948,49 @@ class MessageEngine:
             else:
                 deadline = poll_deadline
 
-            # 独立双游标 + 有界占位重查 + 单次调用 sender 补拉去重 + 诊断统计
+            # 独立双游标 + P1 独立下界（CR-PLAN-01）+ 有界占位重查 + 单次调用 sender 补拉去重 + 诊断统计
             is_non_general_topic = topic_id is not None and int(topic_id) > 1
-            topic_scan_cursor = min_id
-            global_scan_cursor = min_id
+            self_acc_id = getattr(account, "id", None)
+            own_ids_set: set[int] = {
+                int(mid)
+                for mid in (own_sent_msg_ids or set())
+                if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0
+            }
+            own_msg_acc_map: dict[int, int] = {
+                int(k): int(v)
+                for k, v in (own_sent_msg_accounts or {}).items()
+                if isinstance(k, int) and not isinstance(k, bool) and k > 0 and v is not None
+            }
+            if isinstance(sent_msg_id, int) and not isinstance(sent_msg_id, bool) and sent_msg_id > 0:
+                own_ids_set.add(sent_msg_id)
+                if self_acc_id is not None:
+                    own_msg_acc_map.setdefault(sent_msg_id, int(self_acc_id))
+            scan_floor = min_id
+            if (
+                isinstance(p1_after_message_id, int)
+                and not isinstance(p1_after_message_id, bool)
+                and p1_after_message_id > 0
+                and p1_after_message_id < min_id
+            ):
+                scan_floor = p1_after_message_id
+            topic_scan_cursor = scan_floor
+            global_scan_cursor = scan_floor
+            max_seen_msg_id: int = max(min_id, scan_floor)
             unmatched_topic_polls = 0
             seen_msg_texts: dict[int, str] = {}
+            pinned_recheck_ids: set[int] = {
+                int(rid)
+                for rid in (recheck_message_ids or set())
+                if isinstance(rid, int) and not isinstance(rid, bool) and rid > 0
+            }
             pending_recheck_ids: OrderedDict[int, None] = OrderedDict()
             fetched_senders: dict[Any, Any] = {}
             last_extract_failed: Optional[InteractiveResult] = None
             diag = _PollDiagnostics()
 
             def _track_pending_recheck(mid_int: int) -> None:
+                if mid_int in pinned_recheck_ids:
+                    return
                 pending_recheck_ids[mid_int] = None
                 pending_recheck_ids.move_to_end(mid_int)
                 while len(pending_recheck_ids) > self.MAX_PENDING_RECHECK_IDS:
@@ -1738,9 +2004,11 @@ class MessageEngine:
                         diag.record("other_excluded")
                         continue
                     msg_id_int = int(msg_id)
-                    if msg_id_int <= min_id:
+                    is_pinned_recheck = msg_id_int in pinned_recheck_ids
+                    if msg_id_int <= scan_floor and not is_pinned_recheck:
                         diag.record("other_excluded")
                         continue
+                    is_p1_only_window = (msg_id_int <= min_id) or is_pinned_recheck
                     msg_text = self._get_message_text(msg)
                     if seen_msg_texts.get(msg_id_int) == msg_text:
                         diag.record("seen_unchanged")
@@ -1764,8 +2032,10 @@ class MessageEngine:
                             collect_sample=True,
                         )
                         continue
-                    # 3. 直回优先 Topic 校验
-                    if not self._message_matches_topic(msg, topic_id, sent_msg_id):
+                    # 3. 直回优先 Topic 校验（包含本方历史消息直回）
+                    if not self._message_matches_topic(
+                        msg, topic_id, sent_msg_id, own_sent_msg_ids=own_ids_set
+                    ):
                         diag.record(
                             "topic_mismatch",
                             msg=msg,
@@ -1776,22 +2046,36 @@ class MessageEngine:
                         )
                         continue
 
-                    if self._is_direct_reply(msg, sent_msg_id):
+                    if not is_p1_only_window and self._is_direct_reply(msg, sent_msg_id):
                         pool.direct_candidates.append((msg, "direct"))
-                        pool.hv_direct_candidates.append(msg)
+                        pool.hv_direct_candidates.append((msg, self_acc_id))
+                        continue
+
+                    # CR-PLAN-01：识别对本方历史消息（如前置 1 或上一轮占用失败消息）的迟到直回 -> 仅入 P1 并精准归因
+                    reply_to = getattr(msg, "reply_to", None)
+                    reply_msg_id = (
+                        getattr(reply_to, "reply_to_msg_id", None) if reply_to else None
+                    )
+                    reply_msg_int = (
+                        int(reply_msg_id)
+                        if isinstance(reply_msg_id, int) and not isinstance(reply_msg_id, bool)
+                        else None
+                    )
+                    if reply_msg_int is not None and reply_msg_int in own_ids_set:
+                        hv_owner = own_msg_acc_map.get(reply_msg_int, self_acc_id)
+                        pool.hv_direct_candidates.append((msg, hv_owner))
+                        seen_msg_texts[msg_id_int] = msg_text
+                        _track_pending_recheck(msg_id_int)
                         continue
 
                     is_unknown_reply_after_send = False
                     if self._is_reply_to_other_message(msg, sent_msg_id, topic_id):
-                        reply_to = getattr(msg, "reply_to", None)
-                        reply_msg_id = (
-                            getattr(reply_to, "reply_to_msg_id", None) if reply_to else None
-                        )
                         if (
-                            sent_msg_id is None
+                            not is_p1_only_window
+                            and sent_msg_id is None
                             and pre_send_min_id is not None
-                            and reply_msg_id is not None
-                            and int(reply_msg_id) > int(pre_send_min_id)
+                            and reply_msg_int is not None
+                            and reply_msg_int > int(pre_send_min_id)
                         ):
                             is_unknown_reply_after_send = True
                         else:
@@ -1830,7 +2114,21 @@ class MessageEngine:
                                 collect_sample=True,
                             )
                             continue
-                        pool.hv_broadcast_candidates.append(msg)
+                        p1_ok_unk, p1_target_unk = self._resolve_p1_broadcast_target(
+                            msg,
+                            msg_text,
+                            self_acc_id=self_acc_id,
+                            self_user_id=self_user_id,
+                            self_username=active_session.self_username,
+                            self_first_name=active_session.self_first_name,
+                            self_full_name=active_session.self_full_name,
+                            account_name=account_name,
+                            self_extra_handles=self_extra_handles,
+                            own_account_names=own_account_names,
+                            ownership_token=ownership_token,
+                        )
+                        if p1_ok_unk:
+                            pool.hv_broadcast_candidates.append((msg, p1_target_unk))
                         if effective_reply_mode == "direct_only":
                             diag.record(
                                 "ownership_or_mode_filtered",
@@ -1847,25 +2145,28 @@ class MessageEngine:
                             pool.mention_candidates.append((msg, "owned_broadcast"))
                         continue
 
-                    mentions_self_name = (
-                        (bool(account_name) and account_name in msg_text)
-                        or (
-                            bool(active_session.self_first_name)
-                            and active_session.self_first_name in msg_text
-                        )
-                        or (
-                            bool(active_session.self_full_name)
-                            and active_session.self_full_name in msg_text
-                        )
+                    # CR-PLAN-01B / CR-CODE-01：统一广播 P1 身份裁决（权威 UID 优先 + 外部冲突必拒）
+                    p1_ok, p1_target_acc_id = self._resolve_p1_broadcast_target(
+                        msg,
+                        msg_text,
+                        self_acc_id=self_acc_id,
+                        self_user_id=self_user_id,
+                        self_username=active_session.self_username,
+                        self_first_name=active_session.self_first_name,
+                        self_full_name=active_session.self_full_name,
+                        account_name=account_name,
+                        self_extra_handles=self_extra_handles,
+                        own_account_names=own_account_names,
+                        ownership_token=ownership_token,
                     )
+                    if p1_ok:
+                        pool.hv_broadcast_candidates.append((msg, p1_target_acc_id))
 
-                    if not mentions_other_only and (
-                        is_self_mention
-                        or mentions_self_name
-                        or (ownership_token is not None and ownership_token in msg_text)
-                        or ownership_token is None
-                    ):
-                        pool.hv_broadcast_candidates.append(msg)
+                    # (scan_floor, min_id] 区间严禁进入业务候选池
+                    if is_p1_only_window:
+                        seen_msg_texts[msg_id_int] = msg_text
+                        _track_pending_recheck(msg_id_int)
+                        continue
 
                     if effective_reply_mode == "direct_only":
                         diag.record(
@@ -1929,7 +2230,9 @@ class MessageEngine:
             def _check_p1_pool(pool: _SendReplyCandidatePool) -> Optional[InteractiveResult]:
                 if not human_verify_keywords:
                     return None
-                for msg in pool.hv_direct_candidates + pool.hv_broadcast_candidates:
+                for msg, hv_target_acc_id in (
+                    pool.hv_direct_candidates + pool.hv_broadcast_candidates
+                ):
                     msg_id = getattr(msg, "id", None)
                     msg_date = self._extract_message_date(msg)
                     text = self._get_message_text(msg)
@@ -1950,7 +2253,8 @@ class MessageEngine:
                             matched_keywords=hv_eval["matched_keywords"],
                             error=f"命中反挂机验证关键词: {', '.join(hv_eval['matched_keywords'])}",
                             execution_time_ms=(time_module.time() - start) * 1000,
-                            human_verify_account_id=getattr(account, "id", None),
+                            human_verify_account_id=hv_target_acc_id or self_acc_id,
+                            max_seen_msg_id=max_seen_msg_id,
                         )
                 return None
 
@@ -1994,15 +2298,18 @@ class MessageEngine:
                 diag.poll_rounds += 1
                 round_msgs: dict[int, Any] = {}
 
-                # 阶段 1A：刷新 pending_recheck_ids（暂存不提前返回，确保与本轮新消息/补扫统一仲裁 P1）
-                if pending_recheck_ids:
+                # 阶段 1A：刷新 pinned_recheck_ids（永不淘汰）与有界 pending_recheck_ids（暂存不提前返回，与本轮统一仲裁 P1）
+                recheck_targets = sorted(pinned_recheck_ids | set(pending_recheck_ids.keys()))
+                if recheck_targets:
                     diag.recheck_polls += 1
                     rechecked = await self._fetch_messages_by_ids(
-                        client, entity, list(pending_recheck_ids.keys())
+                        client, entity, recheck_targets
                     )
                     for msg in rechecked:
                         mid = getattr(msg, "id", None)
-                        if not isinstance(mid, int) or isinstance(mid, bool) or mid <= min_id:
+                        if not isinstance(mid, int) or isinstance(mid, bool):
+                            continue
+                        if mid <= scan_floor and mid not in pinned_recheck_ids:
                             continue
                         if seen_msg_texts.get(mid) != self._get_message_text(msg):
                             round_msgs[mid] = msg
@@ -2045,7 +2352,9 @@ class MessageEngine:
                 diag.total_fetched += len(fetched_main)
                 for msg in fetched_main:
                     mid = getattr(msg, "id", None)
-                    if isinstance(mid, int) and not isinstance(mid, bool) and mid > min_id:
+                    if isinstance(mid, int) and not isinstance(mid, bool) and mid > scan_floor:
+                        if mid > max_seen_msg_id:
+                            max_seen_msg_id = mid
                         new_text = self._get_message_text(msg)
                         if mid not in round_msgs:
                             round_msgs[mid] = msg
@@ -2103,7 +2412,9 @@ class MessageEngine:
                     replaced_ids: set[int] = set()
                     for msg in fetched_global:
                         mid = getattr(msg, "id", None)
-                        if isinstance(mid, int) and not isinstance(mid, bool) and mid > min_id:
+                        if isinstance(mid, int) and not isinstance(mid, bool) and mid > scan_floor:
+                            if mid > max_seen_msg_id:
+                                max_seen_msg_id = mid
                             if mid not in round_msgs:
                                 round_msgs[mid] = msg
                                 newly_merged.append(msg)
@@ -2183,6 +2494,7 @@ class MessageEngine:
                         )
                         continue
 
+                    # CR-CODE-01：所有合格 P1 消息已在阶段 1C/2 经统一身份裁决检出；此处严禁重判 human_verify 以防已拒绝外部身份泄漏触发误停
                     seen_msg_texts[msg_id] = text
                     eval_res = evaluate_reply_text(
                         text,
@@ -2190,7 +2502,8 @@ class MessageEngine:
                         required_vars=required_vars,
                         success_keywords=success_keywords,
                         failure_keywords=failure_keywords,
-                        human_verify_keywords=human_verify_keywords,
+                        human_verify_keywords=[],
+                        retry_keywords=retry_keywords,
                     )
                     matched_status = eval_res["matched_status"]
 
@@ -2205,7 +2518,21 @@ class MessageEngine:
                             matched_keywords=eval_res["matched_keywords"],
                             error=f"命中反挂机验证关键词: {', '.join(eval_res['matched_keywords'])}",
                             execution_time_ms=(time_module.time() - start) * 1000,
-                            human_verify_account_id=getattr(account, "id", None),
+                            human_verify_account_id=self_acc_id,
+                            max_seen_msg_id=max_seen_msg_id,
+                        )
+                    if matched_status == "retry":
+                        return InteractiveResult(
+                            success=False,
+                            status="retry",
+                            sent_message_id=sent_msg_id,
+                            bot_reply_text=stored_text,
+                            bot_reply_msg_id=msg_id,
+                            bot_reply_date=msg_date,
+                            matched_keywords=eval_res["matched_keywords"],
+                            error=f"命中占用/可重试提示关键词: {', '.join(eval_res['matched_keywords'])}",
+                            execution_time_ms=(time_module.time() - start) * 1000,
+                            max_seen_msg_id=max_seen_msg_id,
                         )
                     if matched_status == "failure":
                         return InteractiveResult(
@@ -2218,6 +2545,7 @@ class MessageEngine:
                             matched_keywords=eval_res["matched_keywords"],
                             error=f"命中失败关键词: {', '.join(eval_res['matched_keywords'])}",
                             execution_time_ms=(time_module.time() - start) * 1000,
+                            max_seen_msg_id=max_seen_msg_id,
                         )
                     if matched_status == "success":
                         return InteractiveResult(
@@ -2231,6 +2559,7 @@ class MessageEngine:
                             matched_keywords=eval_res["matched_keywords"],
                             execution_time_ms=(time_module.time() - start) * 1000,
                             matched_via_broadcast=(cand_kind in ("broadcast", "owned_broadcast")),
+                            max_seen_msg_id=max_seen_msg_id,
                         )
                     if matched_status == "extract_failed":
                         res_obj = InteractiveResult(
@@ -2311,6 +2640,7 @@ class MessageEngine:
                         sent_message_id=sent_msg_id,
                         error=f"等待 Bot 回复超时（>{timeout_seconds}s）",
                         execution_time_ms=elapsed_ms,
+                        max_seen_msg_id=max_seen_msg_id,
                     )
 
                 remaining = deadline - now_fn()
@@ -2331,7 +2661,493 @@ class MessageEngine:
             )
         finally:
             if owns_session:
-                await active_session.close()
+                # CR-CODE-04：观察器退出断连清理有界等待，超时或异常绝不阻塞取消且绝不覆盖已判定的观察结果
+                try:
+                    await asyncio.wait_for(
+                        active_session.close(),
+                        timeout=self.WATCH_CLOSE_TIMEOUT_SECONDS,
+                    )
+                except (asyncio.TimeoutError, Exception) as close_exc:
+                    logger.warning(
+                        f"watch_human_verify session close timed out or failed: {close_exc}"
+                    )
+                    active_session.client = None
+
+    async def watch_human_verify(
+        self,
+        account: Account,
+        group: Group,
+        *,
+        bot_identifier: Optional[str] = None,
+        human_verify_keywords: Optional[list[str]] = None,
+        duration_seconds: float,
+        poll_interval_seconds: float = 2.0,
+        after_message_id: Optional[int] = None,
+        recheck_message_ids: Optional[set[int]] = None,
+        own_sent_msg_ids: Optional[set[int]] = None,
+        own_sent_msg_accounts: Optional[dict[int, int]] = None,
+        own_account_names: Optional[dict[int, str]] = None,
+        stop_event: Optional[asyncio.Event] = None,
+        absolute_deadline: Optional[float] = None,
+        clock: Optional[Callable[[], float]] = None,
+        session: Optional[TelethonSendSession] = None,
+    ) -> InteractiveResult:
+        """
+        CR-PLAN-01 专用可中断 P1 反挂机等待观察器（用于前置唤醒间隔与占用跨分钟等待期）：
+        - 零 DB Session，仅只读轮询 Telegram 并响应 stop_event / absolute_deadline；
+        - 覆盖 Bot 强类型过滤、Topic 双游标全群补扫、recheck_message_ids 原地编辑重判及跨参与账号精准归因；
+        - 瞬时通信异常记录 WARNING 并退化为可中断等待至剩余时间结束，不提前跳过等待或误中断正常重试。
+        """
+        start = time_module.time()
+        loop = asyncio.get_running_loop()
+        now_fn = clock or loop.time
+        wait_dur = max(0.0, float(duration_seconds))
+        wait_deadline = now_fn() + wait_dur
+        if absolute_deadline is not None:
+            wait_deadline = min(wait_deadline, float(absolute_deadline))
+        # CR-CODE-09：区分正常等待结束时间 wait_deadline 与有界 I/O 截止时间 io_deadline：
+        # 允许最后一个轮询间隔结束后完成一次有界 P1 复检与新消息拉取，但仍严格受 stop_event 与业务 absolute_deadline 约束
+        final_sweep_grace = min(
+            self.WATCH_FINAL_SWEEP_GRACE_SECONDS,
+            max(float(poll_interval_seconds), 0.5),
+        )
+        io_deadline = wait_deadline + final_sweep_grace
+        if absolute_deadline is not None:
+            io_deadline = min(io_deadline, float(absolute_deadline))
+
+        if stop_event is not None and stop_event.is_set():
+            return InteractiveResult(
+                success=False,
+                status="aborted",
+                error="等待期间被中止",
+                execution_time_ms=(time_module.time() - start) * 1000,
+                max_seen_msg_id=after_message_id,
+            )
+
+        hv_kws = [str(k).strip() for k in (human_verify_keywords or []) if str(k).strip()]
+        if wait_dur <= 0.0:
+            return InteractiveResult(
+                success=True,
+                status="completed",
+                execution_time_ms=(time_module.time() - start) * 1000,
+                max_seen_msg_id=after_message_id,
+            )
+
+        if not hv_kws:
+            rem = max(0.0, wait_deadline - now_fn())
+            ok_sleep = await self._interruptible_sleep(rem, stop_event)
+            if not ok_sleep:
+                return InteractiveResult(
+                    success=False,
+                    status="aborted",
+                    error="等待期间被中止",
+                    execution_time_ms=(time_module.time() - start) * 1000,
+                    max_seen_msg_id=after_message_id,
+                )
+            return InteractiveResult(
+                success=True,
+                status="completed",
+                execution_time_ms=(time_module.time() - start) * 1000,
+                max_seen_msg_id=after_message_id,
+            )
+
+        owns_session = session is None
+        active_session = session or TelethonSendSession(account=account)
+        self_acc_id = getattr(account, "id", None)
+        own_ids: set[int] = {
+            int(mid)
+            for mid in (own_sent_msg_ids or set())
+            if isinstance(mid, int) and not isinstance(mid, bool) and mid > 0
+        }
+        own_msg_acc_map: dict[int, int] = {
+            int(k): int(v)
+            for k, v in (own_sent_msg_accounts or {}).items()
+            if isinstance(k, int) and not isinstance(k, bool) and k > 0 and v is not None
+        }
+        pinned_recheck_ids: set[int] = {
+            int(x)
+            for x in (recheck_message_ids or set())
+            if isinstance(x, int) and not isinstance(x, bool) and x > 0
+        }
+        recent_recheck_ids: OrderedDict[int, None] = OrderedDict()
+
+        max_seen = int(after_message_id) if isinstance(after_message_id, int) and after_message_id > 0 else 0
+        seen_msg_texts: dict[int, str] = {}
+        fetched_senders: dict[Any, Any] = {}
+        account_name = (getattr(account, "name", None) or "").strip()
+
+        def _track_recheck(mid_int: int) -> None:
+            if mid_int in pinned_recheck_ids:
+                return
+            recent_recheck_ids[mid_int] = None
+            recent_recheck_ids.move_to_end(mid_int)
+            while len(recent_recheck_ids) > self.MAX_PENDING_RECHECK_IDS:
+                recent_recheck_ids.popitem(last=False)
+
+        def _make_aborted_res() -> InteractiveResult:
+            return InteractiveResult(
+                success=False,
+                status="aborted",
+                error="等待期间被中止",
+                execution_time_ms=(time_module.time() - start) * 1000,
+                max_seen_msg_id=max_seen or after_message_id,
+            )
+
+        def _make_completed_res() -> InteractiveResult:
+            return InteractiveResult(
+                success=True,
+                status="completed",
+                execution_time_ms=(time_module.time() - start) * 1000,
+                max_seen_msg_id=max_seen or after_message_id,
+            )
+
+        try:
+            aborted_io, timed_out_io, client = await self._await_with_stop(
+                active_session.ensure_client(),
+                stop_event=stop_event,
+                deadline=io_deadline,
+                clock=now_fn,
+            )
+            if aborted_io:
+                return _make_aborted_res()
+            if timed_out_io:
+                return _make_completed_res()
+            if not client:
+                rem = max(0.0, wait_deadline - now_fn())
+                ok_sleep = await self._interruptible_sleep(rem, stop_event)
+                return InteractiveResult(
+                    success=ok_sleep,
+                    status="completed" if ok_sleep else "aborted",
+                    error=None if ok_sleep else "等待期间被中止",
+                    execution_time_ms=(time_module.time() - start) * 1000,
+                    max_seen_msg_id=max_seen or after_message_id,
+                )
+
+            cached = active_session.resolved_targets.get(group.id)
+            if cached is not None:
+                entity, topic_id = cached
+            else:
+                aborted_io, timed_out_io, entity = await self._await_with_stop(
+                    self._resolve_entity(client, group),
+                    stop_event=stop_event,
+                    deadline=io_deadline,
+                    clock=now_fn,
+                )
+                if aborted_io:
+                    return _make_aborted_res()
+                if timed_out_io:
+                    return _make_completed_res()
+                aborted_io, timed_out_io, topic_id = await self._await_with_stop(
+                    self._resolve_topic_id(client, group, entity),
+                    stop_event=stop_event,
+                    deadline=io_deadline,
+                    clock=now_fn,
+                )
+                if aborted_io:
+                    return _make_aborted_res()
+                if timed_out_io:
+                    return _make_completed_res()
+                if group.id is not None:
+                    active_session.resolved_targets[group.id] = (entity, topic_id)
+
+            aborted_io, timed_out_io, self_user_id = await self._await_with_stop(
+                active_session.ensure_self_user_id(client),
+                stop_event=stop_event,
+                deadline=io_deadline,
+                clock=now_fn,
+            )
+            if aborted_io:
+                return _make_aborted_res()
+            if timed_out_io:
+                return _make_completed_res()
+            aborted_io, timed_out_io, bot_filter = await self._await_with_stop(
+                self._resolve_bot_filter(client, active_session, bot_identifier),
+                stop_event=stop_event,
+                deadline=io_deadline,
+                clock=now_fn,
+            )
+            if aborted_io:
+                return _make_aborted_res()
+            if timed_out_io:
+                return _make_completed_res()
+            self_extra_handles: list[str] = []
+            if active_session.self_last_name:
+                self_extra_handles.append(active_session.self_last_name)
+            if active_session.self_full_name:
+                self_extra_handles.append(active_session.self_full_name)
+            if active_session.self_first_name and active_session.self_last_name:
+                self_extra_handles.append(
+                    f"{active_session.self_first_name}{active_session.self_last_name}"
+                )
+            self_extra_handles.extend(active_session.self_extra_usernames)
+            self_extra_handles.extend(self._extract_account_identity_handles(account))
+
+            min_id = max_seen
+            if min_id <= 0:
+                aborted_io, timed_out_io, latest = await self._await_with_stop(
+                    self._fetch_recent_messages(client, entity, min_id=0, limit=1),
+                    stop_event=stop_event,
+                    deadline=io_deadline,
+                    clock=now_fn,
+                )
+                if aborted_io:
+                    return _make_aborted_res()
+                if timed_out_io:
+                    return _make_completed_res()
+                if latest:
+                    fid = getattr(latest[0], "id", None)
+                    if isinstance(fid, int) and not isinstance(fid, bool) and fid > 0:
+                        min_id = fid
+                        max_seen = fid
+
+            is_non_general_topic = topic_id is not None and int(topic_id) > 1
+            topic_scan_cursor = min_id
+            global_scan_cursor = min_id
+            unmatched_topic_polls = 0
+
+            async def _scan_p1_messages(msgs: list[Any]) -> Optional[InteractiveResult]:
+                for msg in msgs:
+                    mid = getattr(msg, "id", None)
+                    if not isinstance(mid, int) or isinstance(mid, bool):
+                        continue
+                    if mid <= min_id and mid not in pinned_recheck_ids and mid not in recent_recheck_ids:
+                        continue
+                    text = self._get_message_text(msg)
+                    if seen_msg_texts.get(mid) == text:
+                        continue
+                    sender_peer = self._extract_message_sender_peer(msg)
+                    if self._is_self_message(msg, self_user_id, sender_peer):
+                        continue
+                    ab_bf, to_bf, bf_res = await self._await_with_stop(
+                        self._message_matches_bot_filter(msg, bot_filter, fetched_senders),
+                        stop_event=stop_event,
+                        deadline=io_deadline,
+                        clock=now_fn,
+                    )
+                    if ab_bf:
+                        return _make_aborted_res()
+                    if to_bf:
+                        return _make_completed_res()
+                    bot_ok, _eff_peer, _eff_sender = bf_res
+                    if not bot_ok:
+                        continue
+                    if not self._message_matches_topic(
+                        msg, topic_id, None, own_sent_msg_ids=own_ids
+                    ):
+                        continue
+
+                    seen_msg_texts[mid] = text
+                    _track_recheck(mid)
+
+                    reply_to = getattr(msg, "reply_to", None)
+                    reply_msg_id = (
+                        getattr(reply_to, "reply_to_msg_id", None) if reply_to else None
+                    )
+                    reply_msg_int = (
+                        int(reply_msg_id)
+                        if isinstance(reply_msg_id, int) and not isinstance(reply_msg_id, bool)
+                        else None
+                    )
+                    hv_target_acc_id: Optional[int] = None
+                    if reply_msg_int is not None and reply_msg_int in own_ids:
+                        hv_target_acc_id = own_msg_acc_map.get(reply_msg_int, self_acc_id)
+                    elif reply_msg_int is not None and (
+                        topic_id is None or reply_msg_int != int(topic_id)
+                    ):
+                        # 回复他人非本方消息：严格排除
+                        continue
+                    else:
+                        p1_ok, p1_target = self._resolve_p1_broadcast_target(
+                            msg,
+                            text,
+                            self_acc_id=self_acc_id,
+                            self_user_id=self_user_id,
+                            self_username=active_session.self_username,
+                            self_first_name=active_session.self_first_name,
+                            self_full_name=active_session.self_full_name,
+                            account_name=account_name,
+                            self_extra_handles=self_extra_handles,
+                            own_account_names=own_account_names,
+                            ownership_token=None,
+                        )
+                        if not p1_ok:
+                            continue
+                        hv_target_acc_id = p1_target
+
+                    hv_eval = evaluate_reply_text(text, human_verify_keywords=hv_kws)
+                    if hv_eval["matched_status"] == "human_verify":
+                        return InteractiveResult(
+                            success=False,
+                            status="human_verify",
+                            bot_reply_text=text[:MAX_STORED_BOT_REPLY_LENGTH],
+                            bot_reply_msg_id=mid,
+                            bot_reply_date=self._extract_message_date(msg),
+                            matched_keywords=hv_eval["matched_keywords"],
+                            error=f"等待期间命中反挂机验证关键词: {', '.join(hv_eval['matched_keywords'])}",
+                            execution_time_ms=(time_module.time() - start) * 1000,
+                            human_verify_account_id=hv_target_acc_id or self_acc_id,
+                            max_seen_msg_id=max(max_seen, mid),
+                        )
+                return None
+
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    return _make_aborted_res()
+                # CR-CODE-09：在每轮入口判定本轮是否已处于 wait_deadline 之后的最终复检轮
+                is_final_sweep = now_fn() >= wait_deadline
+
+                round_msgs: dict[int, Any] = {}
+                watch_recheck_targets = sorted(pinned_recheck_ids | set(recent_recheck_ids.keys()))
+                if watch_recheck_targets:
+                    aborted_io, timed_out_io, rechecked = await self._await_with_stop(
+                        self._fetch_messages_by_ids(client, entity, watch_recheck_targets),
+                        stop_event=stop_event,
+                        deadline=io_deadline,
+                        clock=now_fn,
+                    )
+                    if aborted_io:
+                        return _make_aborted_res()
+                    if timed_out_io:
+                        return _make_completed_res()
+                    for msg in rechecked:
+                        mid = getattr(msg, "id", None)
+                        if isinstance(mid, int) and not isinstance(mid, bool):
+                            if seen_msg_texts.get(mid) != self._get_message_text(msg):
+                                round_msgs[mid] = msg
+
+                used_topic_filter = False
+                if is_non_general_topic:
+                    fetched_main, topic_scan_cursor, used_topic_filter, aborted_mid = (
+                        await self._poll_paginated_messages(
+                            client,
+                            entity,
+                            cursor=topic_scan_cursor,
+                            reply_to=int(topic_id),
+                            stop_event=stop_event,
+                            page_limit=self.POLL_PAGE_LIMIT,
+                            max_pages=self.POLL_MAX_PAGES,
+                            deadline=io_deadline,
+                            clock=now_fn,
+                        )
+                    )
+                else:
+                    fetched_main, topic_scan_cursor, _, aborted_mid = (
+                        await self._poll_paginated_messages(
+                            client,
+                            entity,
+                            cursor=topic_scan_cursor,
+                            reply_to=None,
+                            stop_event=stop_event,
+                            page_limit=self.POLL_PAGE_LIMIT,
+                            max_pages=self.POLL_MAX_PAGES,
+                            deadline=io_deadline,
+                            clock=now_fn,
+                        )
+                    )
+                if aborted_mid:
+                    return _make_aborted_res()
+                for msg in fetched_main:
+                    mid = getattr(msg, "id", None)
+                    if isinstance(mid, int) and not isinstance(mid, bool) and mid > min_id:
+                        if mid > max_seen:
+                            max_seen = mid
+                        round_msgs[mid] = msg
+                if is_non_general_topic and not used_topic_filter:
+                    global_scan_cursor = max(global_scan_cursor, topic_scan_cursor)
+
+                ordered_stage1 = [round_msgs[k] for k in sorted(round_msgs.keys())]
+                hv_hit = await _scan_p1_messages(ordered_stage1)
+                if hv_hit is not None:
+                    return hv_hit
+
+                did_global_fallback = False
+                rem_before_fb = wait_deadline - now_fn()
+                need_global_fb = (
+                    is_non_general_topic
+                    and used_topic_filter
+                    and (
+                        (unmatched_topic_polls + 1) >= self.TOPIC_FALLBACK_POLL_INTERVAL
+                        or rem_before_fb <= max(poll_interval_seconds * 1.5, 1.5)
+                    )
+                )
+                if need_global_fb:
+                    did_global_fallback = True
+                    unmatched_topic_polls = 0
+                    fetched_global, global_scan_cursor, _, aborted_mid = (
+                        await self._poll_paginated_messages(
+                            client,
+                            entity,
+                            cursor=global_scan_cursor,
+                            reply_to=None,
+                            stop_event=stop_event,
+                            page_limit=self.POLL_PAGE_LIMIT,
+                            max_pages=self.POLL_MAX_PAGES,
+                            deadline=io_deadline,
+                            clock=now_fn,
+                        )
+                    )
+                    if aborted_mid:
+                        return _make_aborted_res()
+                    extra_msgs: list[Any] = []
+                    for msg in fetched_global:
+                        mid = getattr(msg, "id", None)
+                        if isinstance(mid, int) and not isinstance(mid, bool) and mid > min_id:
+                            if mid > max_seen:
+                                max_seen = mid
+                            if mid not in round_msgs or self._get_message_text(msg) != self._get_message_text(round_msgs[mid]):
+                                round_msgs[mid] = msg
+                                extra_msgs.append(msg)
+                    if extra_msgs:
+                        extra_msgs.sort(key=lambda m: int(getattr(m, "id")))
+                        hv_hit2 = await _scan_p1_messages(extra_msgs)
+                        if hv_hit2 is not None:
+                            return hv_hit2
+
+                if is_non_general_topic and used_topic_filter and not did_global_fallback:
+                    unmatched_topic_polls += 1
+
+                if is_final_sweep:
+                    # 已完成 wait_deadline 之后的最终有界复检轮，直接退出（严禁无限循环）
+                    return _make_completed_res()
+
+                remaining = wait_deadline - now_fn()
+                if remaining <= 0:
+                    # CR-CODE-09：本轮在 wait_deadline 之前开始、网络 I/O 期间跨过 wait_deadline：
+                    # 若仍在 io_deadline 预算内，不睡眠立即补跑一次以 wait_deadline 之后为起点的最终复检
+                    if now_fn() < io_deadline:
+                        continue
+                    return _make_completed_res()
+                ok_sleep = await self._interruptible_sleep(
+                    min(max(poll_interval_seconds, 0.05), remaining), stop_event
+                )
+                if not ok_sleep:
+                    return _make_aborted_res()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"watch_human_verify polling transient error, degrading to sleep: {exc}")
+            rem = max(0.0, wait_deadline - now_fn())
+            ok_sleep = await self._interruptible_sleep(rem, stop_event)
+            return InteractiveResult(
+                success=ok_sleep,
+                status="completed" if ok_sleep else "aborted",
+                error=None if ok_sleep else "等待期间被中止",
+                execution_time_ms=(time_module.time() - start) * 1000,
+                max_seen_msg_id=max_seen or after_message_id,
+            )
+        finally:
+            if owns_session:
+                # CR-CODE-04：观察器退出断连清理有界等待，超时或异常绝不阻塞取消且绝不覆盖已判定的观察结果
+                try:
+                    await asyncio.wait_for(
+                        active_session.close(),
+                        timeout=self.WATCH_CLOSE_TIMEOUT_SECONDS,
+                    )
+                except (asyncio.TimeoutError, Exception) as close_exc:
+                    logger.warning(
+                        f"watch_human_verify session close timed out or failed: {close_exc}"
+                    )
+                    active_session.client = None
 
     async def wait_for_bot_message(
         self,
@@ -2429,17 +3245,42 @@ class MessageEngine:
             has_success_matcher = bool(keywords or extract_vars or match_token)
             account_name = (getattr(account, "name", None) or "").strip()
             observer_acc_id = getattr(account, "id", None)
+            self_extra_handles: list[str] = []
+            if active_session.self_last_name:
+                self_extra_handles.append(active_session.self_last_name)
+            if active_session.self_full_name:
+                self_extra_handles.append(active_session.self_full_name)
+            if active_session.self_first_name and active_session.self_last_name:
+                self_extra_handles.append(
+                    f"{active_session.self_first_name}{active_session.self_last_name}"
+                )
+            self_extra_handles.extend(active_session.self_extra_usernames)
+            self_extra_handles.extend(self._extract_account_identity_handles(account))
 
             loop = asyncio.get_running_loop()
             deadline = loop.time() + max(duration_seconds, 0.05)
-            # CR-C01：consumed_ids 仅在单轮仲裁结束后提交（保留跨轮已消费保护，不屏蔽同轮补扫对同 ID 较新编辑版本的覆盖重判）
-            consumed_ids: set[int] = set()
+            # CR-C01 / CR-PLAN-02 / CR-CODE-02：分离永不淘汰的 pinned_recheck_ids（exclude_set）与有界近期重查队列
+            seen_msg_texts: dict[int, str] = {}
+            pinned_recheck_ids: set[int] = {
+                int(ex_id)
+                for ex_id in exclude_set
+                if isinstance(ex_id, int) and not isinstance(ex_id, bool) and ex_id > 0
+            }
+            recheck_ids: OrderedDict[int, None] = OrderedDict()
             is_non_general_topic = topic_id is not None and int(topic_id) > 1
             topic_scan_cursor = min_id
             global_scan_cursor = min_id
             unmatched_topic_polls = 0
             fetched_senders: dict[Any, Any] = {}
             diag = _PollDiagnostics()
+
+            def _track_wait_recheck(mid_int: int) -> None:
+                if mid_int in pinned_recheck_ids:
+                    return
+                recheck_ids[mid_int] = None
+                recheck_ids.move_to_end(mid_int)
+                while len(recheck_ids) > self.MAX_PENDING_RECHECK_IDS:
+                    recheck_ids.popitem(last=False)
 
             async def _prepare_wait_candidates(batch_msgs: list[Any]) -> list[dict[str, Any]]:
                 prepared: list[dict[str, Any]] = []
@@ -2449,7 +3290,8 @@ class MessageEngine:
                         diag.record("other_excluded")
                         continue
                     msg_id_int = int(msg_id)
-                    if msg_id_int <= min_id or msg_id_int in consumed_ids or msg_id_int in exclude_set:
+                    is_business_excluded = msg_id_int in exclude_set
+                    if msg_id_int <= min_id and not is_business_excluded:
                         diag.record("other_excluded")
                         continue
 
@@ -2459,6 +3301,9 @@ class MessageEngine:
                         continue
 
                     text = self._get_message_text(msg)
+                    if seen_msg_texts.get(msg_id_int) == text:
+                        diag.record("seen_unchanged")
+                        continue
                     bot_ok, effective_peer, effective_sender = await self._message_matches_bot_filter(
                         msg, bot_filter, fetched_senders
                     )
@@ -2514,29 +3359,31 @@ class MessageEngine:
                         )
                         continue
 
-                    mentioned_participant_id = self._find_mentioned_account_id(
-                        text, own_account_names
-                    )
-                    if ownership == "direct_own_reply" and reply_msg_int in own_msg_acc_map:
-                        hv_target_acc_id: Optional[int] = own_msg_acc_map[reply_msg_int]
-                    elif mentioned_participant_id is not None:
-                        hv_target_acc_id = mentioned_participant_id
-                    else:
-                        hv_target_acc_id = observer_acc_id
-
-                    check_hv = ownership in (
-                        "direct_own_reply",
-                        "owned_broadcast",
-                        "shared_broadcast",
-                    ) or (
-                        ownership == "reply_to_other" and not ignore_replies_to_others
-                    ) or (
-                        ownership == "unowned_broadcast"
-                        and (
-                            (bool(account_name) and account_name in text)
-                            or mentioned_participant_id is not None
+                    if ownership == "direct_own_reply":
+                        hv_target_acc_id: Optional[int] = own_msg_acc_map.get(
+                            reply_msg_int, observer_acc_id
                         )
-                    )
+                        check_hv = True
+                    elif ownership == "reply_to_other":
+                        hv_target_acc_id = observer_acc_id
+                        check_hv = not ignore_replies_to_others
+                    else:
+                        # CR-CODE-01：普通 wait 广播统一复用 _resolve_p1_broadcast_target，杜绝外部 @X 归因 shared_broadcast 误停观察账号
+                        p1_ok, p1_target = self._resolve_p1_broadcast_target(
+                            msg,
+                            text,
+                            self_acc_id=observer_acc_id,
+                            self_user_id=self_user_id,
+                            self_username=active_session.self_username,
+                            self_first_name=active_session.self_first_name,
+                            self_full_name=active_session.self_full_name,
+                            account_name=account_name,
+                            self_extra_handles=self_extra_handles,
+                            own_account_names=own_account_names,
+                            ownership_token=ownership_token,
+                        )
+                        check_hv = p1_ok
+                        hv_target_acc_id = p1_target
 
                     prepared.append(
                         {
@@ -2550,6 +3397,7 @@ class MessageEngine:
                             "check_hv": check_hv,
                             "effective_peer": effective_peer,
                             "effective_sender": effective_sender,
+                            "business_excluded": is_business_excluded or (msg_id_int <= min_id),
                         }
                     )
                 return prepared
@@ -2627,17 +3475,42 @@ class MessageEngine:
 
                 round_msgs: dict[int, Any] = {}
                 stage1_msgs: list[Any] = []
+                # CR-PLAN-02 / CR-CODE-02：重查 pinned_recheck_ids（永不淘汰）与有界近期重查队列以检出原地编辑为反挂机
+                wait_recheck_targets = sorted(pinned_recheck_ids | set(recheck_ids.keys()))
+                if wait_recheck_targets:
+                    diag.recheck_polls += 1
+                    rechecked_wait = await self._fetch_messages_by_ids(
+                        client, entity, wait_recheck_targets
+                    )
+                    for msg in rechecked_wait:
+                        mid = getattr(msg, "id", None)
+                        if not isinstance(mid, int) or isinstance(mid, bool):
+                            continue
+                        if seen_msg_texts.get(mid) != self._get_message_text(msg):
+                            round_msgs[mid] = msg
+                            stage1_msgs.append(msg)
+
                 for msg in fetched_main:
                     mid = getattr(msg, "id", None)
                     if not isinstance(mid, int) or isinstance(mid, bool):
                         diag.record("other_excluded")
                         continue
-                    if mid <= min_id or mid in consumed_ids or mid in exclude_set:
+                    if mid <= min_id and mid not in exclude_set:
                         diag.record("other_excluded")
                         continue
-                    round_msgs[mid] = msg
-                    stage1_msgs.append(msg)
+                    new_text = self._get_message_text(msg)
+                    if seen_msg_texts.get(mid) == new_text:
+                        diag.record("seen_unchanged")
+                        continue
+                    if mid not in round_msgs:
+                        round_msgs[mid] = msg
+                        stage1_msgs.append(msg)
+                    elif new_text != self._get_message_text(round_msgs[mid]):
+                        round_msgs[mid] = msg
+                        stage1_msgs = [m for m in stage1_msgs if getattr(m, "id", None) != mid]
+                        stage1_msgs.append(msg)
 
+                stage1_msgs.sort(key=lambda m: int(getattr(m, "id")))
                 prepared_items = await _prepare_wait_candidates(stage1_msgs)
                 hv_res = _check_wait_p1(prepared_items)
                 if hv_res is not None:
@@ -2683,13 +3556,17 @@ class MessageEngine:
                         if not isinstance(mid, int) or isinstance(mid, bool):
                             diag.record("other_excluded")
                             continue
-                        if mid <= min_id or mid in consumed_ids or mid in exclude_set:
+                        if mid <= min_id and mid not in exclude_set:
                             diag.record("other_excluded")
+                            continue
+                        new_text = self._get_message_text(msg)
+                        if seen_msg_texts.get(mid) == new_text:
+                            diag.record("seen_unchanged")
                             continue
                         if mid not in round_msgs:
                             round_msgs[mid] = msg
                             stage2_delta.append(msg)
-                        elif self._get_message_text(msg) != self._get_message_text(round_msgs[mid]):
+                        elif new_text != self._get_message_text(round_msgs[mid]):
                             # CR-C01：同轮全群补扫看到同 ID 较新版本时替换旧候选，清除过期业务候选并重判 P1
                             round_msgs[mid] = msg
                             replaced_ids.add(mid)
@@ -2709,6 +3586,9 @@ class MessageEngine:
 
                 # 合并去重并按 msg_id 升序排列后：全轮 P1 已优先查毕；按用户裁决保留原版逐条升序 P2(early_exit) -> P3(内容匹配) 契约
                 for item in prepared_items:
+                    if item.get("business_excluded"):
+                        diag.record("other_excluded")
+                        continue
                     text = item["text"]
                     stored_text = item["stored_text"]
                     msg_id_int = item["msg_id"]
@@ -2757,13 +3637,14 @@ class MessageEngine:
                         )
                         continue
 
+                    # CR-CODE-01：所有合格 P1 消息已在 _check_wait_p1 经统一身份裁决检出；此处严禁重判 human_verify
                     eval_res = evaluate_reply_text(
                         text,
                         extract_vars=extract_vars,
                         required_vars=required_vars,
                         success_keywords=keywords or [],
                         failure_keywords=failure_keywords or [],
-                        human_verify_keywords=human_verify_keywords or [],
+                        human_verify_keywords=[],
                     )
                     m_status = eval_res["matched_status"]
                     if m_status == "human_verify":
@@ -2819,8 +3700,10 @@ class MessageEngine:
                         collect_sample=True,
                     )
 
-                # 单轮结束未命中终态时，再统一提交跨轮已消费 ID 保护
-                consumed_ids.update(round_msgs.keys())
+                # 单轮结束未命中终态时，更新 seen_msg_texts（允许原地编辑重判 P1）并登记有界重查
+                for r_mid, r_msg in round_msgs.items():
+                    seen_msg_texts[r_mid] = self._get_message_text(r_msg)
+                    _track_wait_recheck(r_mid)
 
                 if is_non_general_topic and used_topic_filter and not did_global_fallback:
                     unmatched_topic_polls += 1
@@ -2875,7 +3758,17 @@ class MessageEngine:
             )
         finally:
             if owns_session:
-                await active_session.close()
+                # CR-CODE-04：观察器退出断连清理有界等待，超时或异常绝不阻塞取消且绝不覆盖已判定的观察结果
+                try:
+                    await asyncio.wait_for(
+                        active_session.close(),
+                        timeout=self.WATCH_CLOSE_TIMEOUT_SECONDS,
+                    )
+                except (asyncio.TimeoutError, Exception) as close_exc:
+                    logger.warning(
+                        f"watch_human_verify session close timed out or failed: {close_exc}"
+                    )
+                    active_session.client = None
 
     @staticmethod
     async def _fetch_messages_after_with_meta(
@@ -3011,6 +3904,8 @@ class MessageEngine:
         stop_event: Optional[asyncio.Event],
         page_limit: int = POLL_PAGE_LIMIT,
         max_pages: int = POLL_MAX_PAGES,
+        deadline: Optional[float] = None,
+        clock: Optional[Callable[[], float]] = None,
     ) -> tuple[list[Any], int, bool, bool]:
         """有界升序分页拉取新消息，返回 (messages, next_cursor, used_topic_filter, aborted)。"""
         collected: list[Any] = []
@@ -3019,13 +3914,27 @@ class MessageEngine:
         for _page in range(max_pages):
             if stop_event is not None and stop_event.is_set():
                 return collected, cur, used_topic_filter, True
-            batch, used_tf = await cls._fetch_messages_after_with_meta(
+            fetch_coro = cls._fetch_messages_after_with_meta(
                 client,
                 entity,
                 min_id=cur,
                 limit=page_limit,
                 reply_to=reply_to,
             )
+            if stop_event is not None or deadline is not None:
+                aborted_io, timed_out_io, fetch_res = await cls._await_with_stop(
+                    fetch_coro,
+                    stop_event=stop_event,
+                    deadline=deadline,
+                    clock=clock,
+                )
+                if aborted_io:
+                    return collected, cur, used_topic_filter, True
+                if timed_out_io:
+                    return collected, cur, used_topic_filter, False
+                batch, used_tf = fetch_res
+            else:
+                batch, used_tf = await fetch_coro
             used_topic_filter = used_tf
             if not batch:
                 break
@@ -3142,7 +4051,13 @@ class MessageEngine:
                     sent_message_id = getattr(msg, "id", None)
 
                 if owns_client:
-                    await client.disconnect()
+                    # CR-CODE-03：已确认发送成功后的连接清理异常绝不得回退进入重试循环触发重复发送
+                    try:
+                        await client.disconnect()
+                    except Exception as disc_exc:
+                        logger.warning(
+                            f"Telethon post-send disconnect failed (msg_id={sent_message_id}): {disc_exc}"
+                        )
 
                 logger.info(
                     f"Telethon: sent to {group.chat_id or group.username}, msg_id={sent_message_id}"

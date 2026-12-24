@@ -34,6 +34,8 @@ const KNOWN_STEP_KEYS = new Set([
   "target_scope",
   "target_group",
   "execution_mode",
+  "pre_send_command",
+  "pre_send_delay_seconds",
   "command",
   "delay_between_members",
   "wait_reply",
@@ -92,6 +94,13 @@ const KNOWN_WAIT_REPLY_KEYS = new Set([
   "ownership_match",
   "allow_broadcast_keywords",
   "keep_reply_for_wait",
+  "retry_keywords",
+  "retry_delay_regex",
+  "retry_delay_unit",
+  "retry_delay_buffer_seconds",
+  "retry_default_delay_seconds",
+  "retry_max_delay_seconds",
+  "max_retry_attempts",
 ]);
 
 const CONDITION_OP_OPTIONS: { label: string; value: ConditionOp }[] = [
@@ -988,9 +997,58 @@ export function PlaybookStepEditor({
                   items={[
                     {
                       key: "adv_send",
-                      label: "动态参与名单与时间窗约束（可选）",
+                      label: "前置唤醒、动态参与名单与时间窗约束（可选）",
                       children: (
                         <Space direction="vertical" style={{ width: "100%" }} size="small">
+                          <Space wrap>
+                            <Input
+                              size="small"
+                              style={{ width: 240 }}
+                              addonBefore="前置唤醒命令"
+                              placeholder="防闭关吞首条，如 1（仅首轮发一次）"
+                              value={step.pre_send_command ?? ""}
+                              onChange={(e) => {
+                                const trimmed = e.target.value.trim();
+                                if (!trimmed) {
+                                  updateStep(idx, {
+                                    pre_send_command: undefined,
+                                    pre_send_delay_seconds: undefined,
+                                  });
+                                } else {
+                                  updateStep(idx, {
+                                    pre_send_command: e.target.value,
+                                    pre_send_delay_seconds:
+                                      step.pre_send_delay_seconds !== null &&
+                                      step.pre_send_delay_seconds !== undefined
+                                        ? step.pre_send_delay_seconds
+                                        : 1.5,
+                                  });
+                                }
+                              }}
+                            />
+                            {step.pre_send_command && (
+                              <InputNumber
+                                size="small"
+                                min={0}
+                                max={30}
+                                step={0.5}
+                                style={{ width: 175 }}
+                                addonBefore="唤醒间隔(s)"
+                                value={
+                                  step.pre_send_delay_seconds !== null &&
+                                  step.pre_send_delay_seconds !== undefined
+                                    ? step.pre_send_delay_seconds
+                                    : 1.5
+                                }
+                                onChange={(v) =>
+                                  updateStep(idx, {
+                                    pre_send_delay_seconds:
+                                      v !== null && v !== undefined ? Number(v) : undefined,
+                                  })
+                                }
+                              />
+                            )}
+                          </Space>
                           <Space wrap>
                             <Input
                               size="small"
@@ -1268,6 +1326,189 @@ export function PlaybookStepEditor({
                         }
                       />
                     </Space>
+                    <Collapse
+                      size="small"
+                      style={{ marginTop: 8 }}
+                      defaultActiveKey={
+                        (step.wait_reply.retry_keywords?.length ?? 0) > 0
+                          ? ["busy_retry"]
+                          : []
+                      }
+                      items={[
+                        {
+                          key: "busy_retry",
+                          label: "占用/可重试延迟重试（可选，需开启账号独占锁）",
+                          children: (
+                            <Space direction="vertical" style={{ width: "100%" }} size="small">
+                              <Space wrap style={{ width: "100%" }}>
+                                <Select
+                                  size="small"
+                                  mode="tags"
+                                  style={{ minWidth: 260 }}
+                                  placeholder="占用/重试关键词，如 正在占用, 稍后重试"
+                                  value={step.wait_reply.retry_keywords ?? []}
+                                  onChange={(v) => {
+                                    const cleaned = v.map((s) => s.trim()).filter(Boolean);
+                                    if (cleaned.length === 0) {
+                                      const nextWr = { ...step.wait_reply };
+                                      delete nextWr.retry_keywords;
+                                      delete nextWr.retry_delay_regex;
+                                      delete nextWr.retry_delay_unit;
+                                      delete nextWr.retry_delay_buffer_seconds;
+                                      delete nextWr.retry_default_delay_seconds;
+                                      delete nextWr.retry_max_delay_seconds;
+                                      delete nextWr.max_retry_attempts;
+                                      updateStep(idx, { wait_reply: nextWr });
+                                    } else {
+                                      updateStep(idx, {
+                                        wait_reply: {
+                                          ...step.wait_reply,
+                                          retry_keywords: cleaned,
+                                          max_retry_attempts:
+                                            step.wait_reply?.max_retry_attempts ?? 3,
+                                          retry_delay_unit:
+                                            step.wait_reply?.retry_delay_unit ?? "minutes",
+                                          retry_delay_buffer_seconds:
+                                            step.wait_reply?.retry_delay_buffer_seconds !==
+                                              null &&
+                                            step.wait_reply?.retry_delay_buffer_seconds !==
+                                              undefined
+                                              ? step.wait_reply.retry_delay_buffer_seconds
+                                              : 30,
+                                          retry_default_delay_seconds:
+                                            step.wait_reply?.retry_default_delay_seconds ?? 150,
+                                          retry_max_delay_seconds:
+                                            step.wait_reply?.retry_max_delay_seconds ?? 600,
+                                        },
+                                      });
+                                    }
+                                  }}
+                                />
+                                {(step.wait_reply.retry_keywords?.length ?? 0) > 0 && (
+                                  <InputNumber
+                                    size="small"
+                                    min={1}
+                                    max={10}
+                                    precision={0}
+                                    addonBefore="最多重试"
+                                    addonAfter="次"
+                                    style={{ width: 155 }}
+                                    value={step.wait_reply.max_retry_attempts ?? 3}
+                                    onChange={(v) =>
+                                      updateStep(idx, {
+                                        wait_reply: {
+                                          ...step.wait_reply,
+                                          max_retry_attempts:
+                                            v !== null && v !== undefined
+                                              ? Math.trunc(Number(v))
+                                              : 3,
+                                        },
+                                      })
+                                    }
+                                  />
+                                )}
+                              </Space>
+                              {(step.wait_reply.retry_keywords?.length ?? 0) > 0 && (
+                                <>
+                                  <Space wrap style={{ width: "100%" }}>
+                                    <Input
+                                      size="small"
+                                      style={{ width: 300, fontFamily: "monospace" }}
+                                      addonBefore="时长提取正则"
+                                      placeholder="如 稍等\\s*(\\d+)\\s*分钟"
+                                      value={step.wait_reply.retry_delay_regex ?? ""}
+                                      onChange={(e) =>
+                                        updateStep(idx, {
+                                          wait_reply: {
+                                            ...step.wait_reply,
+                                            retry_delay_regex: e.target.value || undefined,
+                                          },
+                                        })
+                                      }
+                                    />
+                                    <Select
+                                      size="small"
+                                      style={{ width: 130 }}
+                                      value={step.wait_reply.retry_delay_unit ?? "minutes"}
+                                      options={[
+                                        { label: "单位: 分钟", value: "minutes" },
+                                        { label: "单位: 秒", value: "seconds" },
+                                      ]}
+                                      onChange={(v) =>
+                                        updateStep(idx, {
+                                          wait_reply: {
+                                            ...step.wait_reply,
+                                            retry_delay_unit: v as "minutes" | "seconds",
+                                          },
+                                        })
+                                      }
+                                    />
+                                  </Space>
+                                  <Space wrap>
+                                    <InputNumber
+                                      size="small"
+                                      min={0}
+                                      max={600}
+                                      addonBefore="缓冲(s)"
+                                      style={{ width: 140 }}
+                                      value={
+                                        step.wait_reply.retry_delay_buffer_seconds !== null &&
+                                        step.wait_reply.retry_delay_buffer_seconds !== undefined
+                                          ? step.wait_reply.retry_delay_buffer_seconds
+                                          : 30
+                                      }
+                                      onChange={(v) =>
+                                        updateStep(idx, {
+                                          wait_reply: {
+                                            ...step.wait_reply,
+                                            retry_delay_buffer_seconds:
+                                              v !== null && v !== undefined ? Number(v) : 30,
+                                          },
+                                        })
+                                      }
+                                    />
+                                    <InputNumber
+                                      size="small"
+                                      min={1}
+                                      max={3600}
+                                      addonBefore="兜底(s)"
+                                      style={{ width: 140 }}
+                                      value={step.wait_reply.retry_default_delay_seconds ?? 150}
+                                      onChange={(v) =>
+                                        updateStep(idx, {
+                                          wait_reply: {
+                                            ...step.wait_reply,
+                                            retry_default_delay_seconds:
+                                              v !== null && v !== undefined ? Number(v) : 150,
+                                          },
+                                        })
+                                      }
+                                    />
+                                    <InputNumber
+                                      size="small"
+                                      min={1}
+                                      max={3600}
+                                      addonBefore="上限(s)"
+                                      style={{ width: 140 }}
+                                      value={step.wait_reply.retry_max_delay_seconds ?? 600}
+                                      onChange={(v) =>
+                                        updateStep(idx, {
+                                          wait_reply: {
+                                            ...step.wait_reply,
+                                            retry_max_delay_seconds:
+                                              v !== null && v !== undefined ? Number(v) : 600,
+                                          },
+                                        })
+                                      }
+                                    />
+                                  </Space>
+                                </>
+                              )}
+                            </Space>
+                          ),
+                        },
+                      ]}
+                    />
                   </Card>
                 )}
               </div>

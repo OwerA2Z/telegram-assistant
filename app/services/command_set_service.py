@@ -332,6 +332,7 @@ class CommandSetService:
                     steps=[s.model_dump() for s in pb_item.steps],
                     on_failure_steps=[s.model_dump() for s in pb_item.on_failure_steps],
                     vars=dict(pb_item.vars),
+                    exclusive_lock=pb_item.exclusive_lock,
                     quota_period=pb_item.quota_period,
                     quota_max_runs=pb_item.quota_max_runs,
                     quota_reset_time=pb_item.quota_reset_time,

@@ -208,10 +208,12 @@ async def test_ac01_guxiu_mixia_full_matrix(monkeypatch):
             await db.commit()
 
         mixia_def = _get_template_playbook("activity_guxiu_mixia")
-        # 压缩错峰以加速单测，不改变任何步骤语义
+        # 压缩错峰与前置唤醒间隔以加速单测，不改变任何步骤语义
         for st in mixia_def["steps"]:
             if st.get("delay_between_members"):
                 st["delay_between_members"] = [0.0, 0.0]
+            if st.get("pre_send_delay_seconds") is not None:
+                st["pre_send_delay_seconds"] = 0.0
         pb_id = await _create_pb_from_dict(raw_factory, mixia_def)
 
         cfg = get_settings()
@@ -227,6 +229,19 @@ async def test_ac01_guxiu_mixia_full_matrix(monkeypatch):
 
         # ---- 1a: 3人局默认 20000 ----
         executor = PlaybookExecutor()
+        pre_sent_seq: list[tuple[int, str]] = []
+        pre_msg_id_seq = {"n": 90}
+
+        async def mock_pre_send(account, group, content, **kwargs):
+            if kwargs.get("before_send_check"):
+                ab = await kwargs["before_send_check"]()
+                if ab:
+                    return me_module.SendResult(success=False, error=ab, aborted=True)
+            pre_sent_seq.append((account.id, content))
+            pre_msg_id_seq["n"] += 1
+            return me_module.SendResult(success=True, message_id=pre_msg_id_seq["n"])
+
+        monkeypatch.setattr(pe_module.message_engine, "send", mock_pre_send)
         sent_1a: list[tuple[int, str]] = []
         wait_after_ids_1a: list[Any] = []
 
@@ -257,6 +272,7 @@ async def test_ac01_guxiu_mixia_full_matrix(monkeypatch):
 
         run_1a = await executor.trigger_run(pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
         assert run_1a is not None and run_1a.status == PlaybookRunStatus.COMPLETED
+        assert pre_sent_seq == [(1, "1")]  # 前置唤醒仅队长首轮发 1 次，且不抢占 cursor_msg_id=100
         assert sent_1a == [
             (1, ".古修秘匣 20000"),
             (2, ".共探秘匣"),
@@ -267,7 +283,7 @@ async def test_ac01_guxiu_mixia_full_matrix(monkeypatch):
             (3, ".分宝"),
         ]
         assert sum(1 for _, c in sent_1a if c == ".破匣") == 1
-        assert wait_after_ids_1a == [100]  # CR-06：首次 wait(continue) 收到首发 sent_msg_id=100
+        assert wait_after_ids_1a == [100]  # CR-06：首次 wait(continue) 收到首发 sent_msg_id=100（非前置 1 的 ID）
         await _assert_all_locks_released(raw_factory)
 
         # 增加第 4 名不同主魂小号
@@ -1291,6 +1307,8 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
         for s in mixia_def["steps"]:
             if s.get("delay_between_members"):
                 s["delay_between_members"] = [0.0, 0.0]
+            if s.get("pre_send_delay_seconds") is not None:
+                s["pre_send_delay_seconds"] = 0.0
         mixia_pb_id = await _create_pb_from_dict(raw_factory, mixia_def)
 
         clock_4a = _FakeClock()
@@ -1309,7 +1327,13 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
             await exec_4a.trigger_run(mixia_pb_id, 1, raw_factory, enforce_rate_limit_check=True)
 
         sent_4a: list[tuple[int, str]] = []
+        pre_sent_4a: list[tuple[int, str]] = []
         observed_sessions_4a: list[int] = []
+
+        async def send_pre_common(account, group, content, **kwargs):
+            observed_sessions_4a.append(tracker.active_sessions)
+            pre_sent_4a.append((account.id, content))
+            return me_module.SendResult(success=True, message_id=5)
 
         async def send_mixia_common(account, group, content, **kwargs):
             observed_sessions_4a.append(tracker.active_sessions)
@@ -1323,6 +1347,7 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
                 return InteractiveResult(True, "success", sent_message_id=10 + cnt * 2, bot_reply_text=f"入局({cnt+1}/4)", bot_reply_msg_id=11 + cnt * 2, extracted_vars={"join_count": str(cnt+1)})
             return InteractiveResult(True, "success", sent_message_id=20 + account.id, bot_reply_text="分宝成功", bot_reply_msg_id=30 + account.id)
 
+        monkeypatch.setattr(pe_module.message_engine, "send", send_pre_common)
         monkeypatch.setattr(pe_module.message_engine, "send_and_wait_reply", send_mixia_common)
         monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", lambda *a, **kw: asyncio.sleep(0, result=InteractiveResult(True, "success", bot_reply_text="和平分宝", bot_reply_msg_id=99)))
 
@@ -1333,8 +1358,9 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
             wait_completion=True,
         )
         assert run_4a is not None and run_4a.status == PlaybookRunStatus.FAILED
-        assert len(sent_4a) == 5  # 1 open + 3 join + 1 share 用满 5/5，其余3人撞真实限流
-        assert [a for a, c in sent_4a if c == ".分宝"] == [1]
+        assert pre_sent_4a == [(1, "1")]
+        assert len(pre_sent_4a) + len(sent_4a) == 5  # 1 前置唤醒 + 1 open + 3 join 用满 5/5，.分宝撞真实限流
+        assert [a for a, c in sent_4a if c == ".分宝"] == []
         assert observed_sessions_4a and all(s == 0 for s in observed_sessions_4a)  # 短事务校验
         await _assert_all_locks_released(raw_factory)
 
@@ -1344,12 +1370,14 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
         monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 25)
         monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 30)
         sent_4a.clear()
+        pre_sent_4a.clear()
         exec_m25 = PlaybookExecutor()
         monkeypatch.setattr(exec_m25, "_now_mono", clock_m25.mono)
         monkeypatch.setattr(exec_m25, "_now_wall", clock_m25.wall)
         run_m25 = await exec_m25.trigger_run(mixia_pb_id, 1, tracker, enforce_rate_limit_check=True, wait_completion=True)
         assert run_m25 is not None and run_m25.status == PlaybookRunStatus.COMPLETED
-        assert len(sent_4a) == 8
+        assert pre_sent_4a == [(1, "1")]
+        assert len(sent_4a) == 8  # 加上前置 1 共实发 9 条
         await _assert_all_locks_released(raw_factory)
 
         # 通用猎妖执行辅助（走真实滑窗 + 可控时钟）
@@ -2020,6 +2048,7 @@ async def test_cr_code_01_real_templates_through_real_message_engine(monkeypatch
         run_1a = await PlaybookExecutor().trigger_run(mixia_pb_id, 1, raw_factory, enforce_rate_limit_check=True, wait_completion=True)
         assert run_1a is not None and run_1a.status == PlaybookRunStatus.COMPLETED
         assert [(a, t) for a, _, t in bus_1a.sent_log] == [
+            (1, "1"),
             (1, ".古修秘匣 20000"),
             (2, ".共探秘匣"),
             (3, ".共探秘匣"),
@@ -2076,6 +2105,7 @@ async def test_cr_code_01_real_templates_through_real_message_engine(monkeypatch
             mixia_pb_id, 1, raw_factory, override_vars={"stake": 50000}, enforce_rate_limit_check=True, wait_completion=True
         )
         assert run_1a2 is not None and run_1a2.status == PlaybookRunStatus.COMPLETED
+        assert [(a, t) for a, _, t in bus_1a2.sent_log if t == "1"] == [(1, "1")]
         assert not any(t == ".破匣" for _, _, t in bus_1a2.sent_log)
         assert [a for a, _, t in bus_1a2.sent_log if t == ".分宝"] == [1, 2, 3, 4]
         async with raw_factory() as db:

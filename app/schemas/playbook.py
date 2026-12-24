@@ -1,9 +1,70 @@
 from datetime import datetime
+import math
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
 
 from app.schemas.task import _validate_hhmm
+from app.services.regex_matcher import RegexValidationError, validate_regex_pattern
+
+DEFAULT_PRE_SEND_DELAY_SECONDS = 1.5
+DEFAULT_RETRY_DELAY_UNIT = "minutes"
+DEFAULT_RETRY_DELAY_BUFFER_SECONDS = 30.0
+DEFAULT_RETRY_DEFAULT_DELAY_SECONDS = 150.0
+DEFAULT_RETRY_MAX_DELAY_SECONDS = 600.0
+
+STEP_TOP_LEVEL_MISPLACED_RETRY_KEYS = frozenset(
+    {
+        "retry_keywords",
+        "retry_delay_regex",
+        "retry_delay_unit",
+        "retry_delay_buffer_seconds",
+        "retry_default_delay_seconds",
+        "retry_max_delay_seconds",
+        "max_retry_attempts",
+    }
+)
+WAIT_REPLY_MISPLACED_PRE_SEND_KEYS = frozenset(
+    {"pre_send_command", "pre_send_delay_seconds"}
+)
+
+
+def _validate_strict_int(
+    v: Any, *, field_name: str, min_val: int, max_val: int
+) -> Optional[int]:
+    if v is None:
+        return None
+    if type(v) is not int:
+        raise ValueError(f"{field_name} 必须为整数（严禁布尔值、浮点数或数字字符串）")
+    if v < min_val or v > max_val:
+        raise ValueError(f"{field_name} 必须在 {min_val}..{max_val} 之间")
+    return v
+
+
+def _validate_strict_finite_number(
+    v: Any, *, field_name: str, min_val: float, max_val: float
+) -> Optional[float]:
+    if v is None:
+        return None
+    if type(v) not in (int, float):
+        raise ValueError(f"{field_name} 必须为有限数字（严禁布尔值或数字字符串）")
+    fv = float(v)
+    if not math.isfinite(fv):
+        raise ValueError(f"{field_name} 必须为有限数字（禁止 NaN/Inf）")
+    if fv < min_val or fv > max_val:
+        raise ValueError(f"{field_name} 必须在 {min_val}..{max_val} 之间")
+    return fv
+
+
+def _validate_strict_str_list(v: Any, *, field_name: str) -> list[str]:
+    if v is None:
+        return []
+    if not isinstance(v, list):
+        raise ValueError(f"{field_name} 必须为字符串列表")
+    for item in v:
+        if type(item) is not str:
+            raise ValueError(f"{field_name} 中的每一项必须为字符串")
+    return v
 
 ConditionOp = Literal[
     "eq",
@@ -95,6 +156,119 @@ class WaitReplyConfig(BaseModel):
     ownership_match: Optional[str] = None
     allow_broadcast_keywords: list[str] = Field(default_factory=list)
     keep_reply_for_wait: bool = False
+    # 可选占用/可重试延迟重试配置（以 None 区分未填与显式填值，严禁静默丢弃）
+    retry_keywords: list[str] = Field(default_factory=list)
+    retry_delay_regex: Optional[str] = None
+    retry_delay_unit: Optional[Literal["minutes", "seconds"]] = None
+    retry_delay_buffer_seconds: Optional[float] = None
+    retry_default_delay_seconds: Optional[float] = None
+    retry_max_delay_seconds: Optional[float] = None
+    max_retry_attempts: Optional[int] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_misplaced_pre_send_keys(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            bad = sorted(k for k in WAIT_REPLY_MISPLACED_PRE_SEND_KEYS if k in data)
+            if bad:
+                raise ValueError(
+                    f"wait_reply 中禁止配置步骤级前置唤醒字段 {', '.join(bad)}，请移至 send_command 步骤顶层"
+                )
+        return data
+
+    @field_validator("retry_keywords", mode="before")
+    @classmethod
+    def validate_retry_keywords_raw(cls, v: Any) -> list[str]:
+        return _validate_strict_str_list(v, field_name="retry_keywords")
+
+    @field_validator("retry_delay_regex", mode="before")
+    @classmethod
+    def validate_retry_delay_regex_raw(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if type(v) is not str:
+            raise ValueError("retry_delay_regex 必须为字符串")
+        return v
+
+    @field_validator("max_retry_attempts", mode="before")
+    @classmethod
+    def validate_max_retry_attempts_raw(cls, v: Any) -> Optional[int]:
+        return _validate_strict_int(v, field_name="max_retry_attempts", min_val=0, max_val=10)
+
+    @field_validator("retry_delay_buffer_seconds", mode="before")
+    @classmethod
+    def validate_retry_buffer_raw(cls, v: Any) -> Optional[float]:
+        return _validate_strict_finite_number(
+            v, field_name="retry_delay_buffer_seconds", min_val=0.0, max_val=600.0
+        )
+
+    @field_validator("retry_default_delay_seconds", mode="before")
+    @classmethod
+    def validate_retry_default_raw(cls, v: Any) -> Optional[float]:
+        return _validate_strict_finite_number(
+            v, field_name="retry_default_delay_seconds", min_val=1.0, max_val=3600.0
+        )
+
+    @field_validator("retry_max_delay_seconds", mode="before")
+    @classmethod
+    def validate_retry_max_raw(cls, v: Any) -> Optional[float]:
+        return _validate_strict_finite_number(
+            v, field_name="retry_max_delay_seconds", min_val=1.0, max_val=3600.0
+        )
+
+    @model_validator(mode="after")
+    def validate_retry_consistency(self) -> "WaitReplyConfig":
+        raw_kws = self.retry_keywords or []
+        clean_kws = [k.strip() for k in raw_kws if k.strip()]
+        if raw_kws and len(clean_kws) != len(raw_kws):
+            raise ValueError("retry_keywords 不允许包含空白字符串")
+        attempts = self.max_retry_attempts
+        has_delay_fields = any(
+            x is not None
+            for x in (
+                self.retry_delay_regex,
+                self.retry_delay_unit,
+                self.retry_delay_buffer_seconds,
+                self.retry_default_delay_seconds,
+                self.retry_max_delay_seconds,
+            )
+        )
+        enabled_by_kws = len(clean_kws) > 0
+        enabled_by_attempts = attempts is not None and attempts > 0
+
+        if enabled_by_kws and not enabled_by_attempts:
+            raise ValueError("配置 retry_keywords 时必须设置 max_retry_attempts >= 1")
+        if enabled_by_attempts and not enabled_by_kws:
+            raise ValueError("设置 max_retry_attempts >= 1 时必须至少配置 1 个 retry_keywords")
+        if not enabled_by_kws and not enabled_by_attempts and has_delay_fields:
+            raise ValueError(
+                "未启用占用重试（retry_keywords / max_retry_attempts）时禁止残留 retry_delay_* 参数"
+            )
+
+        if self.retry_delay_regex is not None:
+            if not self.retry_delay_regex.strip():
+                raise ValueError("retry_delay_regex 不能为空白字符串")
+            try:
+                validate_regex_pattern(self.retry_delay_regex)
+            except RegexValidationError as exc:
+                raise ValueError(f"retry_delay_regex 无效: {exc}") from exc
+
+        if enabled_by_kws and enabled_by_attempts:
+            eff_default = (
+                self.retry_default_delay_seconds
+                if self.retry_default_delay_seconds is not None
+                else DEFAULT_RETRY_DEFAULT_DELAY_SECONDS
+            )
+            eff_max = (
+                self.retry_max_delay_seconds
+                if self.retry_max_delay_seconds is not None
+                else DEFAULT_RETRY_MAX_DELAY_SECONDS
+            )
+            if eff_max < eff_default:
+                raise ValueError(
+                    f"retry_max_delay_seconds({eff_max}) 不能小于 retry_default_delay_seconds({eff_default})"
+                )
+        return self
 
 
 class PlaybookStepSchema(BaseModel):
@@ -109,6 +283,8 @@ class PlaybookStepSchema(BaseModel):
     target_scope: Optional[Literal["all_roles"]] = None
     target_group: Optional[str] = None
     execution_mode: Literal["single", "sequential"] = "single"
+    pre_send_command: Optional[str] = None
+    pre_send_delay_seconds: Optional[float] = None
     command: Optional[str] = None
     delay_between_members: Optional[list[float]] = None
     wait_reply: Optional[WaitReplyConfig] = None
@@ -161,6 +337,39 @@ class PlaybookStepSchema(BaseModel):
     break_when: Optional[StepConditionSchema] = None
     steps: list["PlaybookStepSchema"] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_misplaced_top_level_retry_keys(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            bad = sorted(k for k in STEP_TOP_LEVEL_MISPLACED_RETRY_KEYS if k in data)
+            if bad:
+                sid = str(data.get("id") or "unknown")
+                raise ValueError(
+                    f"步骤 {sid}: 占用重试字段 {', '.join(bad)} 必须配置在 wait_reply 对象内，禁止放在步骤顶层"
+                )
+        return data
+
+    @field_validator("pre_send_command", mode="before")
+    @classmethod
+    def validate_pre_send_command_raw(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if type(v) is not str:
+            raise ValueError("pre_send_command 必须为字符串")
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("pre_send_command 不能为空白字符串")
+        if len(cleaned) > 200:
+            raise ValueError("pre_send_command 长度不能超过 200 字符")
+        return cleaned
+
+    @field_validator("pre_send_delay_seconds", mode="before")
+    @classmethod
+    def validate_pre_send_delay_raw(cls, v: Any) -> Optional[float]:
+        return _validate_strict_finite_number(
+            v, field_name="pre_send_delay_seconds", min_val=0.0, max_val=30.0
+        )
+
     @field_validator("id")
     @classmethod
     def check_id_not_blank(cls, v: str) -> str:
@@ -174,14 +383,25 @@ class PlaybookStepSchema(BaseModel):
         if self.type == "send_command":
             if not self.command or not self.command.strip():
                 raise ValueError(f"步骤 {self.id}: send_command 必须指定 command")
+            if self.pre_send_delay_seconds is not None and not self.pre_send_command:
+                raise ValueError(
+                    f"步骤 {self.id}: 配置 pre_send_delay_seconds 时必须同时配置 pre_send_command"
+                )
             if self.delay_between_members is not None:
                 if len(self.delay_between_members) != 2:
                     raise ValueError(f"步骤 {self.id}: delay_between_members 需为 [min, max] 两个数字")
                 if self.delay_between_members[0] < 0 or self.delay_between_members[1] < self.delay_between_members[0]:
                     raise ValueError(f"步骤 {self.id}: delay_between_members 范围无效")
-        elif self.type == "wait":
-            if self.mode == "bot_keyword_or_timeout" and not self.observer_role:
-                raise ValueError(f"步骤 {self.id}: bot_keyword_or_timeout 模式必须指定 observer_role")
+        else:
+            if self.pre_send_command is not None or self.pre_send_delay_seconds is not None:
+                raise ValueError(
+                    f"步骤 {self.id}: 非 send_command 步骤不允许配置 pre_send_command / pre_send_delay_seconds"
+                )
+            if self.wait_reply is not None:
+                raise ValueError(f"步骤 {self.id}: 非 send_command 步骤不允许配置 wait_reply")
+            if self.type == "wait":
+                if self.mode == "bot_keyword_or_timeout" and not self.observer_role:
+                    raise ValueError(f"步骤 {self.id}: bot_keyword_or_timeout 模式必须指定 observer_role")
         return self
 
 
@@ -471,6 +691,58 @@ class TestRegexRequest(BaseModel):
     success_keywords: list[str] = Field(default_factory=list)
     failure_keywords: list[str] = Field(default_factory=list)
     human_verify_keywords: list[str] = Field(default_factory=lambda: ["自证", "验证码", "举报机器人"])
+    retry_keywords: list[str] = Field(default_factory=list)
+    retry_delay_regex: Optional[str] = None
+    retry_delay_unit: Literal["minutes", "seconds"] = DEFAULT_RETRY_DELAY_UNIT
+    retry_delay_buffer_seconds: float = DEFAULT_RETRY_DELAY_BUFFER_SECONDS
+    retry_default_delay_seconds: float = DEFAULT_RETRY_DEFAULT_DELAY_SECONDS
+    retry_max_delay_seconds: float = DEFAULT_RETRY_MAX_DELAY_SECONDS
+
+    @field_validator("retry_keywords", mode="before")
+    @classmethod
+    def validate_test_retry_keywords(cls, v: Any) -> list[str]:
+        return _validate_strict_str_list(v, field_name="retry_keywords")
+
+    @field_validator("retry_delay_regex", mode="before")
+    @classmethod
+    def validate_test_retry_regex(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if type(v) is not str:
+            raise ValueError("retry_delay_regex 必须为字符串")
+        return v
+
+    @field_validator("retry_delay_buffer_seconds", mode="before")
+    @classmethod
+    def validate_test_retry_buffer(cls, v: Any) -> float:
+        res = _validate_strict_finite_number(
+            v, field_name="retry_delay_buffer_seconds", min_val=0.0, max_val=600.0
+        )
+        return DEFAULT_RETRY_DELAY_BUFFER_SECONDS if res is None else res
+
+    @field_validator("retry_default_delay_seconds", mode="before")
+    @classmethod
+    def validate_test_retry_default(cls, v: Any) -> float:
+        res = _validate_strict_finite_number(
+            v, field_name="retry_default_delay_seconds", min_val=1.0, max_val=3600.0
+        )
+        return DEFAULT_RETRY_DEFAULT_DELAY_SECONDS if res is None else res
+
+    @field_validator("retry_max_delay_seconds", mode="before")
+    @classmethod
+    def validate_test_retry_max(cls, v: Any) -> float:
+        res = _validate_strict_finite_number(
+            v, field_name="retry_max_delay_seconds", min_val=1.0, max_val=3600.0
+        )
+        return DEFAULT_RETRY_MAX_DELAY_SECONDS if res is None else res
+
+    @model_validator(mode="after")
+    def validate_test_retry_bounds(self) -> "TestRegexRequest":
+        if self.retry_max_delay_seconds < self.retry_default_delay_seconds:
+            raise ValueError(
+                f"retry_max_delay_seconds({self.retry_max_delay_seconds}) 不能小于 retry_default_delay_seconds({self.retry_default_delay_seconds})"
+            )
+        return self
 
 
 class TestRegexResponse(BaseModel):
@@ -479,3 +751,5 @@ class TestRegexResponse(BaseModel):
     missing_required_vars: list[str] = Field(default_factory=list)
     matched_keywords: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+    retry_delay_seconds: Optional[float] = None
+    parsed_retry_delay_value: Optional[int] = None

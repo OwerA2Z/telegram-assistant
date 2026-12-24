@@ -3319,4 +3319,87 @@ async def test_cr_c04_telethon_send_session_positional_compat_and_long_session_t
     assert calls == ["@game_bot", "@game_bot"]
 
 
+@pytest.mark.asyncio
+async def test_send_and_wait_reply_retry_keywords_p1_priority_and_late_own_reply(monkeypatch):
+    """覆盖 send_and_wait_reply 的 retry_keywords 判定、同轮混合 P1 > retry 及对前置消息的迟到自证直回归因。"""
+    me = MessageEngine()
+    open_box_cfg = _load_guxiu_open_box_wait_reply()
+    acc = Account(id=1, name="队长A", account_type=AccountType.USER, session_data="enc", is_active=True)
+    group = Group(id=10, chat_id=-100999, invite_link=None)
+
+    # 1. 古修秘匣直回占用提示 -> status="retry"
+    busy_msg = SimpleNamespace(
+        id=501,
+        out=False,
+        sender_id=9999,
+        raw_text="本群正在分赃对峙中，稍等 1 分钟翻牌后再开下一匣！",
+        reply_to=SimpleNamespace(reply_to_msg_id=500),
+    )
+    client_busy = _FlexibleReplyClient(
+        me_obj=SimpleNamespace(id=1001, username="leaderA", first_name="队长A"),
+        poll_batches=[[busy_msg]],
+        sent_id=500,
+    )
+    monkeypatch.setattr(
+        me_module.telethon_manager,
+        "get_client",
+        lambda _s: asyncio.sleep(0, result=client_busy),
+    )
+    res_busy = await me.send_and_wait_reply(
+        acc,
+        group,
+        ".古修秘匣 20000",
+        bot_identifier="@game_bot",
+        timeout_seconds=0.4,
+        poll_interval_seconds=0.05,
+        reply_match_mode=open_box_cfg["reply_match_mode"],
+        success_keywords=open_box_cfg["success_keywords"],
+        failure_keywords=open_box_cfg["failure_keywords"],
+        retry_keywords=open_box_cfg["retry_keywords"],
+        human_verify_keywords=["自证", "验证码"],
+    )
+    assert res_busy.success is False and res_busy.status == "retry"
+    assert res_busy.bot_reply_msg_id == 501
+
+    # 2. 同轮同时存在占用直回(501)与对前置消息(498)的迟到自证直回(502) -> P1 严格优先并归因前置消息所属账号(1)
+    late_hv_msg = SimpleNamespace(
+        id=502,
+        out=False,
+        sender_id=9999,
+        raw_text="请先完成 .自证 验证码！",
+        reply_to=SimpleNamespace(reply_to_msg_id=498),
+    )
+    client_mixed = _FlexibleReplyClient(
+        me_obj=SimpleNamespace(id=1001, username="leaderA", first_name="队长A"),
+        poll_batches=[[busy_msg, late_hv_msg]],
+        sent_id=500,
+    )
+    monkeypatch.setattr(
+        me_module.telethon_manager,
+        "get_client",
+        lambda _s: asyncio.sleep(0, result=client_mixed),
+    )
+    res_mixed = await me.send_and_wait_reply(
+        acc,
+        group,
+        ".古修秘匣 20000",
+        bot_identifier="@game_bot",
+        timeout_seconds=0.4,
+        poll_interval_seconds=0.05,
+        reply_match_mode=open_box_cfg["reply_match_mode"],
+        success_keywords=open_box_cfg["success_keywords"],
+        failure_keywords=open_box_cfg["failure_keywords"],
+        retry_keywords=open_box_cfg["retry_keywords"],
+        human_verify_keywords=["自证", "验证码"],
+        p1_after_message_id=498,
+        own_sent_msg_ids={498},
+        own_sent_msg_accounts={498: 2},
+        own_account_names={1: "队长A", 2: "队员B"},
+    )
+    assert res_mixed.success is False and res_mixed.status == "human_verify"
+    assert res_mixed.bot_reply_msg_id == 502
+    assert res_mixed.human_verify_account_id == 2
+
+
+
 

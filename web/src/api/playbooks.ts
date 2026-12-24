@@ -59,6 +59,13 @@ export interface WaitReplyConfig {
   ownership_match?: string | null;
   allow_broadcast_keywords?: string[];
   keep_reply_for_wait?: boolean;
+  retry_keywords?: string[];
+  retry_delay_regex?: string | null;
+  retry_delay_unit?: "minutes" | "seconds";
+  retry_delay_buffer_seconds?: number;
+  retry_default_delay_seconds?: number;
+  retry_max_delay_seconds?: number;
+  max_retry_attempts?: number;
 }
 
 export interface PlaybookStep {
@@ -73,6 +80,8 @@ export interface PlaybookStep {
   target_scope?: "all_roles" | null;
   target_group?: string | null;
   execution_mode?: "single" | "sequential";
+  pre_send_command?: string | null;
+  pre_send_delay_seconds?: number | null;
   command?: string;
   delay_between_members?: [number, number] | null;
   wait_reply?: WaitReplyConfig | null;
@@ -264,6 +273,12 @@ export interface TestRegexPayload {
   success_keywords?: string[];
   failure_keywords?: string[];
   human_verify_keywords?: string[];
+  retry_keywords?: string[];
+  retry_delay_regex?: string | null;
+  retry_delay_unit?: "minutes" | "seconds";
+  retry_delay_buffer_seconds?: number;
+  retry_default_delay_seconds?: number;
+  retry_max_delay_seconds?: number;
 }
 
 export interface TestRegexResult {
@@ -272,6 +287,8 @@ export interface TestRegexResult {
   missing_required_vars: string[];
   matched_keywords: string[];
   errors: string[];
+  retry_delay_seconds?: number | null;
+  parsed_retry_delay_value?: number | null;
 }
 
 export async function fetchPlaybooks(skip = 0, limit = 50) {

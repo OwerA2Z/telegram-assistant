@@ -1,6 +1,7 @@
 import asyncio
 import multiprocessing
 import re
+import unicodedata
 from typing import Any, Optional
 
 from app.core.config import get_settings
@@ -47,17 +48,20 @@ def evaluate_reply_text(
     success_keywords: Optional[list[str]] = None,
     failure_keywords: Optional[list[str]] = None,
     human_verify_keywords: Optional[list[str]] = None,
+    retry_keywords: Optional[list[str]] = None,
     allow_unsafe_nested: bool = False,
 ) -> dict[str, Any]:
     """
     按既定优先级判定 Bot 回复：
-    1. human_verify_keywords -> human_verify
-    2. failure_keywords -> failure
-    3. extract_vars + required_vars -> extract_failed（缺必填变量）
-    4. success_keywords -> success / no_match（未配置则视为 success）
+    1. human_verify_keywords -> human_verify（绝对最高优先级）
+    2. retry_keywords -> retry（不提取变量，防上下文污染）
+    3. failure_keywords -> failure
+    4. extract_vars + required_vars -> extract_failed（缺必填变量）
+    5. success_keywords -> success / no_match（未配置则视为 success）
     """
     text = (sample_text or "")[:MAX_SAMPLE_TEXT_LENGTH]
     hv_kws = _normalize_keywords(human_verify_keywords)
+    retry_kws = _normalize_keywords(retry_keywords)
     fail_kws = _normalize_keywords(failure_keywords)
     succ_kws = _normalize_keywords(success_keywords)
     extract_map = dict(extract_vars or {})
@@ -80,7 +84,20 @@ def evaluate_reply_text(
             "errors": [],
         }
 
-    # 2. 失败关键词
+    # 2. 占用/可重试提示关键词（次于 P1 反挂机，高于宽泛失败词；严禁发布提取变量）
+    for kw in retry_kws:
+        if kw in text:
+            matched_keywords.append(kw)
+    if matched_keywords:
+        return {
+            "matched_status": "retry",
+            "extracted_vars": {},
+            "missing_required_vars": [],
+            "matched_keywords": matched_keywords,
+            "errors": [],
+        }
+
+    # 3. 失败关键词
     for kw in fail_kws:
         if kw in text:
             matched_keywords.append(kw)
@@ -159,6 +176,176 @@ def evaluate_reply_text(
     }
 
 
+def compute_retry_delay_seconds(
+    reply_text: str,
+    *,
+    retry_delay_regex: Optional[str] = None,
+    retry_delay_unit: str = "minutes",
+    buffer_seconds: float = 30.0,
+    default_delay_seconds: float = 150.0,
+    max_delay_seconds: float = 600.0,
+    allow_unsafe_nested: bool = False,
+) -> tuple[float, Optional[int]]:
+    """
+    从命中 retry_keywords 的 Bot 回复中解析延迟等待秒数（纯同步核心，供子进程沙箱与单测调用）。
+    - 依据 match.re.groups 判断是否声明捕获组：声明了捕获组则严取 group(1)（None 直接走兜底，不回退 group(0)）；
+    - 仅接受纯数字正整数，先消除前导零（全零走兜底，有效数字 >9 位直接防溢出钳位至 max_delay_seconds）；
+    - 解析失败或未配正则时回退 default_delay_seconds，并最终钳位到 [1.0, max_delay_seconds]。
+    """
+    text = (reply_text or "")[:MAX_SAMPLE_TEXT_LENGTH]
+    unit_mult = 60.0 if retry_delay_unit == "minutes" else 1.0
+    eff_buf = max(0.0, float(buffer_seconds))
+    eff_def = max(1.0, float(default_delay_seconds))
+    eff_max = max(eff_def, float(max_delay_seconds))
+    fallback = min(max(eff_def, 1.0), eff_max)
+
+    if not retry_delay_regex or not str(retry_delay_regex).strip():
+        return fallback, None
+
+    pattern = str(retry_delay_regex)
+    validate_regex_pattern(pattern, allow_unsafe_nested=allow_unsafe_nested)
+    match = re.search(pattern, text)
+    if not match:
+        return fallback, None
+
+    if match.re.groups >= 1:
+        raw = match.group(1)
+    else:
+        raw = match.group(0)
+    if raw is None:
+        return fallback, None
+
+    cleaned = raw.strip()
+    if not cleaned:
+        return fallback, None
+
+    ascii_digits: list[str] = []
+    for ch in cleaned:
+        try:
+            d = unicodedata.decimal(ch)
+        except ValueError:
+            return fallback, None
+        ascii_digits.append(str(d))
+
+    normalized = "".join(ascii_digits).lstrip("0")
+    if not normalized:
+        # 全零（含 ASCII "0"、全角 "０" 等 Unicode 十进制零）统一走兜底
+        return fallback, None
+    if len(normalized) > 9:
+        # 有效位数超过 9 位必远超 3600s 上限，先防浮点溢出直接钳位
+        return eff_max, None
+
+    val = int(normalized)
+    computed = val * unit_mult + eff_buf
+    return min(max(computed, 1.0), eff_max), val
+
+
+def _retry_delay_subprocess_worker(payload: dict[str, Any], result_queue: Any) -> None:
+    try:
+        delay_secs, parsed_val = compute_retry_delay_seconds(
+            payload["reply_text"],
+            retry_delay_regex=payload.get("retry_delay_regex"),
+            retry_delay_unit=payload.get("retry_delay_unit", "minutes"),
+            buffer_seconds=payload.get("buffer_seconds", 30.0),
+            default_delay_seconds=payload.get("default_delay_seconds", 150.0),
+            max_delay_seconds=payload.get("max_delay_seconds", 600.0),
+            allow_unsafe_nested=payload.get("allow_unsafe_nested", False),
+        )
+        result_queue.put({"ok": True, "delay_seconds": delay_secs, "parsed_value": parsed_val})
+    except Exception as exc:
+        result_queue.put({"ok": False, "error": str(exc)})
+
+
+async def compute_retry_delay_in_subprocess(
+    reply_text: str,
+    *,
+    retry_delay_regex: Optional[str] = None,
+    retry_delay_unit: str = "minutes",
+    buffer_seconds: float = 30.0,
+    default_delay_seconds: float = 150.0,
+    max_delay_seconds: float = 600.0,
+    timeout_seconds: Optional[float] = None,
+    allow_unsafe_nested: bool = False,
+) -> tuple[float, Optional[int]]:
+    """
+    运行期有界防 ReDoS 解析占用等待秒数：
+    - 未配置正则时直接返回兜底值；
+    - 配置正则时先静态校验再于独立可强杀子进程执行，超时或异常立即强杀并安全回退兜底值，绝不阻塞主事件循环。
+    """
+    from loguru import logger
+
+    eff_def = max(1.0, float(default_delay_seconds))
+    eff_max = max(eff_def, float(max_delay_seconds))
+    fallback = min(max(eff_def, 1.0), eff_max)
+
+    if not retry_delay_regex or not str(retry_delay_regex).strip():
+        return fallback, None
+
+    pattern = str(retry_delay_regex)
+    try:
+        validate_regex_pattern(pattern, allow_unsafe_nested=allow_unsafe_nested)
+    except RegexValidationError as exc:
+        logger.warning(f"retry_delay_regex 静态预检失败，已回退兜底时长 {fallback}s: {exc}")
+        return fallback, None
+
+    timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else get_settings().REGEX_TEST_TIMEOUT_SECONDS
+    )
+
+    ctx = multiprocessing.get_context("spawn")
+    queue = ctx.Queue(maxsize=1)
+    payload = {
+        "reply_text": (reply_text or "")[:MAX_SAMPLE_TEXT_LENGTH],
+        "retry_delay_regex": pattern,
+        "retry_delay_unit": retry_delay_unit,
+        "buffer_seconds": float(buffer_seconds),
+        "default_delay_seconds": eff_def,
+        "max_delay_seconds": eff_max,
+        "allow_unsafe_nested": allow_unsafe_nested,
+    }
+    proc = ctx.Process(target=_retry_delay_subprocess_worker, args=(payload, queue), daemon=True)
+    proc.start()
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(timeout, 0.05)
+
+    try:
+        while proc.is_alive():
+            if loop.time() >= deadline:
+                proc.terminate()
+                await asyncio.to_thread(proc.join, 0.5)
+                if proc.is_alive():
+                    proc.kill()
+                    await asyncio.to_thread(proc.join, 0.5)
+                logger.warning(
+                    f"retry_delay_regex 子进程匹配超时（>{timeout}s），已强杀并回退兜底时长 {fallback}s"
+                )
+                return fallback, None
+            await asyncio.sleep(0.02)
+
+        await asyncio.to_thread(proc.join, 0.2)
+        if not queue.empty():
+            msg = queue.get_nowait()
+            if msg.get("ok"):
+                return float(msg["delay_seconds"]), msg.get("parsed_value")
+            logger.warning(
+                f"retry_delay_regex 子进程执行异常，已回退兜底时长 {fallback}s: {msg.get('error')}"
+            )
+            return fallback, None
+        logger.warning(f"retry_delay_regex 子进程异常退出，已回退兜底时长 {fallback}s")
+        return fallback, None
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            await asyncio.to_thread(proc.join, 0.2)
+        try:
+            queue.close()
+        except Exception:
+            pass
+
+
 def _subprocess_worker(payload: dict[str, Any], result_queue: Any) -> None:
     try:
         res = evaluate_reply_text(
@@ -168,8 +355,23 @@ def _subprocess_worker(payload: dict[str, Any], result_queue: Any) -> None:
             success_keywords=payload.get("success_keywords"),
             failure_keywords=payload.get("failure_keywords"),
             human_verify_keywords=payload.get("human_verify_keywords"),
+            retry_keywords=payload.get("retry_keywords"),
             allow_unsafe_nested=payload.get("allow_unsafe_nested", False),
         )
+        res["retry_delay_seconds"] = None
+        res["parsed_retry_delay_value"] = None
+        if res.get("matched_status") == "retry":
+            delay_secs, parsed_val = compute_retry_delay_seconds(
+                payload["sample_text"],
+                retry_delay_regex=payload.get("retry_delay_regex"),
+                retry_delay_unit=payload.get("retry_delay_unit", "minutes"),
+                buffer_seconds=payload.get("retry_delay_buffer_seconds", 30.0),
+                default_delay_seconds=payload.get("retry_default_delay_seconds", 150.0),
+                max_delay_seconds=payload.get("retry_max_delay_seconds", 600.0),
+                allow_unsafe_nested=payload.get("allow_unsafe_nested", False),
+            )
+            res["retry_delay_seconds"] = delay_secs
+            res["parsed_retry_delay_value"] = parsed_val
         result_queue.put({"ok": True, "result": res})
     except Exception as exc:
         result_queue.put({"ok": False, "error": str(exc)})
@@ -183,6 +385,12 @@ async def test_regex_in_subprocess(
     success_keywords: Optional[list[str]] = None,
     failure_keywords: Optional[list[str]] = None,
     human_verify_keywords: Optional[list[str]] = None,
+    retry_keywords: Optional[list[str]] = None,
+    retry_delay_regex: Optional[str] = None,
+    retry_delay_unit: str = "minutes",
+    retry_delay_buffer_seconds: float = 30.0,
+    retry_default_delay_seconds: float = 150.0,
+    retry_max_delay_seconds: float = 600.0,
     timeout_seconds: Optional[float] = None,
     allow_unsafe_nested: bool = False,
 ) -> dict[str, Any]:
@@ -200,6 +408,13 @@ async def test_regex_in_subprocess(
             validate_regex_pattern(pattern, allow_unsafe_nested=allow_unsafe_nested)
         except RegexValidationError as exc:
             pre_errors.append(f"{var_name}: {exc}")
+    if retry_delay_regex is not None and str(retry_delay_regex).strip():
+        try:
+            validate_regex_pattern(
+                str(retry_delay_regex), allow_unsafe_nested=allow_unsafe_nested
+            )
+        except RegexValidationError as exc:
+            pre_errors.append(f"retry_delay_regex: {exc}")
     if pre_errors:
         return {
             "matched_status": "error",
@@ -207,6 +422,8 @@ async def test_regex_in_subprocess(
             "missing_required_vars": [v for v in (required_vars or [])],
             "matched_keywords": [],
             "errors": pre_errors,
+            "retry_delay_seconds": None,
+            "parsed_retry_delay_value": None,
         }
 
     ctx = multiprocessing.get_context("spawn")
@@ -218,6 +435,12 @@ async def test_regex_in_subprocess(
         "success_keywords": list(success_keywords or []),
         "failure_keywords": list(failure_keywords or []),
         "human_verify_keywords": list(human_verify_keywords or []),
+        "retry_keywords": list(retry_keywords or []),
+        "retry_delay_regex": retry_delay_regex,
+        "retry_delay_unit": retry_delay_unit,
+        "retry_delay_buffer_seconds": float(retry_delay_buffer_seconds),
+        "retry_default_delay_seconds": float(retry_default_delay_seconds),
+        "retry_max_delay_seconds": float(retry_max_delay_seconds),
         "allow_unsafe_nested": allow_unsafe_nested,
     }
     proc = ctx.Process(target=_subprocess_worker, args=(payload, queue), daemon=True)
@@ -240,6 +463,8 @@ async def test_regex_in_subprocess(
                     "missing_required_vars": [v for v in (required_vars or [])],
                     "matched_keywords": [],
                     "errors": [f"正则匹配超时（>{timeout}s），已强杀保护主事件循环"],
+                    "retry_delay_seconds": None,
+                    "parsed_retry_delay_value": None,
                 }
             await asyncio.sleep(0.02)
 
@@ -254,6 +479,8 @@ async def test_regex_in_subprocess(
                 "missing_required_vars": [v for v in (required_vars or [])],
                 "matched_keywords": [],
                 "errors": [msg.get("error", "正则执行失败")],
+                "retry_delay_seconds": None,
+                "parsed_retry_delay_value": None,
             }
         return {
             "matched_status": "error",
@@ -261,6 +488,8 @@ async def test_regex_in_subprocess(
             "missing_required_vars": [v for v in (required_vars or [])],
             "matched_keywords": [],
             "errors": ["正则测试子进程异常退出"],
+            "retry_delay_seconds": None,
+            "parsed_retry_delay_value": None,
         }
     finally:
         if proc.is_alive():

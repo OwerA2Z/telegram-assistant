@@ -849,6 +849,8 @@
           "type": "send_command",
           "target_role": "leader",
           "execution_mode": "single",
+          "pre_send_command": "1",
+          "pre_send_delay_seconds": 1.5,
           "command": ".古修秘匣 {{vars.stake}}",
           "save_success_accounts_to": "active_players",
           "wait_reply": {
@@ -856,7 +858,14 @@
             "poll_interval_seconds": 1.0,
             "reply_match_mode": "direct_or_mention",
             "success_keywords": ["古修秘匣", "共探秘匣", "发起", "押注", "入局", "1/4"],
-            "failure_keywords": ["冷却", "灵石不足", "筹码不足", "余额不足", "修为不足", "境界不足", "次数不足", "已在", "正在闭关", "失败", "同一主魂"]
+            "failure_keywords": ["冷却", "灵石不足", "筹码不足", "余额不足", "修为不足", "境界不足", "次数不足", "已在", "正在闭关", "失败", "同一主魂"],
+            "retry_keywords": ["分赃对峙中", "翻牌后再开下一匣", "后再开下一匣"],
+            "retry_delay_regex": "稍等\\s*(\\d+)\\s*分钟",
+            "retry_delay_unit": "minutes",
+            "retry_delay_buffer_seconds": 30,
+            "retry_default_delay_seconds": 150,
+            "retry_max_delay_seconds": 600,
+            "max_retry_attempts": 3
           },
           "on_error": "abort"
         },

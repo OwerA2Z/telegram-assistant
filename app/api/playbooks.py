@@ -130,6 +130,12 @@ async def test_playbook_regex(
         success_keywords=body.success_keywords,
         failure_keywords=body.failure_keywords,
         human_verify_keywords=body.human_verify_keywords,
+        retry_keywords=body.retry_keywords,
+        retry_delay_regex=body.retry_delay_regex,
+        retry_delay_unit=body.retry_delay_unit,
+        retry_delay_buffer_seconds=body.retry_delay_buffer_seconds,
+        retry_default_delay_seconds=body.retry_default_delay_seconds,
+        retry_max_delay_seconds=body.retry_max_delay_seconds,
         timeout_seconds=pb_cfg.regex_test_timeout_seconds,
     )
     return success_response(TestRegexResponse(**res).model_dump())

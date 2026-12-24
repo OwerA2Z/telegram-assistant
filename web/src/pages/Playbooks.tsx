@@ -1092,6 +1092,9 @@ export function Playbooks() {
       const extractVars = vals.extract_vars_json
         ? JSON.parse(String(vals.extract_vars_json))
         : {};
+      const retryDelayRegexRaw = vals.retry_delay_regex
+        ? String(vals.retry_delay_regex).trim()
+        : "";
       regexMut.mutate({
         sample_text: String(vals.sample_text ?? ""),
         extract_vars: extractVars,
@@ -1103,6 +1106,24 @@ export function Playbooks() {
           "验证码",
           "举报机器人",
         ],
+        retry_keywords: (vals.retry_keywords as string[]) ?? [],
+        retry_delay_regex: retryDelayRegexRaw || undefined,
+        retry_delay_unit: (vals.retry_delay_unit as "minutes" | "seconds") ?? "minutes",
+        retry_delay_buffer_seconds:
+          vals.retry_delay_buffer_seconds !== null &&
+          vals.retry_delay_buffer_seconds !== undefined
+            ? Number(vals.retry_delay_buffer_seconds)
+            : 30,
+        retry_default_delay_seconds:
+          vals.retry_default_delay_seconds !== null &&
+          vals.retry_default_delay_seconds !== undefined
+            ? Number(vals.retry_default_delay_seconds)
+            : 150,
+        retry_max_delay_seconds:
+          vals.retry_max_delay_seconds !== null &&
+          vals.retry_max_delay_seconds !== undefined
+            ? Number(vals.retry_max_delay_seconds)
+            : 600,
       });
     } catch (err) {
       message.error(`提取正则 JSON 格式错误：${(err as Error).message}`);
@@ -1572,6 +1593,7 @@ export function Playbooks() {
       label: "在线正则测试器",
       onClick: () => {
         setRegexResult(null);
+        regexForm.resetFields();
         regexForm.setFieldsValue({
           sample_text: "【副本】开启成功，房间号：AB-9021，请在60秒内加入",
           extract_vars_json:
@@ -1580,6 +1602,12 @@ export function Playbooks() {
           success_keywords: [],
           failure_keywords: ["冷却", "不足"],
           human_verify_keywords: ["自证", "验证码", "举报机器人"],
+          retry_keywords: [],
+          retry_delay_regex: "",
+          retry_delay_unit: "minutes",
+          retry_delay_buffer_seconds: 30,
+          retry_default_delay_seconds: 150,
+          retry_max_delay_seconds: 600,
         });
         setRegexOpen(true);
       },
@@ -2473,8 +2501,11 @@ export function Playbooks() {
       <Modal
         title="Bot 回复正则提取在线测试器（子进程安全超时保护）"
         open={regexOpen}
-        width={760}
-        onCancel={() => setRegexOpen(false)}
+        width={780}
+        onCancel={() => {
+          setRegexOpen(false);
+          setRegexResult(null);
+        }}
         onOk={() => regexForm.submit()}
         okText="运行测试"
         confirmLoading={regexMut.isPending}
@@ -2502,15 +2533,62 @@ export function Playbooks() {
               <Select mode="tags" />
             </Form.Item>
           </Space>
+          <Space style={{ width: "100%" }} size="middle" align="start">
+            <Form.Item name="retry_keywords" label="占用/重试关键词（可选）" style={{ flex: 1 }}>
+              <Select mode="tags" placeholder="如 正在占用, 稍后重试" />
+            </Form.Item>
+            <Form.Item name="retry_delay_regex" label="等待时长正则（可选）" style={{ flex: 1 }}>
+              <Input placeholder="如 稍等\s*(\d+)\s*分钟" style={{ fontFamily: "monospace" }} />
+            </Form.Item>
+          </Space>
+          <Space style={{ width: "100%" }} size="middle" align="start" wrap>
+            <Form.Item name="retry_delay_unit" label="时长单位">
+              <Select
+                style={{ width: 120 }}
+                options={[
+                  { label: "分钟", value: "minutes" },
+                  { label: "秒", value: "seconds" },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item name="retry_delay_buffer_seconds" label="缓冲(s)">
+              <InputNumber min={0} max={600} style={{ width: 110 }} />
+            </Form.Item>
+            <Form.Item name="retry_default_delay_seconds" label="兜底(s)">
+              <InputNumber min={1} max={3600} style={{ width: 110 }} />
+            </Form.Item>
+            <Form.Item name="retry_max_delay_seconds" label="上限(s)">
+              <InputNumber min={1} max={3600} style={{ width: 110 }} />
+            </Form.Item>
+          </Space>
         </Form>
         {regexResult && (
           <Card size="small" title="测试结果" style={{ marginTop: 12 }}>
             <Descriptions size="small" column={1} bordered>
               <Descriptions.Item label="判定状态">
-                <Tag color={regexResult.matched_status === "success" ? "green" : "red"}>
+                <Tag
+                  color={
+                    regexResult.matched_status === "success"
+                      ? "green"
+                      : regexResult.matched_status === "retry"
+                      ? "orange"
+                      : "red"
+                  }
+                >
                   {regexResult.matched_status}
                 </Tag>
               </Descriptions.Item>
+              {regexResult.matched_status === "retry" &&
+                regexResult.retry_delay_seconds !== null &&
+                regexResult.retry_delay_seconds !== undefined && (
+                  <Descriptions.Item label="预计重试等待">
+                    {regexResult.retry_delay_seconds} 秒
+                    {regexResult.parsed_retry_delay_value !== null &&
+                    regexResult.parsed_retry_delay_value !== undefined
+                      ? `（正则提取数值：${regexResult.parsed_retry_delay_value}）`
+                      : "（使用兜底或上限钳位）"}
+                  </Descriptions.Item>
+                )}
               <Descriptions.Item label="提取变量">
                 <code>{JSON.stringify(regexResult.extracted_vars)}</code>
               </Descriptions.Item>
