@@ -775,11 +775,11 @@ def test_message_logs_alembic_migration_and_bootstrap_on_legacy_schema(tmp_path:
     heads = _run_alembic("heads")
     assert heads.returncode == 0, heads.stderr
     head_ids = [line.split()[0].strip() for line in heads.stdout.splitlines() if line.strip()]
-    assert head_ids == ["20261225_msg_log_indexes"]
+    assert len(head_ids) == 1, f"expected single alembic head, got: {head_ids}"
     assert len(head_ids[0]) <= 32
 
-    # 2) upgrade head 创建全部 4 个复合索引并保留原 2 索引
-    up1 = _run_alembic("upgrade", "head")
+    # 2) upgrade 至 20261225_msg_log_indexes 创建全部 4 个复合索引并保留原 2 索引
+    up1 = _run_alembic("upgrade", "20261225_msg_log_indexes")
     assert up1.returncode == 0, f"{up1.stdout}\n{up1.stderr}"
     idx_after_up1 = _get_message_log_indexes(sync_url)
     for name, cols in EXPECTED_NEW_INDEXES.items():
@@ -788,11 +788,11 @@ def test_message_logs_alembic_migration_and_bootstrap_on_legacy_schema(tmp_path:
     assert idx_after_up1.get("ix_message_logs_playbook_run_id") == ["playbook_run_id"]
 
     # 3) 重复 upgrade 幂等（即使索引已存在也零报错）
-    up_noop = _run_alembic("upgrade", "head")
+    up_noop = _run_alembic("upgrade", "20261225_msg_log_indexes")
     assert up_noop.returncode == 0, up_noop.stderr
     stamp_prev = _run_alembic("stamp", "20261225_pb_quota_cooldowns")
     assert stamp_prev.returncode == 0, stamp_prev.stderr
-    up_idempotent = _run_alembic("upgrade", "head")
+    up_idempotent = _run_alembic("upgrade", "20261225_msg_log_indexes")
     assert up_idempotent.returncode == 0, f"重复执行 IF NOT EXISTS 迁移失败: {up_idempotent.stderr}"
 
     # 4) downgrade -1 仅移除 4 个新索引，原 2 索引完好保留
@@ -810,7 +810,7 @@ def test_message_logs_alembic_migration_and_bootstrap_on_legacy_schema(tmp_path:
     assert idx_after_down.get("ix_message_logs_owner_user_id") == ["owner_user_id"]
     assert idx_after_down.get("ix_message_logs_playbook_run_id") == ["playbook_run_id"]
 
-    # 5) 再次 upgrade head 完整恢复
+    # 5) 再次 upgrade head 完整恢复（包含后续迁移）
     up2 = _run_alembic("upgrade", "head")
     assert up2.returncode == 0, up2.stderr
     idx_after_up2 = _get_message_log_indexes(sync_url)

@@ -28,6 +28,11 @@ const Playbooks = lazy(() =>
 const Logs = lazy(() =>
   import("./pages/Logs").then((m) => ({ default: m.Logs }))
 );
+const TranscriptCaptures = lazy(() =>
+  import("./pages/TranscriptCaptures").then((m) => ({
+    default: m.TranscriptCaptures,
+  }))
+);
 const AdminUsers = lazy(() =>
   import("./pages/AdminUsers").then((m) => ({ default: m.AdminUsers }))
 );
@@ -71,6 +76,7 @@ function AppRoutes() {
         <Route path="/playbooks" element={<Playbooks />} />
         <Route path="/task-queue" element={<TaskQueue />} />
         <Route path="/logs" element={<Logs />} />
+        <Route path="/transcript-captures" element={<TranscriptCaptures />} />
         <Route path="/admin-users" element={<AdminUsers />} />
         <Route path="/system-settings" element={<SystemSettings />} />
       </Route>

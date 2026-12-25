@@ -23,6 +23,7 @@ from app.api.system_settings import router as system_settings_router
 from app.api.system_updates import router as system_updates_router
 from app.api.task_sets import router as task_sets_router
 from app.api.tasks import router as tasks_router
+from app.api.transcript_captures import router as transcript_captures_router
 from app.core.config import get_settings
 from app.core.secrets_manager import ensure_runtime_secrets_ready
 from app.db.bootstrap import prepare_database
@@ -32,6 +33,7 @@ from app.models.playbook import Playbook as PlaybookModel
 from app.models.playbook import PlaybookTriggerType
 from app.models.task import Task as TaskModel
 from app.models.task import TaskStatus, TriggerType
+from app.models.transcript_capture import TranscriptCaptureRule
 from app.services.message_engine import message_engine
 from app.services.system_setting_service import SystemSettingService
 from app.services.system_update_service import system_update_service
@@ -43,8 +45,10 @@ from app.workers.playbook_executor import playbook_executor
 from app.workers.rate_limiter import rate_limiter
 from app.workers.scheduler import (
     _is_task_schedulable,
+    add_capture_rule_job,
     add_playbook_job,
     add_task_job,
+    ensure_capture_retention_job,
     scheduler,
     shutdown_scheduler,
     start_scheduler,
@@ -138,6 +142,31 @@ async def _load_active_playbooks(db_factory=async_session_factory):
         logger.info(f"Loaded {loaded}/{len(playbooks)} active scheduled playbooks into scheduler")
 
 
+async def _load_active_capture_rules(db_factory=None):
+    ensure_capture_retention_job()
+    factory = db_factory or async_session_factory
+    async with factory() as db:
+        result = await db.execute(
+            select(TranscriptCaptureRule).where(
+                TranscriptCaptureRule.is_active.is_(True)
+            )
+        )
+        rules = list(result.scalars().all())
+        loaded = 0
+        for rule in rules:
+            try:
+                added = await add_capture_rule_job(rule)
+                if added:
+                    loaded += 1
+            except Exception as exc:
+                logger.error(
+                    f"Failed to load capture rule {rule.id} ({rule.name}) into scheduler: {exc}"
+                )
+        logger.info(
+            f"Loaded {loaded}/{len(rules)} active transcript capture rules into scheduler"
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     current_settings = get_settings()
@@ -178,6 +207,7 @@ async def lifespan(app: FastAPI):
     start_scheduler()
     await _load_active_tasks()
     await _load_active_playbooks()
+    await _load_active_capture_rules()
     yield
     shutdown_scheduler()
     await system_update_service.shutdown()
@@ -300,6 +330,7 @@ app.include_router(output_templates_router)
 app.include_router(playbooks_router)
 app.include_router(command_sets_router)
 app.include_router(logs_router)
+app.include_router(transcript_captures_router)
 app.include_router(system_settings_router)
 app.include_router(system_updates_router)
 

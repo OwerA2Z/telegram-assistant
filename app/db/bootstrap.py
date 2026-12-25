@@ -556,6 +556,115 @@ def _ensure_message_log_indexes(sync_conn) -> None:
     )
 
 
+def _ensure_transcript_capture_schema(sync_conn) -> None:
+    """幂等补齐群内副本实录采集表列与索引，兼容 SQLite 与 PostgreSQL。"""
+    inspector = inspect(sync_conn)
+    existing_tables = set(inspector.get_table_names())
+    is_pg = sync_conn.dialect.name == "postgresql"
+    dt_type = "TIMESTAMP WITH TIME ZONE" if is_pg else "DATETIME"
+    bool_true = "TRUE" if is_pg else "1"
+    bool_false = "FALSE" if is_pg else "0"
+
+    if "transcript_capture_rules" in existing_tables:
+        rule_cols = {col["name"] for col in inspector.get_columns("transcript_capture_rules")}
+        rule_migrations = [
+            ("group_name_snapshot", "VARCHAR(200)"),
+            ("bot_identifier", "VARCHAR(255)"),
+            ("keywords_text", "TEXT"),
+            ("context_before_count", "INTEGER NOT NULL DEFAULT 10"),
+            ("context_after_seconds", "INTEGER NOT NULL DEFAULT 600"),
+            ("interval_seconds", "INTEGER NOT NULL DEFAULT 60"),
+            ("retention_days", "INTEGER NOT NULL DEFAULT 30"),
+            ("is_active", f"BOOLEAN NOT NULL DEFAULT {bool_true}"),
+            ("last_message_id", "BIGINT"),
+            ("window_active_until", dt_type),
+            ("cooldown_until", dt_type),
+            ("last_run_at", dt_type),
+            ("last_success_at", dt_type),
+            ("last_status", "VARCHAR(40) NOT NULL DEFAULT 'idle'"),
+            ("last_error", "TEXT"),
+            ("total_captured", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_ddl in rule_migrations:
+            if col_name not in rule_cols:
+                sync_conn.execute(
+                    text(
+                        f"ALTER TABLE transcript_capture_rules ADD COLUMN {col_name} {col_ddl}"
+                    )
+                )
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_transcript_capture_rules_owner_user_id "
+                "ON transcript_capture_rules (owner_user_id)"
+            )
+        )
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_tc_rules_owner_active "
+                "ON transcript_capture_rules (owner_user_id, is_active, id)"
+            )
+        )
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_tc_rules_account_id "
+                "ON transcript_capture_rules (account_id)"
+            )
+        )
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_tc_rules_group_id "
+                "ON transcript_capture_rules (group_id)"
+            )
+        )
+
+    if "transcript_messages" in existing_tables:
+        msg_cols = {col["name"] for col in inspector.get_columns("transcript_messages")}
+        msg_migrations = [
+            ("group_id", "INTEGER"),
+            ("chat_id", "BIGINT"),
+            ("topic_id", "BIGINT"),
+            ("reply_to_msg_id", "BIGINT"),
+            ("reply_to_top_id", "BIGINT"),
+            ("sender_id", "BIGINT"),
+            ("sender_username", "VARCHAR(120)"),
+            ("sender_name", "VARCHAR(200)"),
+            ("is_bot_message", f"BOOLEAN NOT NULL DEFAULT {bool_false}"),
+            ("text_content", "TEXT NOT NULL DEFAULT ''"),
+            ("media_type", "VARCHAR(40)"),
+            ("match_reason", "VARCHAR(32) NOT NULL DEFAULT 'all'"),
+            ("edit_date", dt_type),
+        ]
+        for col_name, col_ddl in msg_migrations:
+            if col_name not in msg_cols:
+                sync_conn.execute(
+                    text(f"ALTER TABLE transcript_messages ADD COLUMN {col_name} {col_ddl}")
+                )
+        sync_conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_tc_msg_rule_tg_id "
+                "ON transcript_messages (rule_id, telegram_message_id)"
+            )
+        )
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_tc_msg_owner_rule_date "
+                "ON transcript_messages (owner_user_id, rule_id, message_date, telegram_message_id)"
+            )
+        )
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_tc_msg_rule_reply "
+                "ON transcript_messages (rule_id, reply_to_msg_id)"
+            )
+        )
+        sync_conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_tc_msg_rule_bot_date "
+                "ON transcript_messages (rule_id, is_bot_message, message_date)"
+            )
+        )
+
+
 async def prepare_database() -> None:
     # 每次启动都做一次轻量自检，确保新增表和关键列能自动补齐。
     register_models()
@@ -568,6 +677,7 @@ async def prepare_database() -> None:
         await conn.run_sync(_ensure_playbook_quota_schedule_columns)
         await conn.run_sync(_ensure_output_templates_and_manual_batches_schema)
         await conn.run_sync(_ensure_message_log_indexes)
+        await conn.run_sync(_ensure_transcript_capture_schema)
 
     async with async_session_factory() as db:
         # 最早执行高敏密钥解析、老库密文验真与原子持久化；失败严格 Fail-Closed 阻断后续密文写入。

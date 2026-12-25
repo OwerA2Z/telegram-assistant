@@ -29,7 +29,12 @@ from app.services.system_setting_service import (
     TelegramApiDecryptError,
 )
 from app.services.telethon_client import TelegramDialogsError, telethon_manager
+from app.services.transcript_capture_service import (
+    TranscriptCaptureService,
+    rule_commit_locks,
+)
 from app.utils.response import error_response, success_response
+from app.workers.scheduler import remove_capture_rule_job
 
 router = APIRouter(prefix="/api/groups", tags=["Groups"])
 
@@ -219,19 +224,26 @@ async def delete_group(
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    try:
-        deleted = await GroupService.delete(db, group_id, current_user.id)
-    except GroupReferencedByTaskSetError as exc:
-        return error_response(
-            str(exc),
-            data={
-                "referencing_task_sets": [
-                    {"id": ts.id, "name": ts.name} for ts in exc.referencing_sets
-                ]
-            },
-        )
-    if not deleted:
-        return error_response("Group not found")
+    affected_capture_rule_ids = await TranscriptCaptureService.get_rule_ids_by_group(
+        db, group_id, current_user.id
+    )
+    async with rule_commit_locks(affected_capture_rule_ids):
+        try:
+            deleted = await GroupService.delete(db, group_id, current_user.id)
+        except GroupReferencedByTaskSetError as exc:
+            return error_response(
+                str(exc),
+                data={
+                    "referencing_task_sets": [
+                        {"id": ts.id, "name": ts.name} for ts in exc.referencing_sets
+                    ]
+                },
+            )
+        if not deleted:
+            return error_response("Group not found")
+        await db.commit()
+    for rid in affected_capture_rule_ids:
+        await remove_capture_rule_job(rid)
     return success_response(message="Group deleted")
 
 

@@ -210,6 +210,12 @@ class GroupService:
         )
         if referencing:
             raise GroupReferencedByTaskSetError(referencing)
+        # D05：松耦合停用并置空关联实录采集规则及历史实录的群组外键，完整保留历史实录
+        from app.services.transcript_capture_service import TranscriptCaptureService
+
+        await TranscriptCaptureService.detach_deleted_group(
+            db, group.id, owner_user_id
+        )
         await db.delete(group)
         await db.flush()
         return True

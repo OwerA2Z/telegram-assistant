@@ -8,6 +8,7 @@ import {
   TeamOutlined,
   ClockCircleOutlined,
   FileTextOutlined,
+  ReadOutlined,
   SafetyCertificateOutlined,
   UnorderedListOutlined,
   SettingOutlined,
@@ -34,6 +35,7 @@ const ROUTE_TITLES: Record<string, string> = {
   "/groups": "群组管理",
   "/task-queue": "任务队列",
   "/logs": "发送日志",
+  "/transcript-captures": "实录采集",
   "/system-settings": "系统设置",
   "/admin-users": "管理员管理",
 };
@@ -61,6 +63,7 @@ const groupedMenuItems: MenuProps["items"] = [
       { key: "/groups", icon: <TeamOutlined />, label: "群组管理" },
       { key: "/task-queue", icon: <UnorderedListOutlined />, label: "任务队列" },
       { key: "/logs", icon: <FileTextOutlined />, label: "发送日志" },
+      { key: "/transcript-captures", icon: <ReadOutlined />, label: "实录采集" },
     ],
   },
   {
@@ -82,6 +85,7 @@ const flatMenuItems: MenuProps["items"] = [
   { key: "/groups", icon: <TeamOutlined />, label: "群组管理" },
   { key: "/task-queue", icon: <UnorderedListOutlined />, label: "任务队列" },
   { key: "/logs", icon: <FileTextOutlined />, label: "发送日志" },
+  { key: "/transcript-captures", icon: <ReadOutlined />, label: "实录采集" },
   { key: "/system-settings", icon: <SettingOutlined />, label: "系统设置" },
   { key: "/admin-users", icon: <SafetyCertificateOutlined />, label: "管理员管理" },
 ];

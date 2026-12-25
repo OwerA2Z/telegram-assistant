@@ -893,3 +893,107 @@ def start_scheduler():
 def shutdown_scheduler():
     scheduler.shutdown(wait=False)
     logger.info("APScheduler shutdown")
+
+
+# -------------------- 群内副本实录只读采集调度（独立命名空间 capture_rule_{id}） --------------------
+
+
+async def add_capture_rule_job(rule) -> bool:
+    if not getattr(rule, "is_active", False):
+        await remove_capture_rule_job(rule.id)
+        return False
+    interval_seconds = max(30, int(getattr(rule, "interval_seconds", 60) or 60))
+    job_id = f"capture_rule_{rule.id}"
+    scheduler.add_job(
+        _execute_capture_rule,
+        trigger=IntervalTrigger(seconds=interval_seconds, timezone=get_app_timezone()),
+        id=job_id,
+        args=[rule.id],
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        name=f"CaptureRule: {getattr(rule, 'name', rule.id)}",
+    )
+    logger.info(f"Capture rule job {job_id} added (interval={interval_seconds}s)")
+    return True
+
+
+async def remove_capture_rule_job(rule_id: int) -> bool:
+    job_id = f"capture_rule_{rule_id}"
+    try:
+        scheduler.remove_job(job_id)
+        logger.info(f"Capture rule job {job_id} removed")
+        return True
+    except JobLookupError:
+        return False
+
+
+def ensure_capture_retention_job() -> bool:
+    job_id = "capture_retention_cleanup"
+    scheduler.add_job(
+        _execute_capture_retention_cleanup,
+        trigger=CronTrigger(hour=4, minute=0, timezone=get_app_timezone()),
+        id=job_id,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        name="TranscriptCaptureRetentionCleanup",
+    )
+    logger.info(f"Capture retention cleanup job {job_id} registered (daily 04:00)")
+    return True
+
+
+async def _execute_capture_rule(
+    rule_id: int,
+    *,
+    db_factory=async_session_factory,
+) -> None:
+    try:
+        from app.services.maintenance_state import maintenance_gate
+
+        if maintenance_gate.is_blocking():
+            logger.info(
+                f"Capture rule {rule_id} skipped because maintenance state is {maintenance_gate.state}"
+            )
+            return
+    except ImportError:
+        pass
+
+    try:
+        from app.services.transcript_capture_service import TranscriptCaptureService
+
+        await TranscriptCaptureService.run_incremental_capture(
+            db_factory,
+            rule_id=rule_id,
+            owner_user_id=None,
+            trigger_source="scheduled",
+        )
+    except Exception as exc:
+        logger.error(f"Scheduled capture rule {rule_id} execution error: {exc}")
+
+
+async def _execute_capture_retention_cleanup(
+    *,
+    db_factory=async_session_factory,
+) -> None:
+    try:
+        from app.services.maintenance_state import maintenance_gate
+
+        if maintenance_gate.is_blocking():
+            logger.info(
+                f"Capture retention cleanup skipped because maintenance state is {maintenance_gate.state}"
+            )
+            return
+    except ImportError:
+        pass
+
+    try:
+        from app.services.transcript_capture_service import TranscriptCaptureService
+
+        async with db_factory() as db:
+            deleted = await TranscriptCaptureService.cleanup_expired_messages(db)
+            await db.commit()
+        if deleted > 0:
+            logger.info(f"Capture retention cleanup removed {deleted} expired messages")
+    except Exception as exc:
+        logger.error(f"Capture retention cleanup failed: {exc}")

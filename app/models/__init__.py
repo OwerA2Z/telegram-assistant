@@ -26,6 +26,7 @@ from app.models.task_set import TaskSet
 from app.models.task_set_account import TaskSetAccount
 from app.models.task_set_account_override import TaskSetAccountOverride
 from app.models.task_set_item import TaskSetItem
+from app.models.transcript_capture import TranscriptCaptureRule, TranscriptMessage
 
 __all__ = [
     "Account",
@@ -64,4 +65,6 @@ __all__ = [
     "ACTIVE_PLAYBOOK_RUN_STATUSES",
     "PlaybookRunStep",
     "PlaybookStepStatus",
+    "TranscriptCaptureRule",
+    "TranscriptMessage",
 ]

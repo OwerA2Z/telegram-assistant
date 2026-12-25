@@ -580,6 +580,12 @@ class AccountService:
             .where(PlaybookQuotaCooldown.triggered_account_id == account.id)
             .values(triggered_account_id=None)
         )
+        # D05：松耦合停用并置空关联实录采集规则的账号外键，完整保留历史实录
+        from app.services.transcript_capture_service import TranscriptCaptureService
+
+        await TranscriptCaptureService.detach_deleted_account(
+            db, account.id, owner_user_id
+        )
         for mt in managed_tasks:
             await db.delete(mt)
 

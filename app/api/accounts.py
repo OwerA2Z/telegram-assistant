@@ -27,8 +27,12 @@ from app.services.account_selector_service import (
     parse_account_tags,
 )
 from app.services.account_service import AccountService
+from app.services.transcript_capture_service import (
+    TranscriptCaptureService,
+    rule_commit_locks,
+)
 from app.utils.response import error_response, success_response
-from app.workers.scheduler import reconcile_task_jobs
+from app.workers.scheduler import reconcile_task_jobs, remove_capture_rule_job
 
 router = APIRouter(prefix="/api/accounts", tags=["Accounts"])
 
@@ -279,18 +283,26 @@ async def delete_account(
 ):
     set_ids, task_ids = await _collect_account_lock_targets(db, account_id)
     affected_task_ids: list[int] = []
+    affected_capture_rule_ids: list[int] = []
     async with three_level_serial_guard(
         account_ids=[account_id], task_set_ids=set_ids, task_ids=task_ids
     ):
         await lock_db_rows_in_order(
             db, account_ids=[account_id], task_set_ids=set_ids, task_ids=task_ids
         )
-        deleted, affected_task_ids = await AccountService.delete_with_cleanup(
+        affected_capture_rule_ids = await TranscriptCaptureService.get_rule_ids_by_account(
             db, account_id, current_user.id
         )
-        if not deleted:
-            return error_response("Account not found")
-        await db.commit()
+        async with rule_commit_locks(affected_capture_rule_ids):
+            deleted, affected_task_ids = await AccountService.delete_with_cleanup(
+                db, account_id, current_user.id
+            )
+            if not deleted:
+                return error_response("Account not found")
+            await db.commit()
+
+    for rid in affected_capture_rule_ids:
+        await remove_capture_rule_job(rid)
 
     if affected_task_ids:
         reconcile_res = await reconcile_task_jobs(
