@@ -4115,3 +4115,711 @@ async def test_lieyao_real_bot_transcript_and_default_early_exit(monkeypatch):
     finally:
         await engine.dispose()
 
+
+@pytest.mark.asyncio
+async def test_guxiu_mixia_four_players_skip_break_box_and_under_four_executes_e2e(
+    monkeypatch,
+):
+    """端到端回归：古修秘匣实际满 4 人（含参与人数已满/仅秘匣已开/仅开启分宝/括号带空白（ 4 / 4 ））跳过 .破匣；
+    实际 3 人局及 4 人编队降级为 3 人局仍正常执行 1 次 .破匣，且宽泛“已满”不误判成功。
+    """
+    from app.services.regex_matcher import evaluate_reply_text, validate_regex_pattern
+
+    # 1. 静态核对模板配置、正则合法性与边界匹配（空文本/空白括号/外部满桌防误判）
+    mixia_raw = _get_template_playbook("activity_guxiu_mixia")
+    join_step = next(s for s in mixia_raw["steps"] if s["id"] == "members_join")
+    join_wr = join_step["wait_reply"]
+    validate_regex_pattern(join_wr["extract_vars"]["join_count"])
+    assert "秘匣已开" in join_wr["success_keywords"]
+    assert "开启分宝" in join_wr["success_keywords"]
+    assert "已满" not in join_wr["success_keywords"]
+    assert "已满" not in join_wr["failure_keywords"]
+    assert "桌位已满" in join_wr["failure_keywords"]
+    assert "无法加入" in join_wr["failure_keywords"]
+
+    empty_eval = evaluate_reply_text(
+        "",
+        extract_vars=join_wr["extract_vars"],
+        success_keywords=join_wr["success_keywords"],
+        failure_keywords=join_wr["failure_keywords"],
+        quota_exhausted_keywords=join_wr["quota_exhausted_keywords"],
+        quota_exhausted_regex=join_wr["quota_exhausted_regex"],
+    )
+    assert empty_eval["matched_status"] == "no_match"
+    assert empty_eval["extracted_vars"] == {}
+
+    spaced_eval = evaluate_reply_text(
+        "入局成功（ 4 / 4 ）",
+        extract_vars=join_wr["extract_vars"],
+        success_keywords=join_wr["success_keywords"],
+        failure_keywords=join_wr["failure_keywords"],
+        quota_exhausted_keywords=join_wr["quota_exhausted_keywords"],
+        quota_exhausted_regex=join_wr["quota_exhausted_regex"],
+    )
+    assert spaced_eval["matched_status"] == "success"
+    assert spaced_eval["extracted_vars"].get("join_count") == "4"
+
+    # R1：含“加入”字样的满桌拒入原样本及无“加入”外部满桌提示均须直接判 failure（防误判入局拉高人数错跳破匣）
+    orig_table_full_eval = evaluate_reply_text(
+        "当前桌位已满，无法加入本局",
+        extract_vars=join_wr["extract_vars"],
+        success_keywords=join_wr["success_keywords"],
+        failure_keywords=join_wr["failure_keywords"],
+        quota_exhausted_keywords=join_wr["quota_exhausted_keywords"],
+        quota_exhausted_regex=join_wr["quota_exhausted_regex"],
+    )
+    assert orig_table_full_eval["matched_status"] == "failure"
+    assert orig_table_full_eval["extracted_vars"] == {}
+
+    external_full_eval = evaluate_reply_text(
+        "当前桌位已满，无法参与本局",
+        extract_vars=join_wr["extract_vars"],
+        success_keywords=join_wr["success_keywords"],
+        failure_keywords=join_wr["failure_keywords"],
+        quota_exhausted_keywords=join_wr["quota_exhausted_keywords"],
+        quota_exhausted_regex=join_wr["quota_exhausted_regex"],
+    )
+    assert external_full_eval["matched_status"] == "failure"
+    assert external_full_eval["extracted_vars"] == {}
+
+    # 正常第 4 人“参与人数已满”自动开匣与额度打满带“无法加入”均不受新失败短语误伤
+    normal_fourth_full_eval = evaluate_reply_text(
+        "你已加入共探秘匣（4/4），参与人数已满，禁制轰开，开启分宝！",
+        extract_vars=join_wr["extract_vars"],
+        success_keywords=join_wr["success_keywords"],
+        failure_keywords=join_wr["failure_keywords"],
+        quota_exhausted_keywords=join_wr["quota_exhausted_keywords"],
+        quota_exhausted_regex=join_wr["quota_exhausted_regex"],
+    )
+    assert normal_fourth_full_eval["matched_status"] == "success"
+    assert normal_fourth_full_eval["extracted_vars"].get("join_count") == "4"
+    assert normal_fourth_full_eval["extracted_vars"].get("box_opened") == "禁制轰开"
+
+    quota_with_cannot_join = evaluate_reply_text(
+        "你的主魂今日古修秘匣已打满(10/10 局)，无法加入",
+        extract_vars=join_wr["extract_vars"],
+        success_keywords=join_wr["success_keywords"],
+        failure_keywords=join_wr["failure_keywords"],
+        quota_exhausted_keywords=join_wr["quota_exhausted_keywords"],
+        quota_exhausted_regex=join_wr["quota_exhausted_regex"],
+    )
+    assert quota_with_cannot_join["matched_status"] == "quota_exhausted"
+
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 20)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(
+        pe_module.rate_limiter,
+        "check_all",
+        lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+    )
+
+    try:
+        async with raw_factory() as db:
+            db.add(AdminUser(id=1, username="admin_mixia_4p", password_hash="x"))
+            db.add(Group(id=1, owner_user_id=1, chat_id=-10099, name="古修4人测试群", is_active=True))
+            db.add_all(
+                [
+                    Account(
+                        id=1,
+                        owner_user_id=1,
+                        name="秘匣大号",
+                        session_data="m4p_s1",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["大号"]',
+                    ),
+                    Account(
+                        id=2,
+                        owner_user_id=1,
+                        name="秘匣小号1",
+                        session_data="m4p_s2",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                    Account(
+                        id=3,
+                        owner_user_id=1,
+                        name="秘匣小号2",
+                        session_data="m4p_s3",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                    Account(
+                        id=4,
+                        owner_user_id=1,
+                        name="秘匣小号3",
+                        session_data="m4p_s4",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                ]
+            )
+            await db.commit()
+
+        mixia_tpl = _get_template_playbook("activity_guxiu_mixia")
+        for s in mixia_tpl["steps"]:
+            if s.get("delay_between_members"):
+                s["delay_between_members"] = [0.0, 0.0]
+            if s.get("pre_send_delay_seconds") is not None:
+                s["pre_send_delay_seconds"] = 0.0
+            if s.get("wait_reply"):
+                s["wait_reply"]["poll_interval_seconds"] = 0.05
+                s["wait_reply"]["timeout_seconds"] = 2.0
+            if s.get("type") == "wait":
+                s["poll_interval_seconds"] = 0.05
+                s["duration_seconds"] = 2.0
+        mixia_pb_id = await _create_pb_from_dict(
+            raw_factory, mixia_tpl, bot_identifier="@xiuxian_bot"
+        )
+
+        sess_map = {f"m4p_s{i}": i for i in range(1, 5)}
+
+        async def _run_scenario(mode: str, *, active_account_ids: list[int]):
+            # 切换第 4 号可用状态以覆盖纯 3 人配置 vs 4 人编队
+            async with raw_factory() as db:
+                for aid in range(1, 5):
+                    acc = await db.get(Account, aid)
+                    acc.is_active = aid in active_account_ids
+                await db.commit()
+
+            bus = _FakeTelegramGroupBus()
+            bus.register_account(1, 90001, "lead1", "秘匣大号")
+            bus.register_account(2, 90002, "mem2", "秘匣小号1")
+            bus.register_account(3, 90003, "mem3", "秘匣小号2")
+            bus.register_account(4, 90004, "mem4", "秘匣小号3")
+
+            monkeypatch.setattr(
+                me_module.telethon_manager,
+                "get_client",
+                lambda sess, _b=bus: asyncio.sleep(0, result=_b.make_client(sess_map[sess])),
+            )
+
+            join_ok_cnt = {"n": 0}
+            loot_cnt = {"n": 0}
+            expected_loot_total = len(active_account_ids) - (
+                1
+                if mode in ("four_degraded_to_three", "four_rejected_table_full_to_three")
+                else 0
+            )
+
+            def _on_send(b: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+                if text.startswith(".古修秘匣"):
+                    b.post_bot_message("古修秘匣已发起押注 20000（1/4）", reply_to_msg_id=mid)
+                elif text == ".共探秘匣":
+                    if mode == "four_degraded_to_three" and acc_id == 4:
+                        b.post_bot_message("正在冷却中，暂时无法入局", reply_to_msg_id=mid)
+                        return
+                    if mode == "four_rejected_table_full_to_three" and acc_id == 4:
+                        # R1：第 4 人收到“当前桌位已满，无法加入本局”拒入（无开匣或 4/4 信号），不得被误判入局
+                        b.post_bot_message("当前桌位已满，无法加入本局", reply_to_msg_id=mid)
+                        return
+                    join_ok_cnt["n"] += 1
+                    cur = join_ok_cnt["n"] + 1
+                    if cur < 4:
+                        b.post_bot_message(f"你已加入共探秘匣（{cur}/4）", reply_to_msg_id=mid)
+                        return
+                    # 第 4 人成功入局的不同真实 Bot 文案分支
+                    if mode == "four_full_auto_open":
+                        b.post_bot_message(
+                            "你已加入共探秘匣（4/4），参与人数已满，禁制轰开，开启分宝！",
+                            reply_to_msg_id=mid,
+                        )
+                    elif mode == "four_only_mixia_yikai_broadcast":
+                        # 仅广播“秘匣已开”（不含入局/共探/加入//4/禁制轰开），验证补齐后的 success_keywords 与广播放行
+                        b.post_bot_message("【古修秘匣】秘匣已开，速来领赏！", reply_to_msg_id=None)
+                    elif mode == "four_only_kaiqi_fenbao":
+                        # 仅直回“开启分宝”，不含其它成功词
+                        b.post_bot_message("【古修秘匣】全员到齐，开启分宝！", reply_to_msg_id=mid)
+                    elif mode == "four_spaced_join_count_split_open":
+                        # 仅回带空白的（ 4 / 4 ），随后拆分一条广播开匣，验证 join_count="4" 与 wait_box_open 续接
+                        b.post_bot_message("入局成功（ 4 / 4 ）", reply_to_msg_id=mid)
+                        b.post_bot_message("【古修秘匣】秘匣已开，请 45 秒内 .分宝！", reply_to_msg_id=None)
+                elif text == ".破匣":
+                    b.post_bot_message("破匣成功，秘匣已开，请速分宝！", reply_to_msg_id=mid)
+                elif text == ".分宝":
+                    loot_cnt["n"] += 1
+                    if loot_cnt["n"] < expected_loot_total:
+                        b.post_bot_message("分宝已登记", reply_to_msg_id=mid)
+                    else:
+                        b.post_bot_message("【古修秘匣】和平分宝结算完成！")
+
+            bus.on_send = _on_send
+            run = await PlaybookExecutor().trigger_run(
+                mixia_pb_id,
+                1,
+                raw_factory,
+                enforce_rate_limit_check=True,
+                wait_completion=True,
+            )
+            async with raw_factory() as db:
+                steps = list(
+                    (await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run.id)))
+                    .scalars()
+                    .all()
+                )
+            await _assert_all_locks_released(raw_factory)
+            return run, bus.sent_log, {s.step_id: s.status for s in steps}
+
+        # 场景 1~3：4 人满员且入局即带开匣词 -> 跳过 break_box 与 wait_box_open，0 次 .破匣，4 人 .分宝
+        for mode in (
+            "four_full_auto_open",
+            "four_only_mixia_yikai_broadcast",
+            "four_only_kaiqi_fenbao",
+        ):
+            run, sent_log, step_status = await _run_scenario(mode, active_account_ids=[1, 2, 3, 4])
+            assert run is not None and run.status == PlaybookRunStatus.COMPLETED, mode
+            assert [c for _, _, c in sent_log if c == ".破匣"] == [], mode
+            assert [a for a, _, c in sent_log if c == ".分宝"] == [1, 2, 3, 4], mode
+            assert step_status["break_box"] == PlaybookStepStatus.SKIPPED, mode
+            assert step_status["wait_box_open"] == PlaybookStepStatus.SKIPPED, mode
+
+        # 场景 4：4 人满员且返回带空白（ 4 / 4 ）+ 拆分广播 -> 跳过 break_box，wait_box_open 接管开匣，4 人 .分宝
+        run4, sent4, st4 = await _run_scenario(
+            "four_spaced_join_count_split_open", active_account_ids=[1, 2, 3, 4]
+        )
+        assert run4 is not None and run4.status == PlaybookRunStatus.COMPLETED
+        assert [c for _, _, c in sent4 if c == ".破匣"] == []
+        assert [a for a, _, c in sent4 if c == ".分宝"] == [1, 2, 3, 4]
+        assert st4["break_box"] == PlaybookStepStatus.SKIPPED
+        assert st4["wait_box_open"] == PlaybookStepStatus.SUCCESS
+
+        # 场景 5：仅 3 人配置 -> 必须执行 1 次 .破匣，3 人 .分宝
+        run5, sent5, st5 = await _run_scenario("three_players", active_account_ids=[1, 2, 3])
+        assert run5 is not None and run5.status == PlaybookRunStatus.COMPLETED
+        assert [(a, c) for a, _, c in sent5 if c == ".破匣"] == [(1, ".破匣")]
+        assert [a for a, _, c in sent5 if c == ".分宝"] == [1, 2, 3]
+        assert st5["break_box"] == PlaybookStepStatus.SUCCESS
+
+        # 场景 6：4 人编队第 4 人冷却失败降级为实际 3 人局 -> 必须执行 1 次 .破匣，仅实际入局 3 人 .分宝
+        run6, sent6, st6 = await _run_scenario(
+            "four_degraded_to_three", active_account_ids=[1, 2, 3, 4]
+        )
+        assert run6 is not None and run6.status == PlaybookRunStatus.COMPLETED
+        assert [(a, c) for a, _, c in sent6 if c == ".破匣"] == [(1, ".破匣")]
+        assert [a for a, _, c in sent6 if c == ".分宝"] == [1, 2, 3]
+        assert st6["break_box"] == PlaybookStepStatus.SUCCESS
+
+        # 场景 7（R1 回归）：4 人编队第 4 人收到“当前桌位已满，无法加入本局”拒入且无开匣/4/4信号 -> 实际仅 3 人入局，必须由队长发 1 次 .破匣且仅 3 人 .分宝
+        run7, sent7, st7 = await _run_scenario(
+            "four_rejected_table_full_to_three", active_account_ids=[1, 2, 3, 4]
+        )
+        assert run7 is not None and run7.status == PlaybookRunStatus.COMPLETED
+        assert [(a, c) for a, _, c in sent7 if c == ".破匣"] == [(1, ".破匣")]
+        assert [a for a, _, c in sent7 if c == ".分宝"] == [1, 2, 3]
+        assert st7["break_box"] == PlaybookStepStatus.SUCCESS
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_guxiu_mixia_real_online_fourth_join_auto_open_and_two_stage_e2e(
+    monkeypatch,
+):
+    """端到端回归：基于真实线上 Bot 两段截图文案验证古修秘匣第 4 人齐聚自动开匣。
+
+    覆盖点：
+    1. 真实第 4 人直回 `@lostme02（今日 0/6）入局，4人齐聚！秘匣禁制轰然开启！` 及 `4 人齐聚`/`禁制轰然开启` 变体准确提取 `join_count="4"` 与 `box_opened`，且 `（今日 0/6）`/`（今日 4/6）`/`（今日 0/4）`/`（4/6）` 不误伤人数或额度；
+    2. 4 自有号两段回复即时到达与消息 2（回复开桌消息且 @ 全桌 4 人）延迟到 `.分宝` 期间到达，均跳过 `.破匣` 且不误满足 `.分宝`；
+    3. 3 自有号 + 1 路人满员（`active_players_count == 3`）时，凭 `join_count`/`box_opened` 准确跳过 `.破匣`；
+    4. 仅 `4 人齐聚` + 拆分消息 2（回复开桌消息的 `禁制轰开` 公告）时，跳过 `.破匣` 并由 `wait_box_open` 顺利衔接 `.分宝`；
+    5. 纯 3 人局与 4 人编队第 4 人冷却失败（含 `（今日 4/6）` 防误伤）仍正常由队长发 1 次 `.破匣` 并仅成功入局者 `.分宝`。
+    """
+    from app.services.regex_matcher import evaluate_reply_text, validate_regex_pattern
+
+    real_msg_1 = "@lostme02（今日 0/6）入局，4人齐聚！秘匣禁制轰然开启！"
+    real_msg_2 = (
+        "@wendao01 @kedone01 @shellsa01 @lostme02\n"
+        "💥【古修秘匣·禁制轰开！45 秒分赃修罗场】\n"
+        "同桌修士：@wendao_01、@kedone01、@shellsa01、@lostme02\n"
+        "匣中真宝：灵石 83,000 + 三级妖丹×48、四级妖丹×16\n"
+        "🔥🔥【红光冲天·极品头奖现世！】匣心赫然躺着一件【银月狼首如意】！！\n\n"
+        "⏳ 接下来 45 秒——全桌直接在群里敲指令飙戏（零私聊、零按钮）：\n"
+        "• .分宝 ..."
+    )
+
+    # 1. 静态核对模板配置、正则合法性与真实文案/变体/防误伤边界
+    mixia_raw = _get_template_playbook("activity_guxiu_mixia")
+    join_step = next(s for s in mixia_raw["steps"] if s["id"] == "members_join")
+    break_step = next(s for s in mixia_raw["steps"] if s["id"] == "break_box")
+    wait_open_step = next(s for s in mixia_raw["steps"] if s["id"] == "wait_box_open")
+
+    join_wr = join_step["wait_reply"]
+    break_wr = break_step["wait_reply"]
+
+    for pat in (
+        join_wr["extract_vars"]["join_count"],
+        join_wr["extract_vars"]["box_opened"],
+        break_wr["extract_vars"]["box_opened"],
+        wait_open_step["extract_vars"]["box_opened"],
+    ):
+        validate_regex_pattern(pat)
+
+    assert "人齐聚" in join_wr["success_keywords"]
+    assert "禁制轰然开启" in join_wr["success_keywords"]
+    assert "禁制轰然开启" in join_wr["allow_broadcast_keywords"]
+    assert "禁制轰然开启" in break_wr["allow_broadcast_keywords"]
+    assert "禁制轰然开启" in wait_open_step["keywords"]
+
+    def _eval_join(text: str):
+        return evaluate_reply_text(
+            text,
+            extract_vars=join_wr["extract_vars"],
+            success_keywords=join_wr["success_keywords"],
+            failure_keywords=join_wr["failure_keywords"],
+            quota_exhausted_keywords=join_wr["quota_exhausted_keywords"],
+            quota_exhausted_regex=join_wr["quota_exhausted_regex"],
+        )
+
+    # 真实线上第 4 人直回
+    ev_real = _eval_join(real_msg_1)
+    assert ev_real["matched_status"] == "success"
+    assert ev_real["extracted_vars"].get("join_count") == "4"
+    assert ev_real["extracted_vars"].get("box_opened") == "秘匣禁制轰然开启"
+
+    # 空格变体 `4 人齐聚` + 短词 `禁制轰然开启`
+    ev_spaced_variant = _eval_join("@lostme02（今日 0/6）入局，4 人齐聚！禁制轰然开启！")
+    assert ev_spaced_variant["matched_status"] == "success"
+    assert ev_spaced_variant["extracted_vars"].get("join_count") == "4"
+    assert ev_spaced_variant["extracted_vars"].get("box_opened") == "禁制轰然开启"
+
+    # 仅含 `4人齐聚`（不含 `入局` 或开匣词）仍能判成功并提取 `join_count="4"`
+    ev_only_renqiju = _eval_join("4人齐聚！")
+    assert ev_only_renqiju["matched_status"] == "success"
+    assert ev_only_renqiju["extracted_vars"].get("join_count") == "4"
+    assert "box_opened" not in ev_only_renqiju["extracted_vars"]
+
+    # 仅含 `秘匣禁制轰然开启`（不含 `入局`）仍能判成功并提取 `box_opened`
+    ev_only_opened = _eval_join("秘匣禁制轰然开启！")
+    assert ev_only_opened["matched_status"] == "success"
+    assert ev_only_opened["extracted_vars"].get("box_opened") == "秘匣禁制轰然开启"
+
+    # 兼容既有 `(4/4)` / `(3/4)` 与全角空白格式
+    assert _eval_join("入局成功(4/4)")["extracted_vars"].get("join_count") == "4"
+    assert _eval_join("入局成功（3/4）")["extracted_vars"].get("join_count") == "3"
+
+    # 防误伤：`（今日 0/6）`、`（今日 4/6）`、`（今日 0/4）`、`（4/6）` 绝不误提取同桌人数或误判次数打满
+    for safe_text in (
+        "@kedone01（今日 0/6）入局，等待其他道友",
+        "@shellsa01（今日 4/6）入局，等待其他道友",
+        "@shellsa01（今日 0/4）入局，等待其他道友",
+        "@shellsa01（4/6）入局，等待其他道友",
+    ):
+        ev_safe = _eval_join(safe_text)
+        assert ev_safe["matched_status"] == "success", safe_text
+        assert "join_count" not in ev_safe["extracted_vars"], safe_text
+        assert "box_opened" not in ev_safe["extracted_vars"], safe_text
+
+    # 核对 break_box 与 wait_box_open 对真实消息 2 与 `秘匣禁制轰然开启` 的提取
+    ev_break = evaluate_reply_text(
+        "破匣成功！秘匣禁制轰然开启！",
+        extract_vars=break_wr["extract_vars"],
+        failure_keywords=break_wr["failure_keywords"],
+    )
+    assert ev_break["matched_status"] == "success"
+    assert ev_break["extracted_vars"].get("box_opened") == "秘匣禁制轰然开启"
+
+    ev_wait_msg2 = evaluate_reply_text(
+        real_msg_2,
+        extract_vars=wait_open_step["extract_vars"],
+        success_keywords=wait_open_step["keywords"],
+    )
+    assert ev_wait_msg2["matched_status"] == "success"
+    assert ev_wait_msg2["extracted_vars"].get("box_opened") == "禁制轰开"
+
+    # 2. 端到端全链路测试（真实 PlaybookExecutor + 真实 MessageEngine + _FakeTelegramGroupBus）
+    engine, raw_factory = await _make_db()
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 60)
+    monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 20)
+    monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+    monkeypatch.setattr(
+        pe_module.rate_limiter,
+        "check_all",
+        lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+    )
+
+    try:
+        async with raw_factory() as db:
+            db.add(AdminUser(id=1, username="admin_mixia_real", password_hash="x"))
+            db.add(Group(id=1, owner_user_id=1, chat_id=-10088, name="古修真实文案测试群", is_active=True))
+            db.add_all(
+                [
+                    Account(
+                        id=1,
+                        owner_user_id=1,
+                        name="问道大号",
+                        session_data="mreal_s1",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["大号"]',
+                    ),
+                    Account(
+                        id=2,
+                        owner_user_id=1,
+                        name="小号一",
+                        session_data="mreal_s2",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                    Account(
+                        id=3,
+                        owner_user_id=1,
+                        name="小号二",
+                        session_data="mreal_s3",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                    Account(
+                        id=4,
+                        owner_user_id=1,
+                        name="小号三",
+                        session_data="mreal_s4",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["秘匣小号"]',
+                    ),
+                ]
+            )
+            await db.commit()
+
+        mixia_tpl = _get_template_playbook("activity_guxiu_mixia")
+        for s in mixia_tpl["steps"]:
+            if s.get("delay_between_members"):
+                s["delay_between_members"] = [0.0, 0.0]
+            if s.get("pre_send_delay_seconds") is not None:
+                s["pre_send_delay_seconds"] = 0.0
+            if s.get("wait_reply"):
+                s["wait_reply"]["poll_interval_seconds"] = 0.05
+                s["wait_reply"]["timeout_seconds"] = 2.0
+            if s.get("type") == "wait":
+                s["poll_interval_seconds"] = 0.05
+                s["duration_seconds"] = 2.0
+        mixia_pb_id = await _create_pb_from_dict(
+            raw_factory, mixia_tpl, bot_identifier="@xiuxian_bot"
+        )
+
+        sess_map = {f"mreal_s{i}": i for i in range(1, 5)}
+
+        async def _run_real_scenario(mode: str, *, active_account_ids: list[int]):
+            async with raw_factory() as db:
+                for aid in range(1, 5):
+                    acc = await db.get(Account, aid)
+                    acc.is_active = aid in active_account_ids
+                await db.commit()
+
+            bus = _FakeTelegramGroupBus()
+            bus.register_account(1, 91001, "wendao01", "问道大号")
+            bus.register_account(2, 91002, "kedone01", "小号一")
+            bus.register_account(3, 91003, "shellsa01", "小号二")
+            bus.register_account(4, 91004, "lostme02", "小号三")
+
+            monkeypatch.setattr(
+                me_module.telethon_manager,
+                "get_client",
+                lambda sess, _b=bus: asyncio.sleep(0, result=_b.make_client(sess_map[sess])),
+            )
+
+            state = {
+                "open_msg_id": None,
+                "join_ok_cnt": 0,
+                "loot_cnt": 0,
+                "delayed_leader_loot_mid": None,
+                "delayed_leader_polls": 0,
+            }
+            expected_loot_total = len(active_account_ids) - (
+                1 if mode == "four_team_fourth_cooldown_with_today_4_6" else 0
+            )
+
+            def _on_send(b: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
+                if text.startswith(".古修秘匣"):
+                    state["open_msg_id"] = mid
+                    b.post_bot_message(
+                        "@wendao01（今日 0/6）发起古修秘匣，押注 20000，等待道友 .共探秘匣！",
+                        reply_to_msg_id=mid,
+                    )
+                elif text == ".共探秘匣":
+                    if mode == "four_team_fourth_cooldown_with_today_4_6" and acc_id == 4:
+                        b.post_bot_message("正在冷却中，暂时无法入局", reply_to_msg_id=mid)
+                        return
+                    state["join_ok_cnt"] += 1
+                    uname = bus.user_profiles[acc_id][1]
+                    if mode == "three_own_plus_passerby_real_fourth":
+                        # 3 自有号 + 1 路人：第 2 名自有成员即凑满 4 人触发自动开匣
+                        if state["join_ok_cnt"] == 1:
+                            b.post_bot_message(
+                                f"@{uname}（今日 0/6）入局，当前已凑 3 人！",
+                                reply_to_msg_id=mid,
+                            )
+                        else:
+                            b.post_bot_message(
+                                f"@{uname}（今日 0/6）入局，4人齐聚！秘匣禁制轰然开启！",
+                                reply_to_msg_id=mid,
+                            )
+                            b.post_bot_message(real_msg_2, reply_to_msg_id=state["open_msg_id"])
+                        return
+
+                    if mode == "three_players_real_quota":
+                        b.post_bot_message(
+                            f"@{uname}（今日 0/6）入局，等待道友共探秘匣！",
+                            reply_to_msg_id=mid,
+                        )
+                        return
+
+                    if mode == "four_team_fourth_cooldown_with_today_4_6":
+                        # 刻意使用（今日 4/6），验证不会被误提取为 join_count="4"
+                        b.post_bot_message(
+                            f"@{uname}（今日 4/6）入局，等待更多道友！",
+                            reply_to_msg_id=mid,
+                        )
+                        return
+
+                    # 4 自有号场景
+                    if state["join_ok_cnt"] < 3:
+                        b.post_bot_message(
+                            f"@{uname}（今日 0/6）入局，当前 {state['join_ok_cnt'] + 1}/4 人！",
+                            reply_to_msg_id=mid,
+                        )
+                        return
+
+                    if mode == "four_real_two_msgs_immediate":
+                        b.post_bot_message(real_msg_1, reply_to_msg_id=mid)
+                        b.post_bot_message(real_msg_2, reply_to_msg_id=state["open_msg_id"])
+                    elif mode == "four_real_msg2_delayed_during_share_loot":
+                        # 仅发消息 1，消息 2 延迟到队长发 .分宝 之后再到达
+                        b.post_bot_message(real_msg_1, reply_to_msg_id=mid)
+                    elif mode == "four_real_only_renqiju_then_split_msg2":
+                        # 第 4 人直回仅含 `4 人齐聚`（不含开匣词），开匣公告通过回复开桌消息的消息 2 拆分下发
+                        b.post_bot_message(
+                            "@lostme02（今日 0/6）入局，4 人齐聚！",
+                            reply_to_msg_id=mid,
+                        )
+                        b.post_bot_message(real_msg_2, reply_to_msg_id=state["open_msg_id"])
+                elif text == ".破匣":
+                    b.post_bot_message("破匣成功！秘匣禁制轰然开启！", reply_to_msg_id=mid)
+                elif text == ".分宝":
+                    state["loot_cnt"] += 1
+                    if mode == "four_real_msg2_delayed_during_share_loot" and acc_id == 1:
+                        # 队长发出 .分宝 后，迟到的消息 2（回复开桌消息且 @ 全桌 4 人）先到达，真实分宝回复下一轮询才到达
+                        state["delayed_leader_loot_mid"] = mid
+                        b.post_bot_message(real_msg_2, reply_to_msg_id=state["open_msg_id"])
+                        return
+                    if state["loot_cnt"] < expected_loot_total:
+                        b.post_bot_message("分宝已登记", reply_to_msg_id=mid)
+                    else:
+                        b.post_bot_message("【古修秘匣】和平分宝结算完成！")
+
+            def _on_get_messages(b: _FakeTelegramGroupBus, viewer_acc_id: int, _min_id: int):
+                if (
+                    mode == "four_real_msg2_delayed_during_share_loot"
+                    and viewer_acc_id == 1
+                    and state["delayed_leader_loot_mid"] is not None
+                ):
+                    state["delayed_leader_polls"] += 1
+                    # 首轮轮询仅可见迟到的消息 2；第 2 轮轮询补发真实 `.分宝` 直回，证明消息 2 未误消费 `.分宝`
+                    if state["delayed_leader_polls"] == 2:
+                        b.post_bot_message(
+                            "分宝已登记",
+                            reply_to_msg_id=state["delayed_leader_loot_mid"],
+                        )
+
+            bus.on_send = _on_send
+            bus.on_get_messages = _on_get_messages
+            run = await PlaybookExecutor().trigger_run(
+                mixia_pb_id,
+                1,
+                raw_factory,
+                enforce_rate_limit_check=True,
+                wait_completion=True,
+            )
+            async with raw_factory() as db:
+                steps = list(
+                    (await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run.id)))
+                    .scalars()
+                    .all()
+                )
+            await _assert_all_locks_released(raw_factory)
+            return run, bus.sent_log, steps, state
+
+        # 场景 A：4 自有号 + 真实两段回复即时到达 -> 0 次 .破匣，跳过 break_box & wait_box_open，全员 4 人 .分宝
+        run_a, sent_a, steps_a, _ = await _run_real_scenario(
+            "four_real_two_msgs_immediate", active_account_ids=[1, 2, 3, 4]
+        )
+        st_a = {s.step_id: s.status for s in steps_a}
+        assert run_a is not None and run_a.status == PlaybookRunStatus.COMPLETED
+        assert [c for _, _, c in sent_a if c == ".破匣"] == []
+        assert [a for a, _, c in sent_a if c == ".分宝"] == [1, 2, 3, 4]
+        assert st_a["break_box"] == PlaybookStepStatus.SKIPPED
+        assert st_a["wait_box_open"] == PlaybookStepStatus.SKIPPED
+
+        # 场景 B：4 自有号 + 真实消息 2 延迟到队长发 .分宝 后才到达 -> 消息 2 不误满足 .分宝，等待真实回复后 4 人完成
+        run_b, sent_b, steps_b, state_b = await _run_real_scenario(
+            "four_real_msg2_delayed_during_share_loot", active_account_ids=[1, 2, 3, 4]
+        )
+        st_b = {s.step_id: s.status for s in steps_b}
+        assert run_b is not None and run_b.status == PlaybookRunStatus.COMPLETED
+        assert [c for _, _, c in sent_b if c == ".破匣"] == []
+        assert [a for a, _, c in sent_b if c == ".分宝"] == [1, 2, 3, 4]
+        assert st_b["break_box"] == PlaybookStepStatus.SKIPPED
+        assert st_b["wait_box_open"] == PlaybookStepStatus.SKIPPED
+        assert state_b["delayed_leader_polls"] >= 2
+        leader_share_steps = [
+            s for s in steps_b if s.step_id == "share_loot" and s.account_id == 1
+        ]
+        assert len(leader_share_steps) == 1
+        assert leader_share_steps[0].bot_reply_text == "分宝已登记"
+
+        # 场景 C：3 自有号 + 1 路人凑满 4 人（active_players_count == 3）-> 绝不误发 .破匣，3 自有号正常 .分宝
+        run_c, sent_c, steps_c, _ = await _run_real_scenario(
+            "three_own_plus_passerby_real_fourth", active_account_ids=[1, 2, 3]
+        )
+        st_c = {s.step_id: s.status for s in steps_c}
+        assert run_c is not None and run_c.status == PlaybookRunStatus.COMPLETED
+        assert [c for _, _, c in sent_c if c == ".破匣"] == []
+        assert [a for a, _, c in sent_c if c == ".分宝"] == [1, 2, 3]
+        assert st_c["break_box"] == PlaybookStepStatus.SKIPPED
+        assert st_c["wait_box_open"] == PlaybookStepStatus.SKIPPED
+
+        # 场景 D：仅 `4 人齐聚` + 拆分消息 2（回复开桌消息的 `禁制轰开` 公告）-> 跳过 .破匣，wait_box_open 顺利衔接 4 人 .分宝
+        run_d, sent_d, steps_d, _ = await _run_real_scenario(
+            "four_real_only_renqiju_then_split_msg2", active_account_ids=[1, 2, 3, 4]
+        )
+        st_d = {s.step_id: s.status for s in steps_d}
+        assert run_d is not None and run_d.status == PlaybookRunStatus.COMPLETED
+        assert [c for _, _, c in sent_d if c == ".破匣"] == []
+        assert [a for a, _, c in sent_d if c == ".分宝"] == [1, 2, 3, 4]
+        assert st_d["break_box"] == PlaybookStepStatus.SKIPPED
+        assert st_d["wait_box_open"] == PlaybookStepStatus.SUCCESS
+
+        # 场景 E：纯 3 人局（带 `（今日 0/6）`）-> 队长发 1 次 .破匣，3 人 .分宝
+        run_e, sent_e, steps_e, _ = await _run_real_scenario(
+            "three_players_real_quota", active_account_ids=[1, 2, 3]
+        )
+        st_e = {s.step_id: s.status for s in steps_e}
+        assert run_e is not None and run_e.status == PlaybookRunStatus.COMPLETED
+        assert [(a, c) for a, _, c in sent_e if c == ".破匣"] == [(1, ".破匣")]
+        assert [a for a, _, c in sent_e if c == ".分宝"] == [1, 2, 3]
+        assert st_e["break_box"] == PlaybookStepStatus.SUCCESS
+        assert st_e["wait_box_open"] == PlaybookStepStatus.SKIPPED
+
+        # 场景 F：4 人编队带 `（今日 4/6）` 且第 4 人冷却失败 -> `4/6` 不误触发跳过，队长发 1 次 .破匣，仅前 3 人 .分宝
+        run_f, sent_f, steps_f, _ = await _run_real_scenario(
+            "four_team_fourth_cooldown_with_today_4_6", active_account_ids=[1, 2, 3, 4]
+        )
+        st_f = {s.step_id: s.status for s in steps_f}
+        assert run_f is not None and run_f.status == PlaybookRunStatus.COMPLETED
+        assert [(a, c) for a, _, c in sent_f if c == ".破匣"] == [(1, ".破匣")]
+        assert [a for a, _, c in sent_f if c == ".分宝"] == [1, 2, 3]
+        assert st_f["break_box"] == PlaybookStepStatus.SUCCESS
+    finally:
+        await engine.dispose()
+

@@ -885,14 +885,14 @@
             "timeout_seconds": 12,
             "poll_interval_seconds": 1.0,
             "reply_match_mode": "direct_or_mention",
-            "allow_broadcast_keywords": ["禁制轰开", "秘匣已开", "开启分宝"],
+            "allow_broadcast_keywords": ["禁制轰然开启", "禁制轰开", "秘匣已开", "开启分宝"],
             "keep_reply_for_wait": true,
             "extract_vars": {
-              "join_count": "[\\(（](\\d+)/4[\\)）]",
-              "box_opened": "(禁制轰开|秘匣已开|开启分宝)"
+              "join_count": "(?:[\\(（]\\s*|(?=\\d+\\s*人齐聚))(\\d+)(?=\\s*/\\s*4\\s*[\\)）]|\\s*人齐聚)",
+              "box_opened": "(秘匣禁制轰然开启|禁制轰然开启|禁制轰开|秘匣已开|开启分宝)"
             },
-            "success_keywords": ["入局", "共探", "加入", "/4", "禁制轰开"],
-            "failure_keywords": ["已满", "没有", "灵石不足", "筹码不足", "余额不足", "修为不足", "境界不足", "次数不足", "同一主魂", "正在闭关", "失败", "冷却"],
+            "success_keywords": ["入局", "共探", "加入", "/4", "人齐聚", "禁制轰然开启", "禁制轰开", "秘匣已开", "开启分宝"],
+            "failure_keywords": ["桌位已满", "无法加入", "没有", "灵石不足", "筹码不足", "余额不足", "修为不足", "境界不足", "次数不足", "同一主魂", "正在闭关", "失败", "冷却"],
             "quota_exhausted_keywords": ["已打满", "今日次数已满"],
             "quota_exhausted_regex": "今日[^。\\n]{0,40}已打满\\s*[（(]\\s*(\\d+)\\s*/\\s*(\\d+)\\s*局?\\s*[)）]",
             "quota_exhausted_scope": "account"
@@ -922,10 +922,10 @@
             "timeout_seconds": 15,
             "poll_interval_seconds": 1.0,
             "reply_match_mode": "direct_or_mention",
-            "allow_broadcast_keywords": ["禁制轰开", "秘匣已开", "开启分宝"],
+            "allow_broadcast_keywords": ["禁制轰然开启", "禁制轰开", "秘匣已开", "开启分宝"],
             "keep_reply_for_wait": true,
             "extract_vars": {
-              "box_opened": "(禁制轰开|秘匣已开|开启分宝)"
+              "box_opened": "(秘匣禁制轰然开启|禁制轰然开启|禁制轰开|秘匣已开|开启分宝)"
             },
             "failure_keywords": ["人数不足", "失败", "无需破匣"]
           },
@@ -950,9 +950,9 @@
           "poll_interval_seconds": 1.0,
           "cursor_mode": "continue",
           "ignore_replies_to_others": true,
-          "keywords": ["禁制轰开", "秘匣已开", "开启分宝"],
+          "keywords": ["禁制轰然开启", "禁制轰开", "秘匣已开", "开启分宝"],
           "extract_vars": {
-            "box_opened": "(禁制轰开|秘匣已开|开启分宝)"
+            "box_opened": "(秘匣禁制轰然开启|禁制轰然开启|禁制轰开|秘匣已开|开启分宝)"
           },
           "start_window_name": "share_loot_window",
           "start_window_seconds": 45,

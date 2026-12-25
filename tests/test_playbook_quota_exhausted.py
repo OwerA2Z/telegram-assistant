@@ -397,7 +397,7 @@ async def test_v01_regex_variants_and_redos():
     assert sub_res["matched_status"] == "quota_exhausted"
     assert sub_res["matched_quota_regex"] == "今日古修秘匣已打满（6/6 局）"
 
-    # 3. 正常开匣/入局、桌位已满、以及仅含“明日零点再来”的无关提示均不误判
+    # 3. 正常开匣/入局（含第4人“参与人数已满”自动开匣）、普通失败、以及仅含“明日零点再来”的无关提示均不误判
     ok_open = evaluate_reply_text(
         "古修秘匣已发起押注 20000（1/4），等待同道共探秘匣！",
         success_keywords=open_wr["success_keywords"],
@@ -418,14 +418,28 @@ async def test_v01_regex_variants_and_redos():
     assert ok_join["matched_status"] == "success"
     assert ok_join["extracted_vars"].get("join_count") == "2"
 
-    table_full = evaluate_reply_text(
-        "当前桌位已满，无法加入本局",
+    # 第4人入局时 Bot 提示“参与人数已满”属于正常开匣，不可再被 failure_keywords 误杀
+    assert "已满" not in join_wr["failure_keywords"]
+    fourth_join_full = evaluate_reply_text(
+        "你已加入共探秘匣（4/4），参与人数已满，禁制轰开，开启分宝！",
+        extract_vars=join_wr["extract_vars"],
         success_keywords=join_wr["success_keywords"],
         failure_keywords=join_wr["failure_keywords"],
         quota_exhausted_keywords=join_wr["quota_exhausted_keywords"],
         quota_exhausted_regex=join_wr["quota_exhausted_regex"],
     )
-    assert table_full["matched_status"] == "failure"
+    assert fourth_join_full["matched_status"] == "success"
+    assert fourth_join_full["extracted_vars"].get("join_count") == "4"
+    assert fourth_join_full["extracted_vars"].get("box_opened") == "禁制轰开"
+
+    normal_fail = evaluate_reply_text(
+        "同一主魂不能重复加入同一古修秘匣",
+        success_keywords=join_wr["success_keywords"],
+        failure_keywords=join_wr["failure_keywords"],
+        quota_exhausted_keywords=join_wr["quota_exhausted_keywords"],
+        quota_exhausted_regex=join_wr["quota_exhausted_regex"],
+    )
+    assert normal_fail["matched_status"] == "failure"
 
     generic_tomorrow = evaluate_reply_text(
         "宗门签到已领奖，明日零点再来领取！",
