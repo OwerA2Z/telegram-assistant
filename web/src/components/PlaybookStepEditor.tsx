@@ -57,6 +57,8 @@ const STEP_TYPE_COLOR: Record<string, string> = {
   wait: "cyan",
   map_var: "purple",
   assign_targets: "magenta",
+  bind_group: "volcano",
+  solve_permutation: "gold",
   loop: "geekblue",
 };
 
@@ -65,6 +67,8 @@ const STEP_TYPE_LABEL: Record<string, string> = {
   wait: "等待触发",
   map_var: "变量映射",
   assign_targets: "动态分兵",
+  bind_group: "动态路由",
+  solve_permutation: "排列推理",
   loop: "步骤循环",
 };
 
@@ -584,6 +588,21 @@ export function PlaybookStepEditor({
         : step.target_role || "-";
       return `${target} ← ${step.source_var || "?"} ⇒ assign.${step.output_var || "?"}`;
     }
+    if (step.type === "bind_group") {
+      const target = step.target_group
+        ? `名单:${step.target_group}`
+        : step.target_scope === "all_roles"
+        ? "全员(all_roles)"
+        : step.target_roles?.length
+        ? step.target_roles.join("+")
+        : step.target_role || "-";
+      return `${target} ← ${step.source_var || "?"} ⇒ 名单:${step.output_group || "?"}`;
+    }
+    if (step.type === "solve_permutation") {
+      return `${step.source_var || "?"} ⇒ ctx.${step.target_var || "?"}（${
+        step.constraint_rules?.length ?? 0
+      } 条约束）`;
+    }
     return `最多 ${step.max_iterations ?? 1} 轮（${step.steps?.length ?? 0} 个子步骤）`;
   };
 
@@ -669,6 +688,12 @@ export function PlaybookStepEditor({
             { label: "变量映射", value: "map_var" },
             ...(step.type === "assign_targets"
               ? [{ label: "动态分兵", value: "assign_targets", disabled: true }]
+              : []),
+            ...(step.type === "bind_group"
+              ? [{ label: "动态路由", value: "bind_group", disabled: true }]
+              : []),
+            ...(step.type === "solve_permutation"
+              ? [{ label: "排列推理", value: "solve_permutation", disabled: true }]
               : []),
             ...(!isCleanup && depth < 3 ? [{ label: "步骤循环", value: "loop" }] : []),
           ]}
@@ -798,6 +823,10 @@ export function PlaybookStepEditor({
                   ? "#2f54eb"
                   : step.type === "assign_targets"
                   ? "#eb2f96"
+                  : step.type === "bind_group"
+                  ? "#fa541c"
+                  : step.type === "solve_permutation"
+                  ? "#faad14"
                   : step.type === "map_var"
                   ? "#722ed1"
                   : step.type === "wait"
@@ -2276,6 +2305,46 @@ export function PlaybookStepEditor({
                   <Tag>
                     匹配规则数：{Object.keys(step.counter_map ?? {}).length}
                   </Tag>
+                </Space>
+              </Space>
+            )}
+
+            {/* ==================== bind_group ==================== */}
+            {step.type === "bind_group" && (
+              <Space direction="vertical" style={{ width: "100%" }} size="small">
+                <Alert
+                  type="info"
+                  showIcon
+                  message="动态路由步骤（bind_group）为高级数据驱动配置，已锁定高级 JSON 模式以保障字段 100% 无损。"
+                />
+                <Space wrap size={[8, 4]}>
+                  <Tag color="volcano">源变量：{step.source_var || "-"}</Tag>
+                  <Tag color="blue">输出名单：{step.output_group || "-"}</Tag>
+                  <Tag>匹配模式：{step.match_mode || "username_or_name"}</Tag>
+                  <Tag>
+                    人数约束：{step.min_matched ?? 1}
+                    {step.max_matched != null ? `..${step.max_matched}` : "+"}
+                  </Tag>
+                  <Tag>兜底策略：{step.fallback_policy || "fail"}</Tag>
+                </Space>
+              </Space>
+            )}
+
+            {/* ==================== solve_permutation ==================== */}
+            {step.type === "solve_permutation" && (
+              <Space direction="vertical" style={{ width: "100%" }} size="small">
+                <Alert
+                  type="info"
+                  showIcon
+                  message="排列推理步骤（solve_permutation）为高级数据驱动配置，已锁定高级 JSON 模式以保障字段 100% 无损。"
+                />
+                <Space wrap size={[8, 4]}>
+                  <Tag color="gold">源变量：{step.source_var || "-"}</Tag>
+                  <Tag color="blue">目标变量：ctx.{step.target_var || "-"}</Tag>
+                  <Tag>槽位：{(step.slots ?? []).join(" / ") || "-"}</Tag>
+                  <Tag>求解实体：{step.query_entity || "-"}</Tag>
+                  <Tag>约束规则数：{step.constraint_rules?.length ?? 0}</Tag>
+                  <Tag>冲突策略：{step.on_unsatisfiable || "use_default"}</Tag>
                 </Space>
               </Space>
             )}

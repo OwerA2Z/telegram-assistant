@@ -161,6 +161,18 @@ const KNOWN_STEP_KEYS = new Set([
   "counter_map",
   "overflow_policy",
   "output_var",
+  "extract_regex",
+  "match_mode",
+  "output_group",
+  "min_matched",
+  "max_matched",
+  "fallback_policy",
+  "slots",
+  "entities",
+  "query_entity",
+  "constraint_rules",
+  "tie_breaker",
+  "on_unsatisfiable",
   "max_iterations",
   "iterations_var",
   "index_var",
@@ -249,6 +261,18 @@ export function checkStepsLossless(
       return {
         ok: false,
         reason: `步骤 '${sid}' 为动态分兵步骤 (assign_targets)，已锁定高级 JSON 模式以防字段丢失`,
+      };
+    }
+    if (stype === "bind_group") {
+      return {
+        ok: false,
+        reason: `步骤 '${sid}' 为动态路由步骤 (bind_group)，已锁定高级 JSON 模式以防字段丢失`,
+      };
+    }
+    if (stype === "solve_permutation") {
+      return {
+        ok: false,
+        reason: `步骤 '${sid}' 为排列推理步骤 (solve_permutation)，已锁定高级 JSON 模式以防字段丢失`,
       };
     }
     if (!["send_command", "wait", "map_var", "loop"].includes(stype)) {
@@ -1255,6 +1279,129 @@ export function validateStepsAgainstRoles(
             message: `${stepLabel}缺少有效的 counter_map 匹配规则${hiddenHint}`,
           });
         }
+      } else if (st.type === "bind_group") {
+        if (tabKey === "cleanup") {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}失败清理步骤中禁止包含动态路由 (bind_group)${hiddenHint}`,
+          });
+        }
+        if (st.target_group) {
+          // 动态名单在运行期解析
+        } else if (st.target_scope === "all_roles") {
+          // 全角色模式
+        } else if (Array.isArray(st.target_roles) && st.target_roles.length > 0) {
+          for (const tr of st.target_roles) {
+            if (!definedRoleNames.has(tr)) {
+              issues.push({
+                step: hiddenInWizard ? 1 : 2,
+                tabKey,
+                field: tabKey,
+                stepIndex: effectiveTopIdx,
+                message: `${stepLabel}引用了未定义或已删除的角色 "${tr}"${hiddenHint}`,
+              });
+            }
+          }
+        } else {
+          const tr = (st.target_role ?? "").trim();
+          if (!tr) {
+            issues.push({
+              step: hiddenInWizard ? 1 : 2,
+              tabKey,
+              field: tabKey,
+              stepIndex: effectiveTopIdx,
+              message: `${stepLabel}未指定目标池（target_role / target_roles / target_scope / target_group）${hiddenHint}`,
+            });
+          } else if (!definedRoleNames.has(tr)) {
+            issues.push({
+              step: hiddenInWizard ? 1 : 2,
+              tabKey,
+              field: tabKey,
+              stepIndex: effectiveTopIdx,
+              message: `${stepLabel}引用了未定义或已删除的角色 "${tr}"${hiddenHint}`,
+            });
+          }
+        }
+        if (!(st.source_var ?? "").trim()) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}缺少 source_var${hiddenHint}`,
+          });
+        }
+        if (!(st.output_group ?? "").trim()) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}缺少 output_group${hiddenHint}`,
+          });
+        }
+      } else if (st.type === "solve_permutation") {
+        if (!(st.source_var ?? "").trim()) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}缺少 source_var${hiddenHint}`,
+          });
+        }
+        if (!(st.target_var ?? "").trim()) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}缺少 target_var${hiddenHint}`,
+          });
+        }
+        if (!Array.isArray(st.slots) || st.slots.length < 2 || st.slots.length > 6) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}的 slots 必须为 2..6 个槽位${hiddenHint}`,
+          });
+        }
+        if (
+          !Array.isArray(st.entities) ||
+          !Array.isArray(st.slots) ||
+          st.entities.length !== st.slots.length
+        ) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}的 entities 数量必须与 slots 一致${hiddenHint}`,
+          });
+        }
+        if (!(st.query_entity ?? "").trim()) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}缺少 query_entity${hiddenHint}`,
+          });
+        }
+        if (!Array.isArray(st.constraint_rules) || st.constraint_rules.length === 0) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}至少需要 1 条 constraint_rules${hiddenHint}`,
+          });
+        }
       } else if (st.type === "loop") {
         if (Array.isArray(st.steps)) {
           walk(st.steps, effectiveTopIdx);
@@ -1476,6 +1623,9 @@ export function collectStepVarHints(
       }
     }
     if (st.type === "map_var" && st.target_var?.trim()) {
+      addHint(`ctx.${st.target_var.trim()}`);
+    }
+    if (st.type === "solve_permutation" && st.target_var?.trim()) {
       addHint(`ctx.${st.target_var.trim()}`);
     }
     if (st.type === "assign_targets" && st.output_var?.trim()) {

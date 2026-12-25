@@ -46,6 +46,7 @@ from app.schemas.playbook import (
 from app.services.account_lock_service import AccountLockService, three_level_serial_guard
 from app.services.account_selector_service import AccountSelectorService, TaskSetSelectorError
 from app.services.account_service import AccountService
+from app.services.constraint_solver import solve_permutation_constraints
 from app.services.maintenance_state import AdmissionHandle, MaintenanceBlockedError, maintenance_gate
 from app.services.message_engine import (
     InteractiveResult,
@@ -67,8 +68,10 @@ from app.services.playbook_quota import (
     upsert_playbook_quota_cooldown,
 )
 from app.services.regex_matcher import (
+    batch_search_patterns_in_subprocess,
     compute_retry_delay_in_subprocess,
     finditer_named_groups_in_subprocess,
+    finditer_single_group_in_subprocess,
 )
 from app.services.system_setting_service import SystemSettingService
 from app.services.target_assigner import assign_targets_optimal, parse_account_attrs
@@ -2998,7 +3001,12 @@ class PlaybookExecutor:
         db_factory,
         path_prefix: str = "",
         loop_break_when: Optional[dict[str, Any]] = None,
+        enclosing_bind_groups: tuple[set[str], ...] = (),
+        outer_declared_groups: Optional[set[str]] = None,
     ) -> dict[str, Any]:
+        cur_declared_groups: set[str] = (
+            set(outer_declared_groups) if outer_declared_groups is not None else set()
+        )
         for step_index, step in enumerate(steps):
             if cancel_event.is_set() or self._stop_event.is_set():
                 return {"status": "cancelled", "error": "运行已取消"}
@@ -3023,11 +3031,20 @@ class PlaybookExecutor:
             step_path = f"{path_prefix}/{raw_id}" if path_prefix else raw_id
             step_type = step.get("type")
 
-            # 条件判断（when）：不满足时写入 SKIPPED 轨迹并跳过
+            # 条件判断（when）：不满足时写入 SKIPPED 轨迹并跳过（先记录外层静态声明的分组，避免跳过条件步影响后续 loop 作用域判定）
             when_cond = step.get("when")
             if when_cond is not None and not _evaluate_condition(
                 when_cond, context_vars=context_vars, playbook_vars=playbook_vars
             ):
+                if step_type == "send_command":
+                    for gf in ("save_success_accounts_to", "append_success_accounts_to"):
+                        gv = step.get(gf)
+                        if isinstance(gv, str) and gv.strip():
+                            cur_declared_groups.add(gv.strip())
+                elif step_type == "bind_group" and not enclosing_bind_groups:
+                    og = step.get("output_group")
+                    if isinstance(og, str) and og.strip():
+                        cur_declared_groups.add(og.strip())
                 await self._record_skipped_step(
                     db_factory,
                     run_id=run_id,
@@ -3076,6 +3093,7 @@ class PlaybookExecutor:
                     cancel_event=cancel_event,
                     abort_event=abort_event,
                     db_factory=db_factory,
+                    enclosing_bind_groups=enclosing_bind_groups,
                 )
             elif step_type == "wait":
                 res = await self._execute_wait_step(
@@ -3125,6 +3143,33 @@ class PlaybookExecutor:
                     run_state=run_state,
                     db_factory=db_factory,
                 )
+            elif step_type == "bind_group":
+                res = await self._execute_bind_group_step(
+                    step=step,
+                    step_index=step_index,
+                    step_path=step_path,
+                    phase=phase,
+                    run_id=run_id,
+                    execution_token=execution_token,
+                    resolved_roles=resolved_roles,
+                    context_vars=context_vars,
+                    playbook_vars=playbook_vars,
+                    run_state=run_state,
+                    db_factory=db_factory,
+                    enclosing_bind_groups=enclosing_bind_groups,
+                )
+            elif step_type == "solve_permutation":
+                res = await self._execute_solve_permutation_step(
+                    step=step,
+                    step_index=step_index,
+                    step_path=step_path,
+                    phase=phase,
+                    run_id=run_id,
+                    execution_token=execution_token,
+                    context_vars=context_vars,
+                    playbook_vars=playbook_vars,
+                    db_factory=db_factory,
+                )
             elif step_type == "loop":
                 res = await self._execute_loop_step(
                     step=step,
@@ -3148,9 +3193,22 @@ class PlaybookExecutor:
                     cancel_event=cancel_event,
                     abort_event=abort_event,
                     db_factory=db_factory,
+                    enclosing_bind_groups=enclosing_bind_groups,
+                    outer_declared_groups=set(cur_declared_groups),
                 )
             else:
                 res = {"status": "failed", "error": f"不支持的步骤类型: {step_type}"}
+
+            # 维护当前层已声明分组集合，供后续同层 loop 区分外层声明与循环内局部 bind_group
+            if step_type == "send_command":
+                for gf in ("save_success_accounts_to", "append_success_accounts_to"):
+                    gv = step.get(gf)
+                    if isinstance(gv, str) and gv.strip():
+                        cur_declared_groups.add(gv.strip())
+            elif step_type == "bind_group" and not enclosing_bind_groups:
+                og = step.get("output_group")
+                if isinstance(og, str) and og.strip():
+                    cur_declared_groups.add(og.strip())
 
             # CR-C01 / R02：反挂机/取消/失锁/次数已满严禁被 on_error="continue" 跳过
             if res["status"] in ("human_paused", "cancelled", "lock_lost", "quota_exhausted"):
@@ -3188,6 +3246,7 @@ class PlaybookExecutor:
         cancel_event: asyncio.Event,
         abort_event: asyncio.Event,
         db_factory,
+        enclosing_bind_groups: tuple[set[str], ...] = (),
     ) -> dict[str, Any]:
         step_id = str(step_path or step.get("id") or f"step_{step_index}")
         db_step_id = _format_step_id(step_id)
@@ -5091,6 +5150,8 @@ class PlaybookExecutor:
                 g_key = save_to.strip()
                 run_state["account_groups"][g_key] = list(succeeded_account_ids)
                 context_vars[f"{g_key}_count"] = len(succeeded_account_ids)
+                for bg_set in enclosing_bind_groups:
+                    bg_set.discard(g_key)
                 ctx_dirty = True
             if isinstance(append_to, str) and append_to.strip():
                 g_key = append_to.strip()
@@ -5102,6 +5163,8 @@ class PlaybookExecutor:
                         existing_grp.append(aid)
                 run_state["account_groups"][g_key] = existing_grp
                 context_vars[f"{g_key}_count"] = len(existing_grp)
+                for bg_set in enclosing_bind_groups:
+                    bg_set.discard(g_key)
                 ctx_dirty = True
             if ctx_dirty:
                 await self._sync_context_vars(
@@ -5842,6 +5905,434 @@ class PlaybookExecutor:
             await db.commit()
         return {"status": "completed", "error": None}
 
+    async def _execute_bind_group_step(
+        self,
+        *,
+        step: dict[str, Any],
+        step_index: int,
+        step_path: str,
+        phase: str,
+        run_id: int,
+        execution_token: str,
+        resolved_roles: dict[str, list[int]],
+        context_vars: dict[str, Any],
+        playbook_vars: dict[str, Any],
+        run_state: dict[str, Any],
+        db_factory,
+        enclosing_bind_groups: tuple[set[str], ...] = (),
+    ) -> dict[str, Any]:
+        """通用动态身份路由原语：在候选账号池内按分层身份索引（Tier 1 用户名 > Tier 2 非碰撞昵称）绑定账号到 output_group。"""
+        step_id = str(step_path or step.get("id") or f"bind_{step_index}")
+        db_step_id = _format_step_id(step_id)
+        start_ts = time.time()
+
+        target_role = step.get("target_role")
+        target_roles = step.get("target_roles")
+        target_scope = step.get("target_scope")
+        target_group = step.get("target_group")
+
+        candidate_ids: list[int] = []
+        display_role: Optional[str] = None
+        if isinstance(target_role, str) and target_role.strip():
+            display_role = target_role
+            candidate_ids = list(dict.fromkeys(resolved_roles.get(target_role) or []))
+        elif isinstance(target_roles, list) and target_roles:
+            display_role = ",".join(str(r) for r in target_roles)
+            seen_aids: set[int] = set()
+            for r_name in target_roles:
+                for aid in resolved_roles.get(r_name) or []:
+                    if aid not in seen_aids:
+                        seen_aids.add(aid)
+                        candidate_ids.append(aid)
+        elif target_scope == "all_roles":
+            display_role = "all_roles"
+            seen_aids = set()
+            for r_ids in resolved_roles.values():
+                for aid in r_ids or []:
+                    if aid not in seen_aids:
+                        seen_aids.add(aid)
+                        candidate_ids.append(aid)
+        elif isinstance(target_group, str) and target_group.strip():
+            display_role = f"group:{target_group}"
+            candidate_ids = list(
+                dict.fromkeys((run_state.get("account_groups") or {}).get(target_group) or [])
+            )
+
+        db_role_name = _format_role_name(display_role)
+        output_group = str(step.get("output_group") or "").strip()
+        match_mode = str(step.get("match_mode") or "username_or_name")
+        min_matched = max(1, int(step.get("min_matched") or 1))
+        raw_max_matched = step.get("max_matched")
+        max_matched = int(raw_max_matched) if raw_max_matched is not None else None
+        fallback_policy = str(step.get("fallback_policy") or "fail")
+
+        async def _fail_bind(
+            err_txt: str,
+            *,
+            src_preview: Optional[str] = None,
+            extracted_payload: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
+            now_f = self._now_wall()
+            async with db_factory() as db:
+                db.add(
+                    PlaybookRunStep(
+                        run_id=run_id,
+                        step_index=step_index,
+                        step_id=db_step_id,
+                        step_type="bind_group",
+                        phase=phase,
+                        role_name=db_role_name,
+                        bot_reply_text=src_preview[:2000] if src_preview else None,
+                        extracted_vars_json=(
+                            json.dumps(extracted_payload, ensure_ascii=False)
+                            if extracted_payload is not None
+                            else None
+                        ),
+                        status=PlaybookStepStatus.FAILED,
+                        error_message=err_txt,
+                        duration_ms=(time.time() - start_ts) * 1000,
+                        started_at=now_f,
+                        completed_at=now_f,
+                    )
+                )
+                await db.commit()
+            return {"status": "failed", "error": err_txt}
+
+        if not candidate_ids:
+            return await _fail_bind(f"步骤 {step_id}: 候选目标池 '{display_role}' 无可用账号")
+
+        source_var = str(step.get("source_var") or "").strip()
+        found, raw_val = _resolve_var_ref(
+            source_var, context_vars=context_vars, playbook_vars=playbook_vars
+        )
+        src_text = "" if (not found or raw_val is None) else str(raw_val)
+
+        extract_regex = step.get("extract_regex")
+        if isinstance(extract_regex, str) and extract_regex.strip():
+            pb_cfg = await self._resolve_playbook_engine_config(db_factory)
+            regex_timeout = float(
+                pb_cfg.get("regex_test_timeout_seconds", settings.REGEX_TEST_TIMEOUT_SECONDS)
+            )
+            ok_re, extracted_handles, re_err = await finditer_single_group_in_subprocess(
+                src_text,
+                extract_regex,
+                preferred_group="handle",
+                timeout_seconds=regex_timeout,
+            )
+            if not ok_re:
+                return await _fail_bind(
+                    f"步骤 {step_id}: 提取身份句柄失败: {re_err}",
+                    src_preview=src_text,
+                )
+        else:
+            stripped_src = src_text.strip()
+            extracted_handles = [stripped_src] if stripped_src else []
+
+        # 候选池限定身份索引：仅聚合 candidate_ids 子集，避免池外同昵称干扰
+        candidate_set = set(candidate_ids)
+        own_names = run_state.get("own_account_names") or {}
+        own_identities = run_state.get("own_account_identities") or {}
+        scoped_names = {
+            int(aid): str(name)
+            for aid, name in own_names.items()
+            if aid is not None and int(aid) in candidate_set
+        }
+        scoped_identities = {
+            int(aid): info
+            for aid, info in own_identities.items()
+            if aid is not None and int(aid) in candidate_set and isinstance(info, dict)
+        }
+        identity_index = MessageEngine._build_identity_index(
+            own_account_names=scoped_names,
+            own_account_identities=scoped_identities,
+        )
+        username_to_accs: dict[str, set[int]] = identity_index["username_to_accs"]
+        display_name_to_accs: dict[str, set[int]] = identity_index["display_name_to_accs"]
+
+        matched_ids: list[int] = []
+        matched_set: set[int] = set()
+        ambiguous_handles: list[str] = []
+
+        for raw_handle in extracted_handles:
+            norm_h = raw_handle.strip().lstrip("@").lower()
+            if not norm_h:
+                continue
+            # Tier 1：仅匹配 usernames（唯一命中锁定，碰撞则记歧义且绝不降级至 Tier 2）
+            u_accs = username_to_accs.get(norm_h) or set()
+            if len(u_accs) == 1:
+                aid = next(iter(u_accs))
+                if aid not in matched_set:
+                    matched_set.add(aid)
+                    matched_ids.append(aid)
+                continue
+            if len(u_accs) >= 2:
+                ambiguous_handles.append(raw_handle)
+                continue
+
+            # Tier 2：仅 username_or_name 模式允许按非碰撞显示名 / extra_handles 匹配
+            if match_mode == "username_or_name":
+                d_accs = display_name_to_accs.get(norm_h) or set()
+                if len(d_accs) == 1:
+                    aid = next(iter(d_accs))
+                    if aid not in matched_set:
+                        matched_set.add(aid)
+                        matched_ids.append(aid)
+                elif len(d_accs) >= 2:
+                    ambiguous_handles.append(raw_handle)
+
+        if max_matched is not None:
+            matched_ids = matched_ids[:max_matched]
+
+        fallback_used = False
+        if len(matched_ids) < min_matched:
+            if fallback_policy == "keep_first" and len(candidate_ids) >= min_matched:
+                fallback_used = True
+                for cid in candidate_ids:
+                    if cid not in matched_ids:
+                        matched_ids.append(cid)
+                    if len(matched_ids) >= min_matched:
+                        break
+            else:
+                fail_payload = {
+                    "output_group": output_group,
+                    "extracted_handles": extracted_handles,
+                    "matched_account_ids": matched_ids,
+                    "ambiguous_handles": ambiguous_handles,
+                    "fallback_used": False,
+                }
+                reason_extra = (
+                    f"（存在同名/歧义句柄: {', '.join(ambiguous_handles)}）"
+                    if ambiguous_handles
+                    else ""
+                )
+                return await _fail_bind(
+                    f"步骤 {step_id}: 动态路由 '{output_group}' 命中账号不足（命中 {len(matched_ids)}，至少需要 {min_matched}，候选池 {len(candidate_ids)}）{reason_extra}",
+                    src_preview=src_text,
+                    extracted_payload=fail_payload,
+                )
+
+        run_state.setdefault("account_groups", {})[output_group] = list(matched_ids)
+        if enclosing_bind_groups:
+            enclosing_bind_groups[-1].add(output_group)
+
+        matched_labels = [
+            scoped_names.get(aid) or f"#{aid}" for aid in matched_ids
+        ]
+        summary_text = (
+            f"{output_group} <- [{', '.join(matched_labels)}]"
+            + (" (fallback:keep_first)" if fallback_used else "")
+        )
+        extracted_payload = {
+            "output_group": output_group,
+            "extracted_handles": extracted_handles,
+            "matched_account_ids": list(matched_ids),
+            "ambiguous_handles": ambiguous_handles,
+            "fallback_used": fallback_used,
+        }
+
+        now = self._now_wall()
+        async with db_factory() as db:
+            db.add(
+                PlaybookRunStep(
+                    run_id=run_id,
+                    step_index=step_index,
+                    step_id=db_step_id,
+                    step_type="bind_group",
+                    phase=phase,
+                    role_name=db_role_name,
+                    rendered_command=summary_text[:500],
+                    bot_reply_text=src_text[:2000] if src_text else None,
+                    extracted_vars_json=json.dumps(extracted_payload, ensure_ascii=False),
+                    status=PlaybookStepStatus.SUCCESS,
+                    duration_ms=(time.time() - start_ts) * 1000,
+                    started_at=now,
+                    completed_at=now,
+                )
+            )
+            await db.execute(
+                update(PlaybookRun)
+                .where(
+                    PlaybookRun.id == run_id,
+                    PlaybookRun.execution_token == execution_token,
+                    PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
+                )
+                .values(heartbeat_at=now)
+            )
+            await db.commit()
+        return {"status": "completed", "error": None}
+
+    async def _execute_solve_permutation_step(
+        self,
+        *,
+        step: dict[str, Any],
+        step_index: int,
+        step_path: str,
+        phase: str,
+        run_id: int,
+        execution_token: str,
+        context_vars: dict[str, Any],
+        playbook_vars: dict[str, Any],
+        db_factory,
+    ) -> dict[str, Any]:
+        """通用有限域全排列约束求解原语：单次子进程批量正则 -> 纯函数枚举求解 -> 短事务落账。"""
+        step_id = str(step_path or step.get("id") or f"solve_{step_index}")
+        db_step_id = _format_step_id(step_id)
+        start_ts = time.time()
+
+        source_var = str(step.get("source_var") or "").strip()
+        target_var = str(step.get("target_var") or "").strip()
+        slots = [str(s).strip() for s in (step.get("slots") or [])]
+        entities = [str(e).strip() for e in (step.get("entities") or [])]
+        query_entity = str(step.get("query_entity") or "").strip()
+        constraint_rules = list(step.get("constraint_rules") or [])
+        tie_breaker = str(step.get("tie_breaker") or "highest_frequency")
+        default_value = step.get("default_value")
+        on_unsatisfiable = str(step.get("on_unsatisfiable") or "use_default")
+
+        found, raw_val = _resolve_var_ref(
+            source_var, context_vars=context_vars, playbook_vars=playbook_vars
+        )
+        src_text = "" if (not found or raw_val is None) else str(raw_val)
+
+        async def _fail_solve(err_txt: str) -> dict[str, Any]:
+            now_f = self._now_wall()
+            async with db_factory() as db:
+                db.add(
+                    PlaybookRunStep(
+                        run_id=run_id,
+                        step_index=step_index,
+                        step_id=db_step_id,
+                        step_type="solve_permutation",
+                        phase=phase,
+                        bot_reply_text=src_text[:2000] if src_text else None,
+                        status=PlaybookStepStatus.FAILED,
+                        error_message=err_txt,
+                        duration_ms=(time.time() - start_ts) * 1000,
+                        started_at=now_f,
+                        completed_at=now_f,
+                    )
+                )
+                await db.commit()
+            return {"status": "failed", "error": err_txt}
+
+        # 先收集全部 regex 规则走单次可强杀 spawn 子进程批量匹配，contains 规则直接内存匹配
+        regex_rule_indices: list[int] = []
+        regex_patterns: list[str] = []
+        contains_hits: dict[int, bool] = {}
+        for idx, rule in enumerate(constraint_rules):
+            m_type = str(rule.get("match_type") or "regex")
+            pat = str(rule.get("pattern") or "")
+            if m_type == "contains":
+                contains_hits[idx] = bool(pat) and (pat in src_text)
+            else:
+                regex_rule_indices.append(idx)
+                regex_patterns.append(pat)
+
+        regex_hits_map: dict[int, bool] = {}
+        if regex_patterns:
+            pb_cfg = await self._resolve_playbook_engine_config(db_factory)
+            regex_timeout = float(
+                pb_cfg.get("regex_test_timeout_seconds", settings.REGEX_TEST_TIMEOUT_SECONDS)
+            )
+            ok_re, hit_list, re_err = await batch_search_patterns_in_subprocess(
+                src_text,
+                regex_patterns,
+                timeout_seconds=regex_timeout,
+            )
+            if not ok_re:
+                return await _fail_solve(f"步骤 {step_id}: 约束正则批量匹配失败: {re_err}")
+            for r_idx, hit in zip(regex_rule_indices, hit_list):
+                regex_hits_map[r_idx] = hit
+
+        active_constraints: list[dict[str, Any]] = []
+        for idx, rule in enumerate(constraint_rules):
+            if contains_hits.get(idx, False) or regex_hits_map.get(idx, False):
+                active_constraints.append(dict(rule))
+
+        rendered_default: Optional[str] = None
+        if default_value is not None:
+            try:
+                rendered_default = render_template(
+                    str(default_value),
+                    ctx={},
+                    account=None,
+                    vars_map=playbook_vars,
+                    normalize_dot_prefix=False,
+                )
+            except TemplateRenderError as exc:
+                return await _fail_solve(f"步骤 {step_id} 默认值渲染失败: {exc}")
+
+        try:
+            solve_res = solve_permutation_constraints(
+                slots=slots,
+                entities=entities,
+                query_entity=query_entity,
+                active_constraints=active_constraints,
+                tie_breaker=tie_breaker,  # type: ignore[arg-type]
+                default_value=rendered_default,
+                on_unsatisfiable=on_unsatisfiable,  # type: ignore[arg-type]
+            )
+        except ValueError as exc:
+            return await _fail_solve(f"步骤 {step_id}: {exc}")
+
+        chosen_slot = str(solve_res["chosen_slot"])
+        context_vars[target_var] = chosen_slot
+
+        summary_text = (
+            f"{target_var}={chosen_slot} "
+            f"(conf={solve_res['confidence']}, valid={solve_res['valid_permutations_count']}"
+            + (f", fallback={solve_res['fallback_reason']}" if solve_res["fallback_used"] else "")
+            + (
+                ", default_rejected=true"
+                if solve_res.get("default_value_rejected")
+                else ""
+            )
+            + ")"
+        )
+        extracted_payload = {
+            target_var: chosen_slot,
+            "matched_rules": solve_res["matched_rules"],
+            "valid_permutations_count": solve_res["valid_permutations_count"],
+            "slot_frequencies": solve_res["slot_frequencies"],
+            "confidence": solve_res["confidence"],
+            "fallback_used": solve_res["fallback_used"],
+            "fallback_reason": solve_res["fallback_reason"],
+            "default_value_rejected": solve_res["default_value_rejected"],
+        }
+
+        now = self._now_wall()
+        async with db_factory() as db:
+            db.add(
+                PlaybookRunStep(
+                    run_id=run_id,
+                    step_index=step_index,
+                    step_id=db_step_id,
+                    step_type="solve_permutation",
+                    phase=phase,
+                    rendered_command=summary_text[:500],
+                    bot_reply_text=src_text[:2000] if src_text else None,
+                    extracted_vars_json=json.dumps(extracted_payload, ensure_ascii=False),
+                    status=PlaybookStepStatus.SUCCESS,
+                    duration_ms=(time.time() - start_ts) * 1000,
+                    started_at=now,
+                    completed_at=now,
+                )
+            )
+            await db.execute(
+                update(PlaybookRun)
+                .where(
+                    PlaybookRun.id == run_id,
+                    PlaybookRun.execution_token == execution_token,
+                    PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
+                )
+                .values(
+                    context_vars_json=json.dumps(context_vars, ensure_ascii=False),
+                    heartbeat_at=now,
+                )
+            )
+            await db.commit()
+        return {"status": "completed", "error": None}
+
     async def _execute_map_var_step(
         self,
         *,
@@ -6020,6 +6511,8 @@ class PlaybookExecutor:
         cancel_event: asyncio.Event,
         abort_event: asyncio.Event,
         db_factory,
+        enclosing_bind_groups: tuple[set[str], ...] = (),
+        outer_declared_groups: Optional[set[str]] = None,
     ) -> dict[str, Any]:
         iterations = _resolve_loop_iterations_runtime(step, playbook_vars)
         start_index = int(step.get("start_index", 1))
@@ -6029,95 +6522,109 @@ class PlaybookExecutor:
         break_when = step.get("break_when")
         sub_steps = list(step.get("steps") or [])
 
-        for offset in range(iterations):
-            if cancel_event.is_set() or self._stop_event.is_set():
-                return {"status": "cancelled", "error": "运行已取消"}
-            if abort_event.is_set():
-                return {"status": "lock_lost", "error": "互斥锁或租约已失效"}
+        # CR-C02：记录进入 loop 前的外层分组快照，退出时（含正常、break_when 与失败继续）清理仅由本 loop 内 bind_group 创建的局部组
+        outer_groups_snapshot = set(outer_declared_groups or ()) | set(
+            (run_state.get("account_groups") or {}).keys()
+        )
+        local_bind_groups: set[str] = set()
 
-            iter_val = start_index + offset
-            iter_prefix = f"{step_path}[{iter_val}]"
+        try:
+            for offset in range(iterations):
+                if cancel_event.is_set() or self._stop_event.is_set():
+                    return {"status": "cancelled", "error": "运行已取消"}
+                if abort_event.is_set():
+                    return {"status": "lock_lost", "error": "互斥锁或租约已失效"}
 
-            # 轮首检查提前结束条件
-            if break_when is not None and _evaluate_condition(
-                break_when, context_vars=context_vars, playbook_vars=playbook_vars
-            ):
-                await self._record_skipped_step(
-                    db_factory,
-                    run_id=run_id,
-                    step_index=step_index,
-                    step_id=f"{iter_prefix}/__break__",
-                    step_type="loop",
-                    phase=phase,
-                    reason="满足提前结束条件，跳出循环",
-                )
-                return {"status": "completed", "error": None}
+                iter_val = start_index + offset
+                iter_prefix = f"{step_path}[{iter_val}]"
 
-            # 清理上轮脏变量与上轮截止窗，写入本轮循环索引
-            for rv in reset_vars:
-                context_vars.pop(str(rv), None)
-            for rw in reset_windows:
-                (run_state.get("window_deadlines") or {}).pop(str(rw), None)
-            context_vars[index_var] = iter_val
-            await self._sync_context_vars(
-                db_factory,
-                run_id=run_id,
-                execution_token=execution_token,
-                context_vars=context_vars,
-            )
-
-            sub_res = await self._run_step_list(
-                steps=sub_steps,
-                phase=phase,
-                run_id=run_id,
-                owner_user_id=owner_user_id,
-                execution_token=execution_token,
-                group=group,
-                resolved_roles=resolved_roles,
-                all_account_ids=all_account_ids,
-                context_vars=context_vars,
-                playbook_vars=playbook_vars,
-                run_state=run_state,
-                bot_identifier=bot_identifier,
-                hv_keywords=hv_keywords,
-                normalize_dot_prefix=normalize_dot_prefix,
-                exclusive_lock=exclusive_lock,
-                lock_token=lock_token,
-                cancel_event=cancel_event,
-                abort_event=abort_event,
-                db_factory=db_factory,
-                path_prefix=iter_prefix,
-                loop_break_when=break_when,
-            )
-
-            if sub_res["status"] in (
-                "human_paused",
-                "cancelled",
-                "lock_lost",
-                "quota_exhausted",
-                "failed",
-            ):
-                return sub_res
-
-            # 若轮内子步骤触发 break_when（被提前截断或本轮结束已满足 break_when），产出明确 __break__ 轨迹并跳出
-            if sub_res.get("broke_early") or (
-                break_when is not None
-                and _evaluate_condition(
+                # 轮首检查提前结束条件
+                if break_when is not None and _evaluate_condition(
                     break_when, context_vars=context_vars, playbook_vars=playbook_vars
-                )
-            ):
-                await self._record_skipped_step(
+                ):
+                    await self._record_skipped_step(
+                        db_factory,
+                        run_id=run_id,
+                        step_index=step_index,
+                        step_id=f"{iter_prefix}/__break__",
+                        step_type="loop",
+                        phase=phase,
+                        reason="满足提前结束条件，跳出循环",
+                    )
+                    return {"status": "completed", "error": None}
+
+                # 清理上轮脏变量与上轮截止窗，写入本轮循环索引
+                for rv in reset_vars:
+                    context_vars.pop(str(rv), None)
+                for rw in reset_windows:
+                    (run_state.get("window_deadlines") or {}).pop(str(rw), None)
+                context_vars[index_var] = iter_val
+                await self._sync_context_vars(
                     db_factory,
                     run_id=run_id,
-                    step_index=step_index,
-                    step_id=f"{iter_prefix}/__break__",
-                    step_type="loop",
-                    phase=phase,
-                    reason="满足提前结束条件，跳出循环",
+                    execution_token=execution_token,
+                    context_vars=context_vars,
                 )
-                return {"status": "completed", "error": None}
 
-        return {"status": "completed", "error": None}
+                sub_res = await self._run_step_list(
+                    steps=sub_steps,
+                    phase=phase,
+                    run_id=run_id,
+                    owner_user_id=owner_user_id,
+                    execution_token=execution_token,
+                    group=group,
+                    resolved_roles=resolved_roles,
+                    all_account_ids=all_account_ids,
+                    context_vars=context_vars,
+                    playbook_vars=playbook_vars,
+                    run_state=run_state,
+                    bot_identifier=bot_identifier,
+                    hv_keywords=hv_keywords,
+                    normalize_dot_prefix=normalize_dot_prefix,
+                    exclusive_lock=exclusive_lock,
+                    lock_token=lock_token,
+                    cancel_event=cancel_event,
+                    abort_event=abort_event,
+                    db_factory=db_factory,
+                    path_prefix=iter_prefix,
+                    loop_break_when=break_when,
+                    enclosing_bind_groups=enclosing_bind_groups + (local_bind_groups,),
+                    outer_declared_groups=set(outer_groups_snapshot),
+                )
+
+                if sub_res["status"] in (
+                    "human_paused",
+                    "cancelled",
+                    "lock_lost",
+                    "quota_exhausted",
+                    "failed",
+                ):
+                    return sub_res
+
+                # 若轮内子步骤触发 break_when（被提前截断或本轮结束已满足 break_when），产出明确 __break__ 轨迹并跳出
+                if sub_res.get("broke_early") or (
+                    break_when is not None
+                    and _evaluate_condition(
+                        break_when, context_vars=context_vars, playbook_vars=playbook_vars
+                    )
+                ):
+                    await self._record_skipped_step(
+                        db_factory,
+                        run_id=run_id,
+                        step_index=step_index,
+                        step_id=f"{iter_prefix}/__break__",
+                        step_type="loop",
+                        phase=phase,
+                        reason="满足提前结束条件，跳出循环",
+                    )
+                    return {"status": "completed", "error": None}
+
+            return {"status": "completed", "error": None}
+        finally:
+            acct_groups = run_state.get("account_groups")
+            if isinstance(acct_groups, dict):
+                for bg in local_bind_groups - outer_groups_snapshot:
+                    acct_groups.pop(bg, None)
 
 
 playbook_executor = PlaybookExecutor()

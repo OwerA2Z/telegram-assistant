@@ -79,6 +79,8 @@ export const PLAYBOOK_STEP_TYPE_LABELS: Record<string, LabelMeta> = {
   wait: { label: "等待", color: "cyan" },
   map_var: { label: "转换变量", color: "purple" },
   assign_targets: { label: "动态分兵", color: "magenta" },
+  bind_group: { label: "动态路由", color: "volcano" },
+  solve_permutation: { label: "排列推理", color: "gold" },
   loop: { label: "重复步骤", color: "geekblue" },
 };
 

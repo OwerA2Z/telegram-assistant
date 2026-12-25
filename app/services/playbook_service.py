@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
+import itertools
 import json
+import math
 import re
 from typing import Any, Optional
 
@@ -24,12 +26,14 @@ from app.models.task_set import TaskSet
 from app.schemas.playbook import (
     ASSIGN_OUTPUT_VAR_RE,
     ASSIGN_TARGETS_EXCLUSIVE_KEYS,
+    BIND_GROUP_EXCLUSIVE_KEYS,
     DEFAULT_PRE_SEND_DELAY_SECONDS,
     DEFAULT_RETRY_DEFAULT_DELAY_SECONDS,
     DEFAULT_RETRY_DELAY_BUFFER_SECONDS,
     DEFAULT_RETRY_DELAY_UNIT,
     DEFAULT_RETRY_MAX_DELAY_SECONDS,
     MAX_COUNTER_MAP_ENTRIES,
+    SOLVE_PERMUTATION_EXCLUSIVE_KEYS,
     STEP_TOP_LEVEL_MISPLACED_QUOTA_KEYS,
     STEP_TOP_LEVEL_MISPLACED_RETRY_KEYS,
     WAIT_REPLY_MISPLACED_PRE_SEND_KEYS,
@@ -44,6 +48,15 @@ from app.schemas.playbook import (
     _validate_strict_finite_number,
     _validate_strict_int,
     _validate_strict_str_list,
+)
+from app.services.constraint_solver import (
+    MAX_CONSTRAINT_RULES,
+    MAX_PERMUTATION_SLOTS,
+    MIN_PERMUTATION_SLOTS,
+    RELATION_OPS,
+    SINGLE_SLOT_OPS,
+    SLOT_OPS,
+    VALID_PERMUTATION_OPS,
 )
 from app.services.playbook_output_template_service import (
     PlaybookOutputTemplateService,
@@ -88,6 +101,7 @@ MAX_CLEANUP_STEPS = 10
 MAX_ROLE_NAME_LENGTH = 60
 MAX_CONDITION_DEPTH = 2
 MAX_CONDITION_LEAVES = 10
+MAX_BIND_GROUP_ORDERED_BRANCHES = 16
 MAP_VAR_ALLOWED_NAMESPACES = frozenset({"vars"})
 VALID_CONDITION_OPS = frozenset(
     {
@@ -368,6 +382,54 @@ def _clean_step_dict(step: Any) -> dict[str, Any]:
         }
         out["overflow_policy"] = s.get("overflow_policy") or "weakest_first"
         out["output_var"] = str(s.get("output_var") or "").strip()
+        return out
+
+    if s_type == "bind_group":
+        for key in ("target_role", "target_roles", "target_scope", "target_group"):
+            val = s.get(key)
+            if val is not None and val != [] and val != "":
+                out[key] = val
+        out["source_var"] = str(s.get("source_var") or "").strip()
+        ext_re = s.get("extract_regex")
+        if isinstance(ext_re, str) and ext_re.strip():
+            out["extract_regex"] = ext_re
+        out["match_mode"] = s.get("match_mode") or "username_or_name"
+        out["output_group"] = str(s.get("output_group") or "").strip()
+        min_m = s.get("min_matched")
+        out["min_matched"] = int(min_m) if min_m is not None else 1
+        max_m = s.get("max_matched")
+        if max_m is not None:
+            out["max_matched"] = int(max_m)
+        out["fallback_policy"] = s.get("fallback_policy") or "fail"
+        return out
+
+    if s_type == "solve_permutation":
+        out["source_var"] = str(s.get("source_var") or "").strip()
+        out["target_var"] = str(s.get("target_var") or "").strip()
+        out["slots"] = [str(x).strip() for x in (s.get("slots") or [])]
+        out["entities"] = [str(x).strip() for x in (s.get("entities") or [])]
+        out["query_entity"] = str(s.get("query_entity") or "").strip()
+        cleaned_rules: list[dict[str, Any]] = []
+        for r in (s.get("constraint_rules") or []):
+            rd = _as_dict(r)
+            item: dict[str, Any] = {
+                "match_type": rd.get("match_type") or "regex",
+                "pattern": str(rd.get("pattern") or ""),
+                "op": rd.get("op"),
+                "entity": str(rd.get("entity") or "").strip(),
+            }
+            if rd.get("slots") is not None:
+                item["slots"] = [str(x).strip() for x in rd["slots"]]
+            if rd.get("ref_entity") is not None:
+                item["ref_entity"] = str(rd["ref_entity"]).strip()
+            if rd.get("offset") is not None:
+                item["offset"] = int(rd["offset"])
+            cleaned_rules.append(item)
+        out["constraint_rules"] = cleaned_rules
+        out["tie_breaker"] = s.get("tie_breaker") or "highest_frequency"
+        if s.get("default_value") is not None:
+            out["default_value"] = s["default_value"]
+        out["on_unsatisfiable"] = s.get("on_unsatisfiable") or "use_default"
         return out
 
     if s_type == "loop":
@@ -787,6 +849,30 @@ class PlaybookService:
                             f"步骤 {step_path} target_extract_regex 正则无效: {exc}"
                         ) from exc
 
+            if step_dict.get("type") == "bind_group":
+                pat = step_dict.get("extract_regex")
+                if pat is not None and str(pat).strip():
+                    try:
+                        validate_regex_pattern(str(pat))
+                    except RegexValidationError as exc:
+                        raise ValueError(
+                            f"步骤 {step_path} extract_regex 正则无效: {exc}"
+                        ) from exc
+
+            if step_dict.get("type") == "solve_permutation":
+                for rule_idx, rule in enumerate(step_dict.get("constraint_rules") or []):
+                    r_dict = _as_dict(rule)
+                    m_type = r_dict.get("match_type") or "regex"
+                    if m_type == "regex":
+                        pat = r_dict.get("pattern")
+                        if pat is not None and str(pat).strip():
+                            try:
+                                validate_regex_pattern(str(pat))
+                            except RegexValidationError as exc:
+                                raise ValueError(
+                                    f"步骤 {step_path} 约束规则 #{rule_idx + 1} 正则无效: {exc}"
+                                ) from exc
+
             if step_dict.get("when") is not None:
                 _validate_condition_dict(
                     step_dict["when"], step_path=step_path, field_name="when"
@@ -958,6 +1044,7 @@ class PlaybookService:
             loop_depth: int,
             path_prefix: str,
             multiplier: int,
+            enclosing_bind_groups: tuple[set[str], ...] = (),
         ) -> None:
             for raw_step in step_list or []:
                 s_dict = _as_dict(raw_step)
@@ -982,6 +1069,40 @@ class PlaybookService:
                     if bad_assign:
                         raise ValueError(
                             f"步骤 {step_path}: 非 assign_targets 步骤不允许配置 {', '.join(bad_assign)}"
+                        )
+
+                if s_type != "bind_group":
+                    if isinstance(raw_step, dict):
+                        bad_bind = sorted(
+                            k for k in BIND_GROUP_EXCLUSIVE_KEYS if k in raw_step
+                        )
+                    else:
+                        fields_set = getattr(raw_step, "model_fields_set", set())
+                        bad_bind = sorted(
+                            k
+                            for k in BIND_GROUP_EXCLUSIVE_KEYS
+                            if getattr(raw_step, k, None) is not None or k in fields_set
+                        )
+                    if bad_bind:
+                        raise ValueError(
+                            f"步骤 {step_path}: 非 bind_group 步骤不允许配置 {', '.join(bad_bind)}"
+                        )
+
+                if s_type != "solve_permutation":
+                    if isinstance(raw_step, dict):
+                        bad_solve = sorted(
+                            k for k in SOLVE_PERMUTATION_EXCLUSIVE_KEYS if k in raw_step
+                        )
+                    else:
+                        fields_set = getattr(raw_step, "model_fields_set", set())
+                        bad_solve = sorted(
+                            k
+                            for k in SOLVE_PERMUTATION_EXCLUSIVE_KEYS
+                            if getattr(raw_step, k, None) is not None or k in fields_set
+                        )
+                    if bad_solve:
+                        raise ValueError(
+                            f"步骤 {step_path}: 非 solve_permutation 步骤不允许配置 {', '.join(bad_solve)}"
                         )
 
                 if s_dict.get("when") is not None:
@@ -1093,6 +1214,8 @@ class PlaybookService:
                                     f"步骤 {step_path}: {g_field} 必须为 1..{MAX_ROLE_NAME_LENGTH} 字符"
                                 )
                             declared_groups.add(g_str)
+                            for bg_set in enclosing_bind_groups:
+                                bg_set.discard(g_str)
 
                     # CR-CODE-03：先核对前序已声明的 deadline_window（禁止同步骤自引用），再登记本步新声明的 start_window_name
                     dl_win = s_dict.get("deadline_window")
@@ -1444,6 +1567,305 @@ class PlaybookService:
 
                     declared_assignments.add(out_var.strip())
 
+                elif s_type == "bind_group":
+                    if is_cleanup:
+                        raise ValueError(
+                            f"步骤 {step_path}: on_failure_steps 清理步骤中禁止包含 bind_group"
+                        )
+                    total_counter["steps"] += multiplier
+                    if total_counter["steps"] > MAX_TOTAL_EXECUTED_STEPS:
+                        raise ValueError(
+                            f"步骤 {step_path}: 静态预估总执行步数超过上限（最大 {MAX_TOTAL_EXECUTED_STEPS} 步）"
+                        )
+                    if s_dict.get("command") is not None:
+                        raise ValueError(f"步骤 {step_path}: bind_group 不允许配置 command")
+                    if s_dict.get("rules"):
+                        raise ValueError(f"步骤 {step_path}: bind_group 不允许配置 rules")
+                    if s_dict.get("target_var") is not None or s_dict.get("default_value") is not None:
+                        raise ValueError(
+                            f"步骤 {step_path}: bind_group 不允许配置 target_var / default_value"
+                        )
+                    if (
+                        s_dict.get("save_success_accounts_to") is not None
+                        or s_dict.get("append_success_accounts_to") is not None
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: bind_group 不允许配置 save_success_accounts_to / append_success_accounts_to"
+                        )
+
+                    out_group = s_dict.get("output_group")
+                    if type(out_group) is not str or not ASSIGN_OUTPUT_VAR_RE.match(
+                        out_group.strip()
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: bind_group output_group 必须匹配 [A-Za-z_][A-Za-z0-9_]{{0,59}}"
+                        )
+                    norm_og = out_group.strip()
+                    raw_tg = s_dict.get("target_group")
+                    norm_tg = raw_tg.strip() if isinstance(raw_tg, str) else ""
+                    # CR-01：显式拦截规范化后 target_group == output_group 同名自引用（无论前序是否已声明）
+                    if norm_tg and norm_tg == norm_og:
+                        raise ValueError(
+                            f"步骤 {step_path}: bind_group 禁止 target_group 与 output_group 同名自引用 '{norm_og}'"
+                        )
+
+                    _validate_target_pool(
+                        s_dict, step_path=step_path, step_label="bind_group"
+                    )
+
+                    src_var = s_dict.get("source_var")
+                    if type(src_var) is not str or not src_var.strip():
+                        raise ValueError(f"步骤 {step_path}: bind_group 必须指定非空 source_var")
+
+                    ext_re = s_dict.get("extract_regex")
+                    if ext_re is not None:
+                        if type(ext_re) is not str or not ext_re.strip():
+                            raise ValueError(
+                                f"步骤 {step_path}: extract_regex 必须为非空字符串"
+                            )
+                        try:
+                            validate_regex_pattern(ext_re)
+                            re.compile(ext_re)
+                        except (RegexValidationError, re.error) as exc:
+                            raise ValueError(
+                                f"步骤 {step_path}: extract_regex 无效: {exc}"
+                            ) from exc
+
+                    m_mode = s_dict.get("match_mode")
+                    if m_mode is not None and m_mode not in (
+                        "username_or_name",
+                        "username_only",
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: 不支持的 match_mode '{m_mode}'"
+                        )
+
+                    min_m = _validate_strict_int(
+                        s_dict.get("min_matched"),
+                        field_name=f"步骤 {step_path} min_matched",
+                        min_val=1,
+                        max_val=50,
+                    )
+                    max_m = _validate_strict_int(
+                        s_dict.get("max_matched"),
+                        field_name=f"步骤 {step_path} max_matched",
+                        min_val=1,
+                        max_val=50,
+                    )
+                    eff_min_m = min_m if min_m is not None else 1
+                    if max_m is not None and max_m < eff_min_m:
+                        raise ValueError(
+                            f"步骤 {step_path}: max_matched({max_m}) 不能小于 min_matched({eff_min_m})"
+                        )
+
+                    fb_policy = s_dict.get("fallback_policy")
+                    if fb_policy is not None and fb_policy not in ("fail", "keep_first"):
+                        raise ValueError(
+                            f"步骤 {step_path}: 不支持的 fallback_policy '{fb_policy}'"
+                        )
+
+                    declared_groups.add(norm_og)
+                    if enclosing_bind_groups:
+                        enclosing_bind_groups[-1].add(norm_og)
+
+                elif s_type == "solve_permutation":
+                    total_counter["steps"] += multiplier
+                    if total_counter["steps"] > MAX_TOTAL_EXECUTED_STEPS:
+                        raise ValueError(
+                            f"步骤 {step_path}: 静态预估总执行步数超过上限（最大 {MAX_TOTAL_EXECUTED_STEPS} 步）"
+                        )
+                    if s_dict.get("command") is not None:
+                        raise ValueError(
+                            f"步骤 {step_path}: solve_permutation 不允许配置 command"
+                        )
+                    if s_dict.get("rules"):
+                        raise ValueError(
+                            f"步骤 {step_path}: solve_permutation 不允许配置 rules"
+                        )
+                    if any(
+                        s_dict.get(k) is not None and s_dict.get(k) != [] and s_dict.get(k) != ""
+                        for k in (
+                            "target_role",
+                            "target_roles",
+                            "target_scope",
+                            "target_group",
+                            "save_success_accounts_to",
+                            "append_success_accounts_to",
+                        )
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: solve_permutation 不允许配置目标池或名单保存字段"
+                        )
+
+                    src_var = s_dict.get("source_var")
+                    if type(src_var) is not str or not src_var.strip():
+                        raise ValueError(
+                            f"步骤 {step_path}: solve_permutation 必须指定非空 source_var"
+                        )
+                    tgt_var = s_dict.get("target_var")
+                    if type(tgt_var) is not str or not ASSIGN_OUTPUT_VAR_RE.match(
+                        tgt_var.strip()
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: solve_permutation target_var 必须匹配 [A-Za-z_][A-Za-z0-9_]{{0,59}}"
+                        )
+
+                    raw_slots = _validate_strict_str_list(
+                        s_dict.get("slots"), field_name=f"步骤 {step_path} slots"
+                    )
+                    clean_slots = [x.strip() for x in raw_slots if x.strip()]
+                    if (
+                        len(clean_slots) != len(raw_slots)
+                        or not (
+                            MIN_PERMUTATION_SLOTS
+                            <= len(clean_slots)
+                            <= MAX_PERMUTATION_SLOTS
+                        )
+                        or len(set(clean_slots)) != len(clean_slots)
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: slots 必须为 {MIN_PERMUTATION_SLOTS}..{MAX_PERMUTATION_SLOTS} 个去重非空字符串"
+                        )
+
+                    raw_entities = _validate_strict_str_list(
+                        s_dict.get("entities"), field_name=f"步骤 {step_path} entities"
+                    )
+                    clean_entities = [x.strip() for x in raw_entities if x.strip()]
+                    if (
+                        len(clean_entities) != len(raw_entities)
+                        or len(clean_entities) != len(clean_slots)
+                        or len(set(clean_entities)) != len(clean_entities)
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: entities 必须为与 slots 等长的去重非空字符串列表"
+                        )
+
+                    slot_set = set(clean_slots)
+                    entity_set = set(clean_entities)
+                    q_entity = s_dict.get("query_entity")
+                    if type(q_entity) is not str or q_entity.strip() not in entity_set:
+                        raise ValueError(
+                            f"步骤 {step_path}: query_entity 必须属于 entities"
+                        )
+
+                    tb = s_dict.get("tie_breaker")
+                    if tb is not None and tb not in ("highest_frequency", "first_slot"):
+                        raise ValueError(
+                            f"步骤 {step_path}: 不支持的 tie_breaker '{tb}'"
+                        )
+
+                    on_unsat = s_dict.get("on_unsatisfiable")
+                    if on_unsat is not None and on_unsat not in ("use_default", "fail"):
+                        raise ValueError(
+                            f"步骤 {step_path}: 不支持的 on_unsatisfiable '{on_unsat}'"
+                        )
+
+                    c_rules = s_dict.get("constraint_rules")
+                    if (
+                        not isinstance(c_rules, list)
+                        or not (1 <= len(c_rules) <= MAX_CONSTRAINT_RULES)
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: constraint_rules 数量必须在 1..{MAX_CONSTRAINT_RULES} 之间"
+                        )
+
+                    n_slots = len(clean_slots)
+                    for r_idx, raw_r in enumerate(c_rules):
+                        rd = _as_dict(raw_r)
+                        m_type = rd.get("match_type") or "regex"
+                        if m_type not in ("contains", "regex"):
+                            raise ValueError(
+                                f"步骤 {step_path} 约束规则 #{r_idx + 1}: 不支持的 match_type '{m_type}'"
+                            )
+                        pat = rd.get("pattern")
+                        if type(pat) is not str or not pat.strip() or len(pat) > 200:
+                            raise ValueError(
+                                f"步骤 {step_path} 约束规则 #{r_idx + 1}: pattern 必须为 1..200 字符的非空字符串"
+                            )
+                        if m_type == "regex":
+                            try:
+                                validate_regex_pattern(pat)
+                                re.compile(pat)
+                            except (RegexValidationError, re.error) as exc:
+                                raise ValueError(
+                                    f"步骤 {step_path} 约束规则 #{r_idx + 1}: pattern 正则无效: {exc}"
+                                ) from exc
+
+                        op = rd.get("op")
+                        if op not in VALID_PERMUTATION_OPS:
+                            raise ValueError(
+                                f"步骤 {step_path} 约束规则 #{r_idx + 1}: 不支持的谓词 '{op}'"
+                            )
+                        ent = rd.get("entity")
+                        if type(ent) is not str or ent.strip() not in entity_set:
+                            raise ValueError(
+                                f"步骤 {step_path} 约束规则 #{r_idx + 1}: entity '{ent}' 不在 entities 中"
+                            )
+                        ent_s = ent.strip()
+
+                        if op in SLOT_OPS:
+                            if rd.get("ref_entity") is not None or rd.get("offset") is not None:
+                                raise ValueError(
+                                    f"步骤 {step_path} 约束规则 #{r_idx + 1}: 谓词 '{op}' 不允许配置 ref_entity / offset"
+                                )
+                            raw_r_slots = _validate_strict_str_list(
+                                rd.get("slots"),
+                                field_name=f"步骤 {step_path} 约束规则 #{r_idx + 1} slots",
+                            )
+                            r_slots = [x.strip() for x in raw_r_slots if x.strip()]
+                            if (
+                                not r_slots
+                                or len(r_slots) != len(raw_r_slots)
+                                or len(set(r_slots)) != len(r_slots)
+                                or any(rs not in slot_set for rs in r_slots)
+                            ):
+                                raise ValueError(
+                                    f"步骤 {step_path} 约束规则 #{r_idx + 1}: slots 必须去重且全部属于步骤 slots"
+                                )
+                            if op in SINGLE_SLOT_OPS and len(r_slots) != 1:
+                                raise ValueError(
+                                    f"步骤 {step_path} 约束规则 #{r_idx + 1}: 谓词 '{op}' 的 slots 长度必须为 1"
+                                )
+                        elif op in RELATION_OPS:
+                            if rd.get("slots") is not None:
+                                raise ValueError(
+                                    f"步骤 {step_path} 约束规则 #{r_idx + 1}: 谓词 '{op}' 不允许配置 slots"
+                                )
+                            ref_ent = rd.get("ref_entity")
+                            if (
+                                type(ref_ent) is not str
+                                or ref_ent.strip() not in entity_set
+                                or ref_ent.strip() == ent_s
+                            ):
+                                raise ValueError(
+                                    f"步骤 {step_path} 约束规则 #{r_idx + 1}: 谓词 '{op}' 必须指定与 entity 不同的有效 ref_entity"
+                                )
+                            if op == "relative_offset":
+                                off = rd.get("offset")
+                                if (
+                                    type(off) is not int
+                                    or off == 0
+                                    or abs(off) >= n_slots
+                                ):
+                                    raise ValueError(
+                                        f"步骤 {step_path} 约束规则 #{r_idx + 1}: relative_offset 的 offset 必须为非零整数且在 {-(n_slots - 1)}..{n_slots - 1} 之间"
+                                    )
+                            elif rd.get("offset") is not None:
+                                raise ValueError(
+                                    f"步骤 {step_path} 约束规则 #{r_idx + 1}: 谓词 '{op}' 不允许配置 offset"
+                                )
+
+                    def_val = s_dict.get("default_value")
+                    if def_val is not None:
+                        _validate_map_var_template(
+                            def_val, step_path=step_path, label="default_value"
+                        )
+                        dv_str = def_val.strip()
+                        if "{{" not in dv_str and "}}" not in dv_str and dv_str not in slot_set:
+                            raise ValueError(
+                                f"步骤 {step_path}: solve_permutation 静态 default_value '{dv_str}' 必须属于 slots"
+                            )
+
                 elif s_type == "loop":
                     if is_cleanup:
                         raise ValueError(
@@ -1481,13 +1903,19 @@ class PlaybookService:
                     eff_iter = _resolve_loop_iterations(s_dict, vars_map)
                     # 按静态最大轮次（max_iterations）和当前 vars 解析值取较大者做步数上限兜底，防改参爆步
                     bound_iter = max(max_iter, eff_iter)
+                    outer_groups_snapshot = set(declared_groups)
+                    inner_bind_groups: set[str] = set()
                     _validate_step_list(
                         sub_steps,
                         is_cleanup=False,
                         loop_depth=next_depth,
                         path_prefix=step_path,
                         multiplier=multiplier * bound_iter,
+                        enclosing_bind_groups=enclosing_bind_groups + (inner_bind_groups,),
                     )
+                    # D2：loop 内新由 bind_group 声明的分组仅限本 loop 作用域，退出后不泄漏至外层
+                    for bg in inner_bind_groups - outer_groups_snapshot:
+                        declared_groups.discard(bg)
                 else:
                     raise ValueError(f"步骤 {step_path}: 不支持的步骤类型 '{s_type}'")
 
@@ -1705,7 +2133,7 @@ class PlaybookService:
 
         role_order = list(roles_dict.keys())
 
-        def _resolve_target_slots(
+        def _resolve_candidate_pool_slots(
             s_dict: dict[str, Any],
             group_slots: dict[str, Optional[list[str]]],
         ) -> Optional[list[str]]:
@@ -1744,6 +2172,15 @@ class PlaybookService:
             elif isinstance(target_group, str) and target_group.strip():
                 slots = group_slots.get(target_group)
 
+            if slots is None:
+                return None
+            return list(slots)
+
+        def _resolve_target_slots(
+            s_dict: dict[str, Any],
+            group_slots: dict[str, Optional[list[str]]],
+        ) -> Optional[list[str]]:
+            slots = _resolve_candidate_pool_slots(s_dict, group_slots)
             if slots is None:
                 return None
             if s_dict.get("execution_mode", "single") == "single":
@@ -1865,7 +2302,7 @@ class PlaybookService:
             env_must_w: frozenset[str] = frozenset.intersection(*(s[6] for s in dropped))
             env_may_w: frozenset[str] = frozenset.union(*(s[7] for s in dropped))
             max_slot_live: dict[str, int] = {}
-            env_groups: dict[str, Optional[list[str]]] = {}
+            all_dropped_gks: set[str] = set()
             for evs, _cur_t, groups, _pg, _pa, _uk, _mw, _yw in dropped:
                 per_slot: dict[str, int] = {}
                 for _, sl in evs:
@@ -1873,17 +2310,29 @@ class PlaybookService:
                 for sl, cnt in per_slot.items():
                     if cnt > max_slot_live.get(sl, 0):
                         max_slot_live[sl] = cnt
-                for gk, gv in groups.items():
-                    if gv is None or (gk in env_groups and env_groups[gk] is None):
-                        env_groups[gk] = None
-                    else:
-                        cur_list = list(env_groups.get(gk) or [])
-                        seen_sl = set(cur_list)
-                        for sl in gv:
-                            if sl not in seen_sl:
-                                seen_sl.add(sl)
-                                cur_list.append(sl)
-                        env_groups[gk] = cur_list
+                all_dropped_gks.update(groups.keys())
+
+            # CR-C01：压缩前沿时对存在分歧的有序名单绝不并集拼接（会丢失首人/尾部次序），
+            # 仅当全部 dropped 状态对该分组完全一致时保留精确有序列表，否则 Fail-Closed 标 None(unknown)
+            _missing_grp = object()
+            env_groups: dict[str, Optional[list[str]]] = {}
+            for gk in all_dropped_gks:
+                first_val: Any = _missing_grp
+                consistent = True
+                for _evs, _cur_t, groups, _pg, _pa, _uk, _mw, _yw in dropped:
+                    gv = groups.get(gk, _missing_grp)
+                    if gv is None or gv is _missing_grp:
+                        consistent = False
+                        break
+                    if first_val is _missing_grp:
+                        first_val = gv
+                    elif gv != first_val:
+                        consistent = False
+                        break
+                if consistent and isinstance(first_val, list):
+                    env_groups[gk] = list(first_val)
+                else:
+                    env_groups[gk] = None
             env_evs: list[tuple[float, str]] = []
             for sl, cnt in max_slot_live.items():
                 for _ in range(cnt):
@@ -1903,11 +2352,45 @@ class PlaybookService:
                 )
             return kept
 
+        def _collect_send_declared_groups(seq: list[dict[str, Any]]) -> set[str]:
+            found: set[str] = set()
+            for st in seq:
+                st_type = st.get("type")
+                if st_type == "send_command":
+                    for gf in ("save_success_accounts_to", "append_success_accounts_to"):
+                        gv = st.get(gf)
+                        if isinstance(gv, str) and gv.strip():
+                            found.add(gv.strip())
+                elif st_type == "loop":
+                    found.update(
+                        _collect_send_declared_groups(
+                            [_as_dict(x) for x in (st.get("steps") or []) if _as_dict(x)]
+                        )
+                    )
+            return found
+
+        def _strip_loop_local_groups(
+            states: list[_CapState],
+            local_only_keys: set[str],
+        ) -> list[_CapState]:
+            if not local_only_keys:
+                return states
+            cleaned: list[_CapState] = []
+            for evs_s, t_s, grps_s, pg_s, pa_s, unk_s, mw_s, yw_s in states:
+                new_grps = {
+                    k: (list(v) if v is not None else None)
+                    for k, v in grps_s.items()
+                    if k not in local_only_keys
+                }
+                cleaned.append((evs_s, t_s, new_grps, pg_s, pa_s, unk_s, mw_s, yw_s))
+            return cleaned
+
         def _simulate_step_on_state(
             s_dict: dict[str, Any],
             state: _CapState,
             *,
             treat_when_as_satisfied: bool = False,
+            outer_declared_groups: frozenset[str] = frozenset(),
         ) -> list[_CapState]:
             evs, cur_t, groups, pk_g, pk_a, unk, must_w, may_w = state
             cur_groups = {
@@ -2174,9 +2657,94 @@ class PlaybookService:
                 # bot_keyword_or_timeout 按保守 0s 下界计，不虚构 Bot 延迟
                 return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)]
 
-            if s_type == "assign_targets":
+            if s_type in ("assign_targets", "solve_permutation"):
                 # 纯内存计算（0 消息、0s），原样透传当前前沿状态
                 return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)]
+
+            if s_type == "bind_group":
+                # CR-02 R3：解析全候选池（不按 single 截断），预算 <= MAX_BIND_GROUP_ORDERED_BRANCHES 内
+                # 完整枚举所有允许长度的有序排列 permutations(pool_slots, k)，超限立即早停置 None（Fail-Closed）
+                pool_slots = _resolve_candidate_pool_slots(s_dict, cur_groups)
+                out_key = str(s_dict.get("output_group") or "").strip()
+                branch_states: list[_CapState] = []
+
+                if not out_key:
+                    branch_states.append(
+                        (list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)
+                    )
+                elif pool_slots is None:
+                    out_g = {
+                        k_g: (list(v_g) if v_g is not None else None)
+                        for k_g, v_g in cur_groups.items()
+                    }
+                    out_g[out_key] = None
+                    branch_states.append(
+                        (list(evs), cur_t, out_g, pk_g, pk_a, unk, must_w, may_w)
+                    )
+                elif len(pool_slots) == 0:
+                    out_g = {
+                        k_g: (list(v_g) if v_g is not None else None)
+                        for k_g, v_g in cur_groups.items()
+                    }
+                    out_g[out_key] = []
+                    branch_states.append(
+                        (list(evs), cur_t, out_g, pk_g, pk_a, unk, must_w, may_w)
+                    )
+                else:
+                    n_pool = len(pool_slots)
+                    raw_min = int(s_dict.get("min_matched") or 1)
+                    raw_max = s_dict.get("max_matched")
+                    eff_max = (
+                        min(n_pool, int(raw_max)) if raw_max is not None else n_pool
+                    )
+                    eff_min = min(eff_max, max(1, raw_min))
+
+                    total_ordered = 0
+                    exceeded = False
+                    for k_len in range(eff_min, eff_max + 1):
+                        total_ordered += math.perm(n_pool, k_len)
+                        if total_ordered > MAX_BIND_GROUP_ORDERED_BRANCHES:
+                            exceeded = True
+                            break
+
+                    if exceeded:
+                        out_g = {
+                            k_g: (list(v_g) if v_g is not None else None)
+                            for k_g, v_g in cur_groups.items()
+                        }
+                        out_g[out_key] = None
+                        branch_states.append(
+                            (list(evs), cur_t, out_g, pk_g, pk_a, unk, must_w, may_w)
+                        )
+                    else:
+                        for k_len in range(eff_min, eff_max + 1):
+                            for perm in itertools.permutations(pool_slots, k_len):
+                                out_g = {
+                                    k_g: (list(v_g) if v_g is not None else None)
+                                    for k_g, v_g in cur_groups.items()
+                                }
+                                out_g[out_key] = list(perm)
+                                branch_states.append(
+                                    (list(evs), cur_t, out_g, pk_g, pk_a, unk, must_w, may_w)
+                                )
+
+                # CR-C03：条件跳过（when）或允许失败继续（on_error="continue"）均须保留失败/未执行前状态分支
+                can_keep_prev = has_when or (s_dict.get("on_error", "abort") == "continue")
+                if can_keep_prev:
+                    if out_key in cur_groups:
+                        branch_states.append(
+                            (list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)
+                        )
+                    elif s_dict.get("on_error", "abort") == "continue" and out_key:
+                        empty_g = {
+                            k_g: (list(v_g) if v_g is not None else None)
+                            for k_g, v_g in cur_groups.items()
+                        }
+                        empty_g[out_key] = []
+                        branch_states.append(
+                            (list(evs), cur_t, empty_g, pk_g, pk_a, unk, must_w, may_w)
+                        )
+                return _dedup_and_bound_frontier(branch_states)
 
             if s_type == "loop":
                 iters = max(
@@ -2185,7 +2753,21 @@ class PlaybookService:
                 sub_steps = [
                     _as_dict(st) for st in (s_dict.get("steps") or []) if _as_dict(st)
                 ]
-                can_skip_or_break = has_when or s_dict.get("break_when") is not None
+                can_skip_or_break = (
+                    has_when
+                    or s_dict.get("break_when") is not None
+                    or s_dict.get("on_error", "abort") == "continue"
+                )
+                # CR-C02：计算仅本 loop 内由 bind_group 新声明的局部名单，退出循环时在全部出口路径清理
+                direct_bind_keys = {
+                    str(st.get("output_group") or "").strip()
+                    for st in sub_steps
+                    if st.get("type") == "bind_group" and str(st.get("output_group") or "").strip()
+                }
+                send_declared_in_loop = _collect_send_declared_groups(sub_steps)
+                outer_keep_keys = set(outer_declared_groups) | set(cur_groups.keys())
+                loop_local_only_keys = direct_bind_keys - send_declared_in_loop - outer_keep_keys
+
                 cur_frontier: list[_CapState] = [
                     (list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)
                 ]
@@ -2195,40 +2777,72 @@ class PlaybookService:
                     else []
                 )
                 for _ in range(iters):
-                    cur_frontier = _simulate_sequence_frontier(sub_steps, cur_frontier)
+                    cur_frontier = _simulate_sequence_frontier(
+                        sub_steps,
+                        cur_frontier,
+                        outer_declared_groups=frozenset(outer_keep_keys),
+                    )
                     if can_skip_or_break:
                         early_exit_states.extend(cur_frontier)
-                if can_skip_or_break:
-                    return _dedup_and_bound_frontier(cur_frontier + early_exit_states)
-                return cur_frontier
+                out_states = (
+                    cur_frontier + early_exit_states if can_skip_or_break else cur_frontier
+                )
+                out_states = _strip_loop_local_groups(out_states, loop_local_only_keys)
+                return _dedup_and_bound_frontier(out_states)
 
             return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)]
+
+        def _record_step_declared_groups(st: dict[str, Any], declared: set[str]) -> None:
+            st_type = st.get("type")
+            if st_type == "send_command":
+                for gf in ("save_success_accounts_to", "append_success_accounts_to"):
+                    gv = st.get(gf)
+                    if isinstance(gv, str) and gv.strip():
+                        declared.add(gv.strip())
+            elif st_type == "bind_group":
+                og = st.get("output_group")
+                if isinstance(og, str) and og.strip():
+                    declared.add(og.strip())
+            elif st_type == "loop":
+                declared.update(
+                    _collect_send_declared_groups(
+                        [_as_dict(x) for x in (st.get("steps") or []) if _as_dict(x)]
+                    )
+                )
 
         def _simulate_plain_frontier(
             seq: list[dict[str, Any]],
             frontier: list[_CapState],
             *,
             treat_when_as_satisfied: bool = False,
+            outer_declared_groups: frozenset[str] = frozenset(),
         ) -> list[_CapState]:
             cur = frontier
+            cur_declared = set(outer_declared_groups)
             for st in seq:
                 nxt: list[_CapState] = []
+                snap = frozenset(cur_declared)
                 for f_state in cur:
                     nxt.extend(
                         _simulate_step_on_state(
                             st,
                             f_state,
                             treat_when_as_satisfied=treat_when_as_satisfied,
+                            outer_declared_groups=snap,
                         )
                     )
                 cur = _dedup_and_bound_frontier(nxt)
+                _record_step_declared_groups(st, cur_declared)
             return cur
 
         def _simulate_sequence_frontier(
             seq: list[dict[str, Any]],
             frontier: list[_CapState],
+            *,
+            outer_declared_groups: frozenset[str] = frozenset(),
         ) -> list[_CapState]:
             cur = frontier
+            cur_declared = set(outer_declared_groups)
             i = 0
             n = len(seq)
             while i < n:
@@ -2262,12 +2876,18 @@ class PlaybookService:
                     if len(blocks) >= 2:
                         # 分别保留全部互斥分支的状态，并供后续后缀与各维度独立取最坏上界
                         branch_results: list[_CapState] = []
+                        snap = frozenset(cur_declared)
                         for _b_atoms, b_steps in blocks:
                             branch_results.extend(
                                 _simulate_plain_frontier(
-                                    b_steps, cur, treat_when_as_satisfied=True
+                                    b_steps,
+                                    cur,
+                                    treat_when_as_satisfied=True,
+                                    outer_declared_groups=snap,
                                 )
                             )
+                            for bs in b_steps:
+                                _record_step_declared_groups(bs, cur_declared)
                         # 若互斥组并非完备二划分（存在全部条件都不满足的路径），额外保留直通跳过路径
                         if not _is_exhaustive_complementary_pair(blocks):
                             branch_results.extend(cur)
@@ -2276,9 +2896,15 @@ class PlaybookService:
                         continue
 
                 nxt: list[_CapState] = []
+                snap = frozenset(cur_declared)
                 for f_state in cur:
-                    nxt.extend(_simulate_step_on_state(step, f_state))
+                    nxt.extend(
+                        _simulate_step_on_state(
+                            step, f_state, outer_declared_groups=snap
+                        )
+                    )
                 cur = _dedup_and_bound_frontier(nxt)
+                _record_step_declared_groups(step, cur_declared)
                 i += 1
             return cur
 
@@ -2362,7 +2988,11 @@ class PlaybookService:
                     "；".join(reasons)
                     + "。可前往后台「系统设置 → 发送限流」实时调整对应阈值（支持设为 0 不限）"
                     if reasons
-                    else "存在未限制人数上限的角色，无法确认容量充足"
+                    else (
+                        "动态分组路由排列组合超静态预估上限或候选池人数未知，无法确认容量充足"
+                        if unknown_in_steps and not count_unknown_roles
+                        else "存在未限制人数上限的角色，无法确认容量充足"
+                    )
                 ),
             )
 

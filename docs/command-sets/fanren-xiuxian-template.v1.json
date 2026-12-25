@@ -2089,6 +2089,438 @@
           "on_error": "continue"
         }
       ]
+    },
+    {
+      "code": "dungeon_yinming_zhidi",
+      "name": "阴冥之地（2人迷雾推理+暴风山破招）",
+      "description": "2人跨主魂周常副本（每主魂每周2次有奖，元婴以上）：队长 .阴冥之地 -> 另一主魂同行者 .同入阴冥 -> 自动解析【感魂】身份动态路由 -> 6步迷雾全排列约束求解 .往 左/中/右 -> 3招暴风山温天仁破招 .应招 下压/不动/侧闪 -> 等待【走出阴冥】结算。全场仅11条玩家消息，建议同群错峰单开避免多队串场。",
+      "trigger_type": "manual",
+      "quota_period": "weekly",
+      "quota_max_runs": 2,
+      "quota_reset_time": "00:00",
+      "quota_week_start_day": 1,
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 900,
+      "vars": {
+        "default_direction": "中",
+        "default_boss_action": ".应招 下压"
+      },
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["大号"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "partner": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": ["阴冥同行号"],
+            "exclude_tags": ["休眠"],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        }
+      },
+      "steps": [
+        {
+          "id": "open_yinming",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".阴冥之地",
+          "save_success_accounts_to": "yinming_party",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "quota_exhausted_scope": "account",
+            "quota_exhausted_keywords": [
+              "本周次数已满",
+              "本周已达上限",
+              "已打满",
+              "本周 2/2",
+              "本周阴冥之地次数已满",
+              "本周有奖次数已用完"
+            ],
+            "success_keywords": ["立在鬼雾边上", "同入阴冥", "等一位同行者"],
+            "failure_keywords": [
+              "冷却",
+              "境界不足",
+              "未达元婴",
+              "正在闭关",
+              "已有队伍",
+              "已在队伍",
+              "已在副本",
+              "无法",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "partner_join",
+          "type": "send_command",
+          "target_role": "partner",
+          "execution_mode": "single",
+          "command": ".同入阴冥",
+          "append_success_accounts_to": "yinming_party",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": ["一阵鬼雾卷过", "【阴冥 第1/6步】"],
+            "quota_exhausted_scope": "account",
+            "quota_exhausted_keywords": [
+              "本周次数已满",
+              "本周已达上限",
+              "已打满",
+              "本周 2/2",
+              "本周阴冥之地次数已满",
+              "本周有奖次数已用完"
+            ],
+            "success_keywords": ["踏进鬼雾", "一阵鬼雾卷过", "感魂", "辨路"],
+            "failure_keywords": [
+              "同一主魂",
+              "境界不足",
+              "未达元婴",
+              "无人",
+              "没有",
+              "队伍已满",
+              "正在闭关",
+              "冷却",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_intro_roles",
+          "type": "wait",
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 30,
+          "poll_interval_seconds": 0.5,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": ["一阵鬼雾卷过", "感魂", "辨路"],
+          "extract_vars": {
+            "soul_handle": "([^、，,：:\\n\\r（(]+?)\\s*[（(]感魂[）)]",
+            "path_handle": "([^、，,：:\\n\\r（(]+?)\\s*[（(]辨路[）)]"
+          },
+          "required_vars": ["soul_handle"],
+          "on_timeout": "fail",
+          "on_error": "abort"
+        },
+        {
+          "id": "bind_soul_keeper",
+          "type": "bind_group",
+          "target_group": "yinming_party",
+          "source_var": "ctx.soul_handle",
+          "match_mode": "username_or_name",
+          "output_group": "soul_keeper",
+          "min_matched": 1,
+          "max_matched": 1,
+          "fallback_policy": "keep_first",
+          "on_error": "abort"
+        },
+        {
+          "id": "mist_loop",
+          "type": "loop",
+          "max_iterations": 6,
+          "index_var": "mist_step",
+          "start_index": 1,
+          "reset_vars": ["mist_prompt", "chosen_direction"],
+          "reset_windows": ["mist_window"],
+          "break_when": {
+            "var": "ctx.ended_early",
+            "op": "exists"
+          },
+          "steps": [
+            {
+              "id": "wait_mist_prompt",
+              "type": "wait",
+              "mode": "bot_keyword_or_timeout",
+              "observer_role": "leader",
+              "duration_seconds": 45,
+              "poll_interval_seconds": 0.5,
+              "cursor_mode": "continue",
+              "ignore_replies_to_others": true,
+              "match_contains": "第{{ctx.mist_step}}/6步",
+              "keywords": ["【阴冥", "辨路者", "感魂者"],
+              "extract_vars": {
+                "mist_prompt": "([\\s\\S]+)"
+              },
+              "required_vars": ["mist_prompt"],
+              "early_exit_keywords": [
+                "【走出阴冥】",
+                "阳气耗尽",
+                "阳气归零",
+                "迷失",
+                "全军覆没",
+                "挑战失败"
+              ],
+              "early_exit_var": "ended_early",
+              "start_window_name": "mist_window",
+              "start_window_seconds": 120,
+              "on_timeout": "fail",
+              "on_error": "abort"
+            },
+            {
+              "id": "solve_mist_path",
+              "type": "solve_permutation",
+              "when": {
+                "var": "ctx.ended_early",
+                "op": "not_exists"
+              },
+              "source_var": "ctx.mist_prompt",
+              "target_var": "chosen_direction",
+              "slots": ["左", "中", "右"],
+              "entities": ["dead", "ghost", "safe"],
+              "query_entity": "safe",
+              "constraint_rules": [
+                { "match_type": "regex", "pattern": "死路不在左", "op": "not_at", "entity": "dead", "slots": ["左"] },
+                { "match_type": "regex", "pattern": "死路不在(?:正)?中", "op": "not_at", "entity": "dead", "slots": ["中"] },
+                { "match_type": "regex", "pattern": "死路不在右", "op": "not_at", "entity": "dead", "slots": ["右"] },
+                { "match_type": "regex", "pattern": "死路(?:守)?在左", "op": "at", "entity": "dead", "slots": ["左"] },
+                { "match_type": "regex", "pattern": "死路(?:守)?在(?:正)?中", "op": "at", "entity": "dead", "slots": ["中"] },
+                { "match_type": "regex", "pattern": "死路(?:守)?在右", "op": "at", "entity": "dead", "slots": ["右"] },
+                { "match_type": "regex", "pattern": "死路在两侧", "op": "in_slots", "entity": "dead", "slots": ["左", "右"] },
+                { "match_type": "regex", "pattern": "死路在阴魂的右手边", "op": "relative_offset", "entity": "dead", "ref_entity": "ghost", "offset": 1 },
+                { "match_type": "regex", "pattern": "死路在阴魂的左手边", "op": "relative_offset", "entity": "dead", "ref_entity": "ghost", "offset": -1 },
+                { "match_type": "regex", "pattern": "死路(?:在|与|和)阴魂相邻", "op": "adjacent", "entity": "dead", "ref_entity": "ghost" },
+                { "match_type": "regex", "pattern": "死路(?:与|和)阴魂不相邻", "op": "not_adjacent", "entity": "dead", "ref_entity": "ghost" },
+                { "match_type": "regex", "pattern": "阴魂不在左", "op": "not_at", "entity": "ghost", "slots": ["左"] },
+                { "match_type": "regex", "pattern": "阴魂不在(?:正)?中", "op": "not_at", "entity": "ghost", "slots": ["中"] },
+                { "match_type": "regex", "pattern": "阴魂不在右", "op": "not_at", "entity": "ghost", "slots": ["右"] },
+                { "match_type": "regex", "pattern": "阴魂(?:守)?在左", "op": "at", "entity": "ghost", "slots": ["左"] },
+                { "match_type": "regex", "pattern": "阴魂(?:守)?在(?:正)?中", "op": "at", "entity": "ghost", "slots": ["中"] },
+                { "match_type": "regex", "pattern": "阴魂(?:守)?在右", "op": "at", "entity": "ghost", "slots": ["右"] },
+                { "match_type": "regex", "pattern": "阴魂在两侧", "op": "in_slots", "entity": "ghost", "slots": ["左", "右"] },
+                { "match_type": "regex", "pattern": "阴魂在死路的右手边", "op": "relative_offset", "entity": "ghost", "ref_entity": "dead", "offset": 1 },
+                { "match_type": "regex", "pattern": "阴魂在死路的左手边", "op": "relative_offset", "entity": "ghost", "ref_entity": "dead", "offset": -1 }
+              ],
+              "tie_breaker": "highest_frequency",
+              "default_value": "{{vars.default_direction}}",
+              "on_unsatisfiable": "use_default",
+              "on_error": "abort"
+            },
+            {
+              "id": "send_mist_move",
+              "type": "send_command",
+              "when": {
+                "var": "ctx.ended_early",
+                "op": "not_exists"
+              },
+              "target_group": "soul_keeper",
+              "execution_mode": "single",
+              "command": ".往 {{ctx.chosen_direction}}",
+              "deadline_window": "mist_window",
+              "batch_timeout_seconds": 120,
+              "on_deadline_exceeded": "fail",
+              "wait_reply": {
+                "timeout_seconds": 15,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "keep_reply_for_wait": true,
+                "allow_broadcast_keywords": ["雾气渐淡", "路是通的", "【阴冥 第", "【暴风山"],
+                "success_keywords": ["你迈步走了过去", "雾气渐淡", "路是通的", "阳气"],
+                "failure_keywords": ["不在", "已结束", "无效", "超时"]
+              },
+              "on_error": "abort"
+            }
+          ],
+          "on_error": "abort"
+        },
+        {
+          "id": "sanitize_default_boss_action",
+          "type": "map_var",
+          "when": {
+            "var": "ctx.ended_early",
+            "op": "not_exists"
+          },
+          "source_var": "vars.default_boss_action",
+          "target_var": "safe_default_boss_action",
+          "rules": [
+            { "match_type": "equals", "patterns": [".应招 下压"], "value": ".应招 下压" },
+            { "match_type": "equals", "patterns": [".应招 不动"], "value": ".应招 不动" },
+            { "match_type": "equals", "patterns": [".应招 侧闪"], "value": ".应招 侧闪" }
+          ],
+          "default_value": ".应招 下压",
+          "on_unmatched": "use_default",
+          "on_error": "abort"
+        },
+        {
+          "id": "boss_loop",
+          "type": "loop",
+          "max_iterations": 3,
+          "index_var": "boss_round",
+          "start_index": 1,
+          "when": {
+            "var": "ctx.ended_early",
+            "op": "not_exists"
+          },
+          "reset_vars": ["boss_clue", "boss_action"],
+          "reset_windows": ["boss_window"],
+          "break_when": {
+            "var": "ctx.ended_early",
+            "op": "exists"
+          },
+          "steps": [
+            {
+              "id": "wait_boss_prompt",
+              "type": "wait",
+              "mode": "bot_keyword_or_timeout",
+              "observer_role": "leader",
+              "duration_seconds": 45,
+              "poll_interval_seconds": 0.5,
+              "cursor_mode": "continue",
+              "ignore_replies_to_others": true,
+              "match_contains": "第{{ctx.boss_round}}/3招",
+              "keywords": ["【暴风山", "温天仁出手了", "破招口诀"],
+              "extract_vars": {
+                "boss_clue": "起手[，,：:\\s]*([^。\\n]+)"
+              },
+              "required_vars": ["boss_clue"],
+              "early_exit_keywords": [
+                "【走出阴冥】",
+                "阳气耗尽",
+                "阳气归零",
+                "全军覆没",
+                "挑战失败"
+              ],
+              "early_exit_var": "ended_early",
+              "start_window_name": "boss_window",
+              "start_window_seconds": 120,
+              "on_timeout": "fail",
+              "on_error": "abort"
+            },
+            {
+              "id": "map_boss_action",
+              "type": "map_var",
+              "when": {
+                "var": "ctx.ended_early",
+                "op": "not_exists"
+              },
+              "source_var": "ctx.boss_clue",
+              "target_var": "boss_action",
+              "rules": [
+                { "match_type": "regex", "patterns": ["(?<![不就])是\\s*[「『\"']?\\s*沉肩"], "value": ".应招 下压" },
+                { "match_type": "regex", "patterns": ["(?<![不就])是\\s*[「『\"']?\\s*扫腿"], "value": ".应招 不动" },
+                { "match_type": "regex", "patterns": ["(?<![不就])是\\s*[「『\"']?\\s*虚晃"], "value": ".应招 侧闪" },
+                { "match_type": "contains", "patterns": ["不是「沉肩」就是「扫腿」", "不是「扫腿」就是「沉肩」"], "value": ".应招 下压" },
+                { "match_type": "contains", "patterns": ["不是「沉肩」就是「虚晃」", "不是「虚晃」就是「沉肩」"], "value": ".应招 下压" },
+                { "match_type": "contains", "patterns": ["不是「扫腿」就是「虚晃」", "不是「虚晃」就是「扫腿」"], "value": ".应招 不动" },
+                { "match_type": "contains", "patterns": ["不是「沉肩」"], "value": ".应招 不动" },
+                { "match_type": "contains", "patterns": ["不是「扫腿」"], "value": ".应招 下压" },
+                { "match_type": "contains", "patterns": ["不是「虚晃」"], "value": ".应招 下压" }
+              ],
+              "on_unmatched": "skip",
+              "on_error": "abort"
+            },
+            {
+              "id": "fallback_boss_action",
+              "type": "map_var",
+              "when": {
+                "all": [
+                  { "var": "ctx.ended_early", "op": "not_exists" },
+                  { "var": "ctx.boss_action", "op": "not_exists" }
+                ]
+              },
+              "source_var": "ctx.safe_default_boss_action",
+              "target_var": "boss_action",
+              "rules": [
+                { "match_type": "equals", "patterns": [".应招 下压"], "value": ".应招 下压" },
+                { "match_type": "equals", "patterns": [".应招 不动"], "value": ".应招 不动" },
+                { "match_type": "equals", "patterns": [".应招 侧闪"], "value": ".应招 侧闪" }
+              ],
+              "default_value": ".应招 下压",
+              "on_unmatched": "use_default",
+              "on_error": "abort"
+            },
+            {
+              "id": "send_boss_action",
+              "type": "send_command",
+              "when": {
+                "var": "ctx.ended_early",
+                "op": "not_exists"
+              },
+              "target_group": "soul_keeper",
+              "execution_mode": "single",
+              "command": "{{ctx.boss_action}}",
+              "deadline_window": "boss_window",
+              "batch_timeout_seconds": 120,
+              "on_deadline_exceeded": "fail",
+              "wait_reply": {
+                "timeout_seconds": 15,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "keep_reply_for_wait": true,
+                "allow_broadcast_keywords": [
+                  "一招落空",
+                  "结结实实挨了一下",
+                  "【暴风山",
+                  "【走出阴冥】"
+                ],
+                "success_keywords": [
+                  "你接下了这一招",
+                  "温天仁倒下了",
+                  "一招落空",
+                  "结结实实挨了一下",
+                  "【走出阴冥】"
+                ],
+                "failure_keywords": ["不在", "已结束", "无效", "不是感魂者", "超时"]
+              },
+              "on_error": "abort"
+            }
+          ],
+          "on_error": "abort"
+        },
+        {
+          "id": "verify_early_exit",
+          "type": "map_var",
+          "when": {
+            "var": "ctx.ended_early",
+            "op": "exists"
+          },
+          "source_var": "ctx.ended_early",
+          "target_var": "early_exit_verified",
+          "rules": [
+            { "match_type": "contains", "patterns": ["【走出阴冥】"], "value": "settled" }
+          ],
+          "on_unmatched": "fail",
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_final_settle",
+          "type": "wait",
+          "when": {
+            "var": "ctx.ended_early",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 60,
+          "poll_interval_seconds": 1.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": ["【走出阴冥】"],
+          "extract_vars": {
+            "settle_text": "([\\s\\S]+)"
+          },
+          "on_timeout": "fail",
+          "on_error": "abort"
+        }
+      ],
+      "on_failure_steps": []
     }
   ]
 }

@@ -35,6 +35,8 @@ __all__ = [
     "compute_retry_delay_in_subprocess",
     "match_regex_in_subprocess",
     "finditer_named_groups_in_subprocess",
+    "batch_search_patterns_in_subprocess",
+    "finditer_single_group_in_subprocess",
     "test_regex_in_subprocess",
 ]
 
@@ -353,6 +355,119 @@ async def finditer_named_groups_in_subprocess(
     if status == "worker_error":
         return False, [], str(err_detail or "目标提取正则执行失败")
     return False, [], err_detail or "目标提取正则子进程异常退出"
+
+
+async def batch_search_patterns_in_subprocess(
+    text: str,
+    patterns: list[str],
+    *,
+    timeout_seconds: Optional[float] = None,
+    allow_unsafe_nested: bool = False,
+) -> tuple[bool, list[bool], Optional[str]]:
+    """
+    运行期单次可强杀纯标准库子进程批量正则匹配（供 solve_permutation 等多规则原语复用）：
+    - 空列表零子进程直接返回；
+    - 主进程先逐条静态预检与编译；
+    - 单次轻量子进程顺序扫描 text[:MAX_SAMPLE_TEXT_LENGTH]，超时强杀保护主事件循环。
+    """
+    from loguru import logger
+
+    if not patterns:
+        return True, [], None
+
+    pat_strs: list[str] = []
+    for idx, pat in enumerate(patterns):
+        if type(pat) is not str or not pat.strip():
+            return False, [], f"第 {idx + 1} 条正则表达式不能为空"
+        try:
+            validate_regex_pattern(pat, allow_unsafe_nested=allow_unsafe_nested)
+            re.compile(pat)
+        except (RegexValidationError, re.error) as exc:
+            return False, [], f"第 {idx + 1} 条正则表达式无效: {exc}"
+        pat_strs.append(pat)
+
+    timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else get_settings().REGEX_TEST_TIMEOUT_SECONDS
+    )
+
+    payload = {
+        "text": (text or "")[:MAX_SAMPLE_TEXT_LENGTH],
+        "patterns": pat_strs,
+        "allow_unsafe_nested": allow_unsafe_nested,
+    }
+    status, msg, err_detail = await _run_regex_sandbox_op(
+        "batch_search_patterns",
+        payload,
+        timeout_seconds=timeout,
+    )
+    if status == "ok" and msg is not None:
+        hits = [bool(x) for x in (msg.get("hits") or [])]
+        if len(hits) != len(pat_strs):
+            return False, [], "批量正则子进程返回结果数量不匹配"
+        return True, hits, None
+    if status == "timeout":
+        err_msg = f"批量正则子进程匹配超时（>{timeout}s），已强杀保护主事件循环"
+        logger.warning(err_msg)
+        return False, [], err_msg
+    if status == "worker_error":
+        return False, [], str(err_detail or "批量正则执行失败")
+    return False, [], err_detail or "批量正则子进程异常退出"
+
+
+async def finditer_single_group_in_subprocess(
+    text: str,
+    pattern: str,
+    *,
+    preferred_group: str = "handle",
+    timeout_seconds: Optional[float] = None,
+    allow_unsafe_nested: bool = False,
+    max_matches: int = 100,
+) -> tuple[bool, list[str], Optional[str]]:
+    """
+    运行期有界防 ReDoS 执行单组提取（供 bind_group.extract_regex 使用）：
+    - 优先提取命名组 (?P<handle>...)，其次第 1 捕获组，再次完整匹配 group(0)；
+    - 独立可强杀纯标准库子进程执行，超时强杀 Fail-Closed。
+    """
+    from loguru import logger
+
+    if type(pattern) is not str or not pattern.strip():
+        return False, [], "正则表达式不能为空"
+    pat_str = pattern
+    try:
+        validate_regex_pattern(pat_str, allow_unsafe_nested=allow_unsafe_nested)
+        re.compile(pat_str)
+    except (RegexValidationError, re.error) as exc:
+        return False, [], f"正则表达式无效: {exc}"
+
+    timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else get_settings().REGEX_TEST_TIMEOUT_SECONDS
+    )
+
+    payload = {
+        "text": (text or "")[:MAX_SAMPLE_TEXT_LENGTH],
+        "pattern": pat_str,
+        "preferred_group": preferred_group,
+        "allow_unsafe_nested": allow_unsafe_nested,
+        "max_matches": max(1, min(int(max_matches), 500)),
+    }
+    status, msg, err_detail = await _run_regex_sandbox_op(
+        "finditer_single_group",
+        payload,
+        timeout_seconds=timeout,
+    )
+    if status == "ok" and msg is not None:
+        return True, [str(x) for x in (msg.get("items") or [])], None
+    if status == "timeout":
+        err_msg = f"句柄提取正则子进程匹配超时（>{timeout}s），已强杀保护主事件循环"
+        logger.warning(err_msg)
+        return False, [], err_msg
+    if status == "worker_error":
+        return False, [], str(err_detail or "句柄提取正则执行失败")
+    return False, [], err_detail or "句柄提取正则子进程异常退出"
 
 
 async def test_regex_in_subprocess(

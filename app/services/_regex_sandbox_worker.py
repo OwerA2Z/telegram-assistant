@@ -358,6 +358,41 @@ def _handle_sandbox_request(request: dict[str, Any]) -> dict[str, Any]:
                 break
         return {"ok": True, "items": items}
 
+    if op == "batch_search_patterns":
+        text = payload["text"]
+        patterns = list(payload.get("patterns") or [])
+        allow_unsafe_nested = bool(payload.get("allow_unsafe_nested", False))
+        hits: list[bool] = []
+        for pat in patterns:
+            validate_regex_pattern(pat, allow_unsafe_nested=allow_unsafe_nested)
+            compiled = re.compile(pat)
+            hits.append(compiled.search(text) is not None)
+        return {"ok": True, "hits": hits}
+
+    if op == "finditer_single_group":
+        pattern = payload["pattern"]
+        preferred_group = str(payload.get("preferred_group") or "handle")
+        max_matches = int(payload.get("max_matches", 100))
+        validate_regex_pattern(
+            pattern, allow_unsafe_nested=payload.get("allow_unsafe_nested", False)
+        )
+        compiled = re.compile(pattern)
+        has_preferred = preferred_group in compiled.groupindex
+        single_items: list[str] = []
+        for match in compiled.finditer(payload["text"]):
+            if has_preferred:
+                raw_val = match.group(preferred_group)
+            elif compiled.groups >= 1:
+                raw_val = match.group(1)
+            else:
+                raw_val = match.group(0)
+            cleaned = (raw_val or "").strip()
+            if cleaned:
+                single_items.append(cleaned)
+                if len(single_items) >= max_matches:
+                    break
+        return {"ok": True, "items": single_items}
+
     if op == "test_regex":
         res = evaluate_reply_text(
             payload["sample_text"],

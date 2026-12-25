@@ -72,9 +72,35 @@ export interface WaitReplyConfig {
   quota_exhausted_scope?: "playbook" | "account";
 }
 
+export interface PermutationConstraintRule {
+  match_type?: "contains" | "regex";
+  pattern: string;
+  op:
+    | "at"
+    | "not_at"
+    | "in_slots"
+    | "not_in_slots"
+    | "relative_offset"
+    | "before"
+    | "after"
+    | "adjacent"
+    | "not_adjacent";
+  entity: string;
+  slots?: string[] | null;
+  ref_entity?: string | null;
+  offset?: number | null;
+}
+
 export interface PlaybookStep {
   id: string;
-  type: "send_command" | "wait" | "map_var" | "loop" | "assign_targets";
+  type:
+    | "send_command"
+    | "wait"
+    | "map_var"
+    | "loop"
+    | "assign_targets"
+    | "bind_group"
+    | "solve_permutation";
   when?: StepCondition | null;
   on_error?: "abort" | "continue";
 
@@ -137,6 +163,22 @@ export interface PlaybookStep {
   counter_map?: Record<string, string[]> | null;
   overflow_policy?: "weakest_first" | "round_robin" | "fixed_first" | null;
   output_var?: string | null;
+
+  // bind_group（与 send_command 共享目标池四选一字段，与 map_var 共享 source_var）
+  extract_regex?: string | null;
+  match_mode?: "username_or_name" | "username_only" | null;
+  output_group?: string | null;
+  min_matched?: number | null;
+  max_matched?: number | null;
+  fallback_policy?: "fail" | "keep_first" | null;
+
+  // solve_permutation（与 map_var 共享 source_var / target_var / default_value）
+  slots?: string[] | null;
+  entities?: string[] | null;
+  query_entity?: string | null;
+  constraint_rules?: PermutationConstraintRule[] | null;
+  tie_breaker?: "highest_frequency" | "first_slot" | null;
+  on_unsatisfiable?: "use_default" | "fail" | null;
 
   // loop
   max_iterations?: number;

@@ -6,6 +6,14 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, StrictInt, field_validator, model_serializer, model_validator
 
 from app.schemas.task import _validate_hhmm
+from app.services.constraint_solver import (
+    MAX_CONSTRAINT_RULES,
+    MAX_PERMUTATION_SLOTS,
+    MIN_PERMUTATION_SLOTS,
+    RELATION_OPS,
+    SINGLE_SLOT_OPS,
+    SLOT_OPS,
+)
 from app.services.regex_matcher import RegexValidationError, validate_regex_pattern
 
 DEFAULT_PRE_SEND_DELAY_SECONDS = 1.5
@@ -45,6 +53,26 @@ ASSIGN_TARGETS_EXCLUSIVE_KEYS = frozenset(
         "counter_map",
         "overflow_policy",
         "output_var",
+    }
+)
+BIND_GROUP_EXCLUSIVE_KEYS = frozenset(
+    {
+        "extract_regex",
+        "match_mode",
+        "output_group",
+        "min_matched",
+        "max_matched",
+        "fallback_policy",
+    }
+)
+SOLVE_PERMUTATION_EXCLUSIVE_KEYS = frozenset(
+    {
+        "slots",
+        "entities",
+        "query_entity",
+        "constraint_rules",
+        "tie_breaker",
+        "on_unsatisfiable",
     }
 )
 ASSIGN_OUTPUT_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$")
@@ -191,6 +219,73 @@ class MapVarRuleSchema(BaseModel):
     match_type: Literal["contains", "equals", "regex"] = "contains"
     patterns: list[str] = Field(min_length=1)
     value: str = Field(min_length=1, max_length=200)
+
+
+class PermutationConstraintRuleSchema(BaseModel):
+    match_type: Literal["contains", "regex"] = "regex"
+    pattern: str = Field(min_length=1, max_length=200)
+    op: Literal[
+        "at",
+        "not_at",
+        "in_slots",
+        "not_in_slots",
+        "relative_offset",
+        "before",
+        "after",
+        "adjacent",
+        "not_adjacent",
+    ]
+    entity: str = Field(min_length=1, max_length=60)
+    slots: Optional[list[str]] = None
+    ref_entity: Optional[str] = None
+    offset: Optional[int] = None
+
+    @field_validator("pattern", "entity", mode="before")
+    @classmethod
+    def validate_rule_required_str(cls, v: Any, info: Any) -> str:
+        if type(v) is not str or not v.strip():
+            raise ValueError(f"{info.field_name} 必须为非空字符串")
+        return v
+
+    @field_validator("ref_entity", mode="before")
+    @classmethod
+    def validate_rule_ref_entity(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if type(v) is not str or not v.strip():
+            raise ValueError("ref_entity 必须为非空字符串")
+        return v.strip()
+
+    @field_validator("slots", mode="before")
+    @classmethod
+    def validate_rule_slots(cls, v: Any) -> Optional[list[str]]:
+        if v is None:
+            return None
+        items = _validate_strict_str_list(v, field_name="slots")
+        cleaned = [x.strip() for x in items]
+        if any(not x for x in cleaned):
+            raise ValueError("constraint_rules.slots 不允许包含空白字符串")
+        return cleaned
+
+    @field_validator("offset", mode="before")
+    @classmethod
+    def validate_rule_offset(cls, v: Any) -> Optional[int]:
+        if v is None:
+            return None
+        if type(v) is not int:
+            raise ValueError("offset 必须为整数（严禁布尔值、浮点数或数字字符串）")
+        return v
+
+    @model_validator(mode="after")
+    def validate_rule_semantics(self) -> "PermutationConstraintRuleSchema":
+        if self.match_type == "regex":
+            try:
+                validate_regex_pattern(self.pattern)
+                re.compile(self.pattern)
+            except (RegexValidationError, re.error) as exc:
+                raise ValueError(f"constraint_rules.pattern 正则无效: {exc}") from exc
+        self.entity = self.entity.strip()
+        return self
 
 
 class WaitReplyConfig(BaseModel):
@@ -368,7 +463,15 @@ class WaitReplyConfig(BaseModel):
 
 class PlaybookStepSchema(BaseModel):
     id: str = Field(min_length=1, max_length=100)
-    type: Literal["send_command", "wait", "map_var", "loop", "assign_targets"]
+    type: Literal[
+        "send_command",
+        "wait",
+        "map_var",
+        "loop",
+        "assign_targets",
+        "bind_group",
+        "solve_permutation",
+    ]
     when: Optional[StepConditionSchema] = None
     on_error: Literal["abort", "continue"] = "abort"
 
@@ -432,6 +535,22 @@ class PlaybookStepSchema(BaseModel):
     overflow_policy: Optional[Literal["weakest_first", "round_robin", "fixed_first"]] = None
     output_var: Optional[str] = None
 
+    # bind_group 6 个专用字段（默认全部为 None，非 bind_group 序列化自动剥离）
+    extract_regex: Optional[str] = None
+    match_mode: Optional[Literal["username_or_name", "username_only"]] = None
+    output_group: Optional[str] = None
+    min_matched: Optional[int] = None
+    max_matched: Optional[int] = None
+    fallback_policy: Optional[Literal["fail", "keep_first"]] = None
+
+    # solve_permutation 6 个专用字段（默认全部为 None，非 solve_permutation 序列化自动剥离）
+    slots: Optional[list[str]] = None
+    entities: Optional[list[str]] = None
+    query_entity: Optional[str] = None
+    constraint_rules: Optional[list[PermutationConstraintRuleSchema]] = None
+    tie_breaker: Optional[Literal["highest_frequency", "first_slot"]] = None
+    on_unsatisfiable: Optional[Literal["use_default", "fail"]] = None
+
     # loop fields
     max_iterations: int = Field(default=1, ge=1)
     iterations_var: Optional[str] = None
@@ -464,7 +583,40 @@ class PlaybookStepSchema(BaseModel):
                     raise ValueError(
                         f"步骤 {sid}: 非 assign_targets 步骤不允许配置 {', '.join(bad_assign)}"
                     )
+            if raw_type != "bind_group":
+                bad_bind = sorted(k for k in BIND_GROUP_EXCLUSIVE_KEYS if k in data)
+                if bad_bind:
+                    raise ValueError(
+                        f"步骤 {sid}: 非 bind_group 步骤不允许配置 {', '.join(bad_bind)}"
+                    )
+            if raw_type != "solve_permutation":
+                bad_solve = sorted(k for k in SOLVE_PERMUTATION_EXCLUSIVE_KEYS if k in data)
+                if bad_solve:
+                    raise ValueError(
+                        f"步骤 {sid}: 非 solve_permutation 步骤不允许配置 {', '.join(bad_solve)}"
+                    )
         return data
+
+    @field_validator("min_matched", "max_matched", mode="before")
+    @classmethod
+    def validate_bind_matched_raw(cls, v: Any, info: Any) -> Optional[int]:
+        return _validate_strict_int(v, field_name=str(info.field_name), min_val=1, max_val=50)
+
+    @field_validator("extract_regex", "output_group", "query_entity", mode="before")
+    @classmethod
+    def validate_new_primitive_str_raw(cls, v: Any, info: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if type(v) is not str:
+            raise ValueError(f"{info.field_name} 必须为字符串")
+        return v
+
+    @field_validator("slots", "entities", mode="before")
+    @classmethod
+    def validate_permutation_lists_raw(cls, v: Any, info: Any) -> Optional[list[str]]:
+        if v is None:
+            return None
+        return _validate_strict_str_list(v, field_name=str(info.field_name))
 
     @field_validator("expected_targets_min", mode="before")
     @classmethod
@@ -557,6 +709,26 @@ class PlaybookStepSchema(BaseModel):
                 raise ValueError(
                     f"步骤 {self.id}: 非 assign_targets 步骤不允许配置 {', '.join(bad_assign)}"
                 )
+        if self.type != "bind_group":
+            bad_bind = sorted(
+                k
+                for k in BIND_GROUP_EXCLUSIVE_KEYS
+                if getattr(self, k) is not None or k in self.model_fields_set
+            )
+            if bad_bind:
+                raise ValueError(
+                    f"步骤 {self.id}: 非 bind_group 步骤不允许配置 {', '.join(bad_bind)}"
+                )
+        if self.type != "solve_permutation":
+            bad_solve = sorted(
+                k
+                for k in SOLVE_PERMUTATION_EXCLUSIVE_KEYS
+                if getattr(self, k) is not None or k in self.model_fields_set
+            )
+            if bad_solve:
+                raise ValueError(
+                    f"步骤 {self.id}: 非 solve_permutation 步骤不允许配置 {', '.join(bad_solve)}"
+                )
 
         if self.type == "send_command":
             if not self.command or not self.command.strip():
@@ -610,15 +782,187 @@ class PlaybookStepSchema(BaseModel):
                     )
                 if not self.counter_map:
                     raise ValueError(f"步骤 {self.id}: assign_targets 必须指定非空 counter_map")
+            elif self.type == "bind_group":
+                if self.command is not None:
+                    raise ValueError(f"步骤 {self.id}: bind_group 不允许配置 command")
+                if self.rules:
+                    raise ValueError(f"步骤 {self.id}: bind_group 不允许配置 rules")
+                if self.target_var is not None or self.default_value is not None:
+                    raise ValueError(
+                        f"步骤 {self.id}: bind_group 不允许配置 target_var / default_value"
+                    )
+                if (
+                    self.save_success_accounts_to is not None
+                    or self.append_success_accounts_to is not None
+                ):
+                    raise ValueError(
+                        f"步骤 {self.id}: bind_group 不允许配置 save_success_accounts_to / append_success_accounts_to"
+                    )
+                if not self.source_var or not self.source_var.strip():
+                    raise ValueError(f"步骤 {self.id}: bind_group 必须指定非空 source_var")
+                if not self.output_group or not ASSIGN_OUTPUT_VAR_RE.match(
+                    self.output_group.strip()
+                ):
+                    raise ValueError(
+                        f"步骤 {self.id}: bind_group output_group 必须匹配 [A-Za-z_][A-Za-z0-9_]{{0,59}}"
+                    )
+                norm_tg = (self.target_group or "").strip()
+                norm_og = self.output_group.strip()
+                if norm_tg and norm_tg == norm_og:
+                    raise ValueError(
+                        f"步骤 {self.id}: bind_group 禁止 target_group 与 output_group 同名自引用 '{norm_og}'"
+                    )
+                if self.extract_regex is not None:
+                    if not self.extract_regex.strip():
+                        raise ValueError(f"步骤 {self.id}: extract_regex 不能为空白字符串")
+                    try:
+                        validate_regex_pattern(self.extract_regex)
+                        re.compile(self.extract_regex)
+                    except (RegexValidationError, re.error) as exc:
+                        raise ValueError(
+                            f"步骤 {self.id}: extract_regex 无效: {exc}"
+                        ) from exc
+                eff_min = self.min_matched if self.min_matched is not None else 1
+                if self.max_matched is not None and self.max_matched < eff_min:
+                    raise ValueError(
+                        f"步骤 {self.id}: max_matched({self.max_matched}) 不能小于 min_matched({eff_min})"
+                    )
+            elif self.type == "solve_permutation":
+                if self.command is not None:
+                    raise ValueError(f"步骤 {self.id}: solve_permutation 不允许配置 command")
+                if self.rules:
+                    raise ValueError(f"步骤 {self.id}: solve_permutation 不允许配置 rules")
+                if any(
+                    x is not None and x != [] and x != ""
+                    for x in (
+                        self.target_role,
+                        self.target_roles,
+                        self.target_scope,
+                        self.target_group,
+                        self.save_success_accounts_to,
+                        self.append_success_accounts_to,
+                    )
+                ):
+                    raise ValueError(
+                        f"步骤 {self.id}: solve_permutation 不允许配置目标池或名单保存字段"
+                    )
+                if not self.source_var or not self.source_var.strip():
+                    raise ValueError(
+                        f"步骤 {self.id}: solve_permutation 必须指定非空 source_var"
+                    )
+                if not self.target_var or not ASSIGN_OUTPUT_VAR_RE.match(
+                    self.target_var.strip()
+                ):
+                    raise ValueError(
+                        f"步骤 {self.id}: solve_permutation target_var 必须匹配 [A-Za-z_][A-Za-z0-9_]{{0,59}}"
+                    )
+                raw_slots = self.slots or []
+                clean_slots = [s.strip() for s in raw_slots if s.strip()]
+                if (
+                    len(raw_slots) != len(clean_slots)
+                    or not (MIN_PERMUTATION_SLOTS <= len(clean_slots) <= MAX_PERMUTATION_SLOTS)
+                    or len(set(clean_slots)) != len(clean_slots)
+                ):
+                    raise ValueError(
+                        f"步骤 {self.id}: slots 必须为 {MIN_PERMUTATION_SLOTS}..{MAX_PERMUTATION_SLOTS} 个去重非空字符串"
+                    )
+                raw_entities = self.entities or []
+                clean_entities = [e.strip() for e in raw_entities if e.strip()]
+                if (
+                    len(raw_entities) != len(clean_entities)
+                    or len(clean_entities) != len(clean_slots)
+                    or len(set(clean_entities)) != len(clean_entities)
+                ):
+                    raise ValueError(
+                        f"步骤 {self.id}: entities 必须为与 slots 等长的去重非空字符串列表"
+                    )
+                slot_set = set(clean_slots)
+                entity_set = set(clean_entities)
+                if not self.query_entity or self.query_entity.strip() not in entity_set:
+                    raise ValueError(
+                        f"步骤 {self.id}: query_entity 必须属于 entities"
+                    )
+                c_rules = self.constraint_rules or []
+                if not (1 <= len(c_rules) <= MAX_CONSTRAINT_RULES):
+                    raise ValueError(
+                        f"步骤 {self.id}: constraint_rules 数量必须在 1..{MAX_CONSTRAINT_RULES} 之间"
+                    )
+                n_slots = len(clean_slots)
+                for r_idx, rule in enumerate(c_rules):
+                    if rule.entity not in entity_set:
+                        raise ValueError(
+                            f"步骤 {self.id} 约束规则 #{r_idx + 1}: entity '{rule.entity}' 不在 entities 中"
+                        )
+                    if rule.op in SLOT_OPS:
+                        if rule.ref_entity is not None or rule.offset is not None:
+                            raise ValueError(
+                                f"步骤 {self.id} 约束规则 #{r_idx + 1}: 谓词 '{rule.op}' 不允许配置 ref_entity / offset"
+                            )
+                        r_slots = rule.slots or []
+                        if not r_slots:
+                            raise ValueError(
+                                f"步骤 {self.id} 约束规则 #{r_idx + 1}: 谓词 '{rule.op}' 必须配置非空 slots"
+                            )
+                        if rule.op in SINGLE_SLOT_OPS and len(r_slots) != 1:
+                            raise ValueError(
+                                f"步骤 {self.id} 约束规则 #{r_idx + 1}: 谓词 '{rule.op}' 的 slots 长度必须为 1"
+                            )
+                        if len(set(r_slots)) != len(r_slots) or any(
+                            rs not in slot_set for rs in r_slots
+                        ):
+                            raise ValueError(
+                                f"步骤 {self.id} 约束规则 #{r_idx + 1}: slots 必须去重且全部属于步骤 slots"
+                            )
+                    elif rule.op in RELATION_OPS:
+                        if rule.slots is not None:
+                            raise ValueError(
+                                f"步骤 {self.id} 约束规则 #{r_idx + 1}: 谓词 '{rule.op}' 不允许配置 slots"
+                            )
+                        if not rule.ref_entity or rule.ref_entity not in entity_set:
+                            raise ValueError(
+                                f"步骤 {self.id} 约束规则 #{r_idx + 1}: 谓词 '{rule.op}' 必须指定属于 entities 的 ref_entity"
+                            )
+                        if rule.ref_entity == rule.entity:
+                            raise ValueError(
+                                f"步骤 {self.id} 约束规则 #{r_idx + 1}: ref_entity 不能与 entity 相同"
+                            )
+                        if rule.op == "relative_offset":
+                            if (
+                                rule.offset is None
+                                or rule.offset == 0
+                                or abs(rule.offset) >= n_slots
+                            ):
+                                raise ValueError(
+                                    f"步骤 {self.id} 约束规则 #{r_idx + 1}: relative_offset 的 offset 必须为非零整数且在 {-(n_slots - 1)}..{n_slots - 1} 之间"
+                                )
+                        elif rule.offset is not None:
+                            raise ValueError(
+                                f"步骤 {self.id} 约束规则 #{r_idx + 1}: 谓词 '{rule.op}' 不允许配置 offset"
+                            )
+                if self.default_value is not None:
+                    dv = self.default_value.strip()
+                    if "{{" not in dv and "}}" not in dv and dv not in slot_set:
+                        raise ValueError(
+                            f"步骤 {self.id}: solve_permutation 静态 default_value '{dv}' 必须属于 slots"
+                        )
         return self
 
     @model_serializer(mode="wrap")
     def _serialize_step(self, handler: Any) -> Any:
         data = handler(self)
-        if isinstance(data, dict) and self.type != "assign_targets":
-            for k in ASSIGN_TARGETS_EXCLUSIVE_KEYS:
-                if k not in self.model_fields_set and data.get(k) is None:
-                    data.pop(k, None)
+        if isinstance(data, dict):
+            if self.type != "assign_targets":
+                for k in ASSIGN_TARGETS_EXCLUSIVE_KEYS:
+                    if k not in self.model_fields_set and data.get(k) is None:
+                        data.pop(k, None)
+            if self.type != "bind_group":
+                for k in BIND_GROUP_EXCLUSIVE_KEYS:
+                    if k not in self.model_fields_set and data.get(k) is None:
+                        data.pop(k, None)
+            if self.type != "solve_permutation":
+                for k in SOLVE_PERMUTATION_EXCLUSIVE_KEYS:
+                    if k not in self.model_fields_set and data.get(k) is None:
+                        data.pop(k, None)
         return data
 
 
