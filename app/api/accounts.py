@@ -27,6 +27,7 @@ from app.services.account_selector_service import (
     parse_account_tags,
 )
 from app.services.account_service import AccountService
+from app.services.message_engine import message_engine
 from app.services.transcript_capture_service import (
     TranscriptCaptureService,
     rule_commit_locks,
@@ -300,6 +301,7 @@ async def delete_account(
             if not deleted:
                 return error_response("Account not found")
             await db.commit()
+            message_engine.invalidate_entity_cache(account_id=account_id)
 
     for rid in affected_capture_rule_ids:
         await remove_capture_rule_job(rid)

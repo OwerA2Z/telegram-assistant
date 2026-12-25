@@ -4,8 +4,10 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
 import re
+import threading
 import time as time_module
 from typing import Any, Awaitable, Callable, Iterable, Iterator, Optional, Union
 from urllib.parse import parse_qs, urlparse
@@ -13,10 +15,22 @@ from urllib.parse import parse_qs, urlparse
 from loguru import logger
 from telethon import functions, types
 from telethon.errors import (
+    ChannelInvalidError,
+    ChannelPrivateError,
+    ChatIdInvalidError,
+    ChatInvalidError,
     ChatWriteForbiddenError,
     FloodWaitError,
+    InviteHashEmptyError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
     PeerFloodError,
+    PeerIdInvalidError,
+    TopicDeletedError,
     UserBannedInChannelError,
+    UserIdInvalidError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
 )
 
 from app.core.config import get_settings
@@ -45,9 +59,80 @@ def bind_message_engine_db_factory(db_factory: Any) -> Iterator[None]:
 MAX_STORED_BOT_REPLY_LENGTH = 2000
 
 TypedPeer = tuple[str, int]  # peer_type in ("user", "channel", "chat"), raw_id > 0
+EntityCacheKey = tuple[int, int]  # (account_id, group_id)
 
 BOT_PEER_CACHE_MAX_SIZE = 256
 BOT_PEER_CACHE_TTL_SECONDS = 1800.0
+ENTITY_CACHE_MAX_SIZE = 512
+ENTITY_CACHE_TTL_SECONDS = 3600.0
+
+_PROTECTED_TELETHON_ERRORS: tuple[type[BaseException], ...] = (
+    FloodWaitError,
+    PeerFloodError,
+    UserBannedInChannelError,
+    ChatWriteForbiddenError,
+)
+
+_ENTITY_CACHE_INVALID_ERRORS: tuple[type[BaseException], ...] = (
+    ChannelInvalidError,
+    ChannelPrivateError,
+    ChatIdInvalidError,
+    PeerIdInvalidError,
+    ChatInvalidError,
+    UserIdInvalidError,
+)
+
+_ENTITY_INVALID_VALUE_ERROR_MARKERS: tuple[str, ...] = (
+    "could not find the input entity",
+    "cannot find any entity corresponding to",
+    "no user has",
+    "peer id invalid",
+    "invalid peer",
+    "invalid channel",
+)
+
+# 目标解析边界（_resolve_entity / _resolve_topic_id）的确定性不可重试失败：
+# 覆盖非群成员 CheckChatInvite 返回 ChatInvite、失效/过期邀请链接、无效用户名与不可识别主题链接，
+# 与普通瞬时网络错误及业务 ValueError 严格区分。
+_TARGET_RESOLVE_RPC_ERRORS: tuple[type[BaseException], ...] = (
+    InviteHashInvalidError,
+    InviteHashExpiredError,
+    InviteHashEmptyError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
+)
+
+_TARGET_RESOLVE_VALUE_ERROR_MARKERS: tuple[str, ...] = (
+    "cannot get entity from a channel",
+    "cannot get entity by phone number",
+    "cannot resolve entity for group",
+    "主题链接格式无效",
+    "主题链接中的内部频道 id 无效",
+    "给定链接不是论坛主题消息",
+    "主题上下文不可识别",
+)
+
+
+class _SessionAccountMismatchError(RuntimeError):
+    """TelethonSendSession 账号归属不匹配，拒绝跨账号复用。"""
+
+
+class _PollSelfHealInterrupt(Exception):
+    """轮询自愈期间遇到中止或截止时间窗超时的内部中断信号。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class _CachedTargetEntity:
+    input_peer: Union[types.InputPeerChannel, types.InputPeerChat, types.InputPeerUser]
+    topic_id: Optional[int]
+    session_fingerprint: str
+    group_fingerprint: tuple[Optional[int], str, str]
+    cached_at: float
+    version: int
 POLL_PAGE_LIMIT = 30
 POLL_MAX_PAGES = 10
 TOPIC_FALLBACK_POLL_INTERVAL = 2
@@ -294,6 +379,15 @@ class TelethonSendSession:
     _resolved_bot_peer_ts: dict[str, float] = field(
         default_factory=dict, kw_only=True, repr=False
     )
+    cached_target_group_ids: set[int] = field(default_factory=set, kw_only=True, repr=False)
+    _cached_target_entries: dict[int, Any] = field(
+        default_factory=dict, kw_only=True, repr=False
+    )
+    _resolved_target_fingerprints: dict[
+        int, tuple[Optional[int], Optional[str], tuple[Optional[int], str, str]]
+    ] = field(default_factory=dict, kw_only=True, repr=False)
+    _client_account_id: Optional[int] = field(default=None, kw_only=True, repr=False)
+    _client_session_fp: Optional[str] = field(default=None, kw_only=True, repr=False)
 
     async def ensure_client(self):
         if self.client is not None:
@@ -301,6 +395,17 @@ class TelethonSendSession:
                 return self.client
             await self.close()
         self.client = await telethon_manager.get_client(self.account.session_data)
+        if self.client is not None:
+            raw_acc_id = getattr(self.account, "id", None)
+            self._client_account_id = (
+                int(raw_acc_id)
+                if isinstance(raw_acc_id, int) and not isinstance(raw_acc_id, bool)
+                else None
+            )
+            self._client_session_fp = MessageEngine._build_session_fingerprint(self.account)
+        else:
+            self._client_account_id = None
+            self._client_session_fp = None
         return self.client
 
     async def ensure_self_user_id(self, client) -> Optional[int]:
@@ -367,6 +472,9 @@ class TelethonSendSession:
     async def reset(self) -> None:
         await self.close()
         self.resolved_targets.clear()
+        self.cached_target_group_ids.clear()
+        self._cached_target_entries.clear()
+        self._resolved_target_fingerprints.clear()
         self.resolved_bots.clear()
         self.resolved_bot_peers.clear()
         self._resolved_bot_peer_ts.clear()
@@ -376,6 +484,8 @@ class TelethonSendSession:
         self.self_last_name = None
         self.self_full_name = None
         self.self_extra_usernames.clear()
+        self._client_account_id = None
+        self._client_session_fp = None
 
     async def close(self) -> None:
         if self.client is not None:
@@ -386,6 +496,11 @@ class TelethonSendSession:
                 pass
             finally:
                 self.client = None
+                self._client_account_id = None
+                self._client_session_fp = None
+        else:
+            self._client_account_id = None
+            self._client_session_fp = None
 
 
 # 识别紧跟在命令用法示例后的参数占位符（如 ".请离 @道友"），仅限同行空白，避免误伤换行后的真实 @提及
@@ -400,6 +515,8 @@ class MessageEngine:
     )
     BOT_PEER_CACHE_MAX_SIZE = BOT_PEER_CACHE_MAX_SIZE
     BOT_PEER_CACHE_TTL_SECONDS = BOT_PEER_CACHE_TTL_SECONDS
+    ENTITY_CACHE_MAX_SIZE = ENTITY_CACHE_MAX_SIZE
+    ENTITY_CACHE_TTL_SECONDS = ENTITY_CACHE_TTL_SECONDS
     POLL_PAGE_LIMIT = POLL_PAGE_LIMIT
     POLL_MAX_PAGES = POLL_MAX_PAGES
     TOPIC_FALLBACK_POLL_INTERVAL = TOPIC_FALLBACK_POLL_INTERVAL
@@ -410,6 +527,9 @@ class MessageEngine:
     def __init__(self, *, cache_clock: Optional[Callable[[], float]] = None) -> None:
         self._db_factory: Any = None
         self._bot_peer_cache: OrderedDict[str, tuple[TypedPeer, float]] = OrderedDict()
+        self._entity_cache: OrderedDict[EntityCacheKey, _CachedTargetEntity] = OrderedDict()
+        self._entity_cache_lock = threading.Lock()
+        self._entity_cache_seq: int = 0
         self._cache_clock: Callable[[], float] = cache_clock or time_module.monotonic
 
     def set_db_factory(self, db_factory: Any) -> None:
@@ -452,6 +572,443 @@ class MessageEngine:
         self._bot_peer_cache.move_to_end(username_lower)
         while len(self._bot_peer_cache) > self.BOT_PEER_CACHE_MAX_SIZE:
             self._bot_peer_cache.popitem(last=False)
+
+    @staticmethod
+    def _build_session_fingerprint(account: Account) -> Optional[str]:
+        raw = getattr(account, "session_data", None)
+        if isinstance(raw, str) and raw:
+            return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return None
+
+    @staticmethod
+    def _build_group_fingerprint(group: Group) -> tuple[Optional[int], str, str]:
+        raw_chat_id = getattr(group, "chat_id", None)
+        chat_id = (
+            int(raw_chat_id)
+            if isinstance(raw_chat_id, int) and not isinstance(raw_chat_id, bool)
+            else None
+        )
+        raw_username = getattr(group, "username", None)
+        norm_username = (
+            raw_username.strip().lstrip("@").lower()
+            if isinstance(raw_username, str)
+            else ""
+        )
+        raw_invite = getattr(group, "invite_link", None)
+        norm_invite = raw_invite.strip() if isinstance(raw_invite, str) else ""
+        return (chat_id, norm_username, norm_invite)
+
+    @staticmethod
+    def _get_entity_cache_key(account: Account, group: Group) -> Optional[EntityCacheKey]:
+        acc_id = getattr(account, "id", None)
+        grp_id = getattr(group, "id", None)
+        if (
+            isinstance(acc_id, int)
+            and not isinstance(acc_id, bool)
+            and acc_id > 0
+            and isinstance(grp_id, int)
+            and not isinstance(grp_id, bool)
+            and grp_id > 0
+        ):
+            return (int(acc_id), int(grp_id))
+        return None
+
+    @staticmethod
+    def _extract_cacheable_input_peer(
+        entity: Any,
+    ) -> Optional[Union[types.InputPeerChannel, types.InputPeerChat, types.InputPeerUser]]:
+        """严格按精确类型白名单提取可缓存 InputPeer，排除受限/空/min/self 实体与测试 Mock 桩。"""
+
+        def _is_pos_int(val: Any) -> bool:
+            return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+        def _is_valid_hash(val: Any) -> bool:
+            return isinstance(val, int) and not isinstance(val, bool)
+
+        entity_type = type(entity)
+        if entity_type is types.InputPeerChannel:
+            if _is_pos_int(getattr(entity, "channel_id", None)) and _is_valid_hash(
+                getattr(entity, "access_hash", None)
+            ):
+                return types.InputPeerChannel(int(entity.channel_id), int(entity.access_hash))
+            return None
+        if entity_type is types.InputPeerChat:
+            if _is_pos_int(getattr(entity, "chat_id", None)):
+                return types.InputPeerChat(int(entity.chat_id))
+            return None
+        if entity_type is types.InputPeerUser:
+            if _is_pos_int(getattr(entity, "user_id", None)) and _is_valid_hash(
+                getattr(entity, "access_hash", None)
+            ):
+                return types.InputPeerUser(int(entity.user_id), int(entity.access_hash))
+            return None
+        if entity_type is types.Channel:
+            if (
+                not bool(getattr(entity, "min", False))
+                and _is_pos_int(getattr(entity, "id", None))
+                and _is_valid_hash(getattr(entity, "access_hash", None))
+            ):
+                return types.InputPeerChannel(int(entity.id), int(entity.access_hash))
+            return None
+        if entity_type is types.Chat:
+            if _is_pos_int(getattr(entity, "id", None)):
+                return types.InputPeerChat(int(entity.id))
+            return None
+        if entity_type is types.User:
+            if (
+                not bool(getattr(entity, "is_self", False))
+                and not bool(getattr(entity, "min", False))
+                and _is_pos_int(getattr(entity, "id", None))
+                and _is_valid_hash(getattr(entity, "access_hash", None))
+            ):
+                return types.InputPeerUser(int(entity.id), int(entity.access_hash))
+            return None
+        return None
+
+    @staticmethod
+    def _is_entity_cache_invalid_error(
+        exc: BaseException,
+        *,
+        has_topic: bool = False,
+    ) -> bool:
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+            return False
+        if isinstance(exc, _PROTECTED_TELETHON_ERRORS):
+            return False
+        if isinstance(exc, _ENTITY_CACHE_INVALID_ERRORS):
+            return True
+        if has_topic and isinstance(exc, TopicDeletedError):
+            return True
+        if isinstance(exc, ValueError):
+            msg = str(exc).lower()
+            if any(marker in msg for marker in _ENTITY_INVALID_VALUE_ERROR_MARKERS):
+                return True
+        return False
+
+    @classmethod
+    def _is_deterministic_target_resolve_error(
+        cls,
+        exc: BaseException,
+        *,
+        has_topic: bool = False,
+    ) -> bool:
+        """判定目标实体/主题解析边界的确定性失败（非成员、失效/过期邀请、无效用户名或主题链接），排除频控/封禁/取消/普通业务 ValueError。"""
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+            return False
+        if isinstance(exc, _PROTECTED_TELETHON_ERRORS):
+            return False
+        if cls._is_entity_cache_invalid_error(exc, has_topic=has_topic):
+            return True
+        if isinstance(exc, _TARGET_RESOLVE_RPC_ERRORS):
+            return True
+        if isinstance(exc, ValueError):
+            msg = str(exc).lower()
+            if any(marker in msg for marker in _TARGET_RESOLVE_VALUE_ERROR_MARKERS):
+                return True
+        return False
+
+    def clear_entity_cache(self) -> int:
+        with self._entity_cache_lock:
+            removed = len(self._entity_cache)
+            self._entity_cache.clear()
+            return removed
+
+    def invalidate_entity_cache(
+        self,
+        *,
+        account_id: Optional[int] = None,
+        group_id: Optional[int] = None,
+    ) -> int:
+        with self._entity_cache_lock:
+            if account_id is None and group_id is None:
+                removed = len(self._entity_cache)
+                self._entity_cache.clear()
+                return removed
+            target_acc = (
+                int(account_id)
+                if isinstance(account_id, int) and not isinstance(account_id, bool)
+                else None
+            )
+            target_grp = (
+                int(group_id)
+                if isinstance(group_id, int) and not isinstance(group_id, bool)
+                else None
+            )
+            if account_id is not None and target_acc is None:
+                return 0
+            if group_id is not None and target_grp is None:
+                return 0
+            if target_acc is not None and target_grp is not None:
+                return (
+                    1
+                    if self._entity_cache.pop((target_acc, target_grp), None) is not None
+                    else 0
+                )
+            keys_to_remove = [
+                key
+                for key in self._entity_cache
+                if (target_acc is None or key[0] == target_acc)
+                and (target_grp is None or key[1] == target_grp)
+            ]
+            for key in keys_to_remove:
+                self._entity_cache.pop(key, None)
+            return len(keys_to_remove)
+
+    def _get_cached_target_entity(
+        self,
+        account: Account,
+        group: Group,
+        now: Optional[float] = None,
+    ) -> Optional[_CachedTargetEntity]:
+        key = self._get_entity_cache_key(account, group)
+        if key is None:
+            return None
+        session_fp = self._build_session_fingerprint(account)
+        if session_fp is None:
+            return None
+        group_fp = self._build_group_fingerprint(group)
+        cur = self._cache_clock() if now is None else now
+        with self._entity_cache_lock:
+            entry = self._entity_cache.get(key)
+            if entry is None:
+                return None
+            if (cur - entry.cached_at) >= self.ENTITY_CACHE_TTL_SECONDS:
+                self._entity_cache.pop(key, None)
+                return None
+            if (
+                entry.session_fingerprint != session_fp
+                or entry.group_fingerprint != group_fp
+            ):
+                self._entity_cache.pop(key, None)
+                return None
+            self._entity_cache.move_to_end(key)
+            return entry
+
+    def _set_cached_target_entity(
+        self,
+        account: Account,
+        group: Group,
+        input_peer: Union[types.InputPeerChannel, types.InputPeerChat, types.InputPeerUser],
+        topic_id: Optional[int],
+        now: Optional[float] = None,
+    ) -> Optional[_CachedTargetEntity]:
+        key = self._get_entity_cache_key(account, group)
+        if key is None:
+            return None
+        session_fp = self._build_session_fingerprint(account)
+        if session_fp is None:
+            return None
+        group_fp = self._build_group_fingerprint(group)
+        cur = self._cache_clock() if now is None else now
+        with self._entity_cache_lock:
+            self._entity_cache_seq += 1
+            entry = _CachedTargetEntity(
+                input_peer=input_peer,
+                topic_id=topic_id,
+                session_fingerprint=session_fp,
+                group_fingerprint=group_fp,
+                cached_at=cur,
+                version=self._entity_cache_seq,
+            )
+            self._entity_cache[key] = entry
+            self._entity_cache.move_to_end(key)
+            max_size = max(1, int(self.ENTITY_CACHE_MAX_SIZE))
+            while len(self._entity_cache) > max_size:
+                self._entity_cache.popitem(last=False)
+            return entry
+
+    def _clear_session_target(
+        self,
+        session: Optional[TelethonSendSession],
+        group: Group,
+    ) -> None:
+        grp_id = getattr(group, "id", None)
+        if session is not None and grp_id is not None:
+            session.resolved_targets.pop(grp_id, None)
+            session.cached_target_group_ids.discard(grp_id)
+            session._cached_target_entries.pop(grp_id, None)
+            session._resolved_target_fingerprints.pop(grp_id, None)
+
+    def _evict_target_cache(
+        self,
+        account: Account,
+        group: Group,
+        *,
+        session: Optional[TelethonSendSession] = None,
+        expected_entry: Optional[_CachedTargetEntity] = None,
+    ) -> bool:
+        evicted = False
+        key = self._get_entity_cache_key(account, group)
+        if key is not None:
+            with self._entity_cache_lock:
+                if expected_entry is None:
+                    evicted = self._entity_cache.pop(key, None) is not None
+                else:
+                    current = self._entity_cache.get(key)
+                    if current is expected_entry:
+                        self._entity_cache.pop(key, None)
+                        evicted = True
+        self._clear_session_target(session, group)
+        return evicted
+
+    async def _ensure_session_client_for_account(
+        self,
+        session: TelethonSendSession,
+        account: Account,
+    ) -> Any:
+        """统一校验 TelethonSendSession 账号归属与凭据指纹，并在建连前绑定最新账号快照。"""
+        raw_req_acc_id = getattr(account, "id", None)
+        req_acc_id = (
+            int(raw_req_acc_id)
+            if isinstance(raw_req_acc_id, int) and not isinstance(raw_req_acc_id, bool)
+            else None
+        )
+        req_session_fp = self._build_session_fingerprint(account)
+
+        raw_sess_acc_id = getattr(session.account, "id", None)
+        sess_acc_id = (
+            int(raw_sess_acc_id)
+            if isinstance(raw_sess_acc_id, int) and not isinstance(raw_sess_acc_id, bool)
+            else None
+        )
+        bound_acc_id = (
+            session._client_account_id
+            if session._client_account_id is not None
+            else sess_acc_id
+        )
+        bound_session_fp = (
+            session._client_session_fp
+            if session._client_session_fp is not None
+            else self._build_session_fingerprint(session.account)
+        )
+
+        # 1. 跨账号错配拦截（最优先）
+        if req_acc_id is not None and (
+            (bound_acc_id is not None and req_acc_id != int(bound_acc_id))
+            or (sess_acc_id is not None and req_acc_id != int(sess_acc_id))
+        ):
+            raise _SessionAccountMismatchError(
+                "TelethonSendSession 账号归属不匹配，拒绝跨账号复用"
+            )
+
+        # 2. 同账号凭据指纹变化：有旧状态按需 reset，无论是否空批次一律绑定最新账号快照
+        has_session_state = (
+            session.client is not None
+            or bool(session.resolved_targets)
+            or bool(session.resolved_bots)
+            or bool(session.resolved_bot_peers)
+            or session.self_user_id is not None
+        )
+        if req_session_fp != bound_session_fp:
+            if has_session_state:
+                await session.reset()
+            session.account = account
+        elif session.account is not account:
+            session.account = account
+
+        # 3. 建连或复用，并补齐外部预注入 client 的归属与指纹元数据
+        client = await session.ensure_client()
+        if client is not None:
+            if session._client_account_id is None:
+                session._client_account_id = (
+                    req_acc_id if req_acc_id is not None else sess_acc_id
+                )
+            if session._client_session_fp is None and req_session_fp is not None:
+                session._client_session_fp = req_session_fp
+        return client
+
+    def _try_get_cached_target_for_session(
+        self,
+        account: Account,
+        group: Group,
+        *,
+        session: Optional[TelethonSendSession] = None,
+    ) -> Optional[tuple[Any, Optional[int], bool, Optional[_CachedTargetEntity]]]:
+        """0-await 读取会话或进程内有效目标缓存；若会话内群签名失配则立即清理会话旧值。"""
+        raw_acc_id = getattr(account, "id", None)
+        acc_id = (
+            int(raw_acc_id)
+            if isinstance(raw_acc_id, int) and not isinstance(raw_acc_id, bool)
+            else None
+        )
+        cur_session_fp = self._build_session_fingerprint(account)
+        cur_group_fp = self._build_group_fingerprint(group)
+        cur_fp = (acc_id, cur_session_fp, cur_group_fp)
+        grp_id = getattr(group, "id", None)
+
+        if session is not None and grp_id is not None and grp_id in session.resolved_targets:
+            recorded_fp = session._resolved_target_fingerprints.get(grp_id)
+            if recorded_fp is None or recorded_fp == cur_fp:
+                cached_entity, cached_topic = session.resolved_targets[grp_id]
+                return (
+                    cached_entity,
+                    cached_topic,
+                    grp_id in session.cached_target_group_ids,
+                    session._cached_target_entries.get(grp_id),
+                )
+            self._clear_session_target(session, group)
+
+        entry = self._get_cached_target_entity(account, group)
+        if entry is not None:
+            if session is not None and grp_id is not None:
+                session.resolved_targets[grp_id] = (entry.input_peer, entry.topic_id)
+                session.cached_target_group_ids.add(grp_id)
+                session._cached_target_entries[grp_id] = entry
+                session._resolved_target_fingerprints[grp_id] = cur_fp
+            logger.debug(
+                f"Entity cache hit: account_id={acc_id}, group_id={grp_id}, topic_id={entry.topic_id}"
+            )
+            return entry.input_peer, entry.topic_id, True, entry
+        return None
+
+    async def _resolve_target_for_session(
+        self,
+        client: Any,
+        account: Account,
+        group: Group,
+        *,
+        session: Optional[TelethonSendSession] = None,
+        allow_process_cache: bool = True,
+    ) -> tuple[Any, Optional[int], bool, Optional[_CachedTargetEntity]]:
+        """统一目标实体与论坛主题解析入口，返回 (entity, topic_id, from_process_cache, cached_entry)。"""
+        if allow_process_cache:
+            hit = self._try_get_cached_target_for_session(account, group, session=session)
+            if hit is not None:
+                return hit
+
+        raw_acc_id = getattr(account, "id", None)
+        acc_id = (
+            int(raw_acc_id)
+            if isinstance(raw_acc_id, int) and not isinstance(raw_acc_id, bool)
+            else None
+        )
+        cur_fp = (
+            acc_id,
+            self._build_session_fingerprint(account),
+            self._build_group_fingerprint(group),
+        )
+        grp_id = getattr(group, "id", None)
+
+        entity = await self._resolve_entity(client, group)
+        topic_id = await self._resolve_topic_id(client, group, entity)
+        cacheable_peer = self._extract_cacheable_input_peer(entity)
+        new_entry: Optional[_CachedTargetEntity] = None
+        if cacheable_peer is not None:
+            new_entry = self._set_cached_target_entity(account, group, cacheable_peer, topic_id)
+            target_entity: Any = cacheable_peer
+        else:
+            target_entity = entity
+
+        if session is not None and grp_id is not None:
+            session.resolved_targets[grp_id] = (target_entity, topic_id)
+            session._resolved_target_fingerprints[grp_id] = cur_fp
+            session.cached_target_group_ids.discard(grp_id)
+            if new_entry is not None:
+                session._cached_target_entries[grp_id] = new_entry
+            else:
+                session._cached_target_entries.pop(grp_id, None)
+
+        return target_entity, topic_id, False, new_entry
 
     @asynccontextmanager
     async def batch_session(self, account: Account):
@@ -2006,19 +2563,98 @@ class MessageEngine:
             pre_send_min_id: Optional[int] = None
             pre_resolved_bot_filter: Optional[ResolvedBotFilter] = None
             try:
-                pre_client = await active_session.ensure_client()
+                pre_client = await self._ensure_session_client_for_account(active_session, account)
                 if pre_client is not None:
-                    cached_pre = active_session.resolved_targets.get(group.id)
-                    if cached_pre is not None:
-                        pre_entity, _ = cached_pre
-                    else:
-                        pre_entity = await self._resolve_entity(pre_client, group)
-                        pre_topic = await self._resolve_topic_id(pre_client, group, pre_entity)
-                        if group.id is not None:
-                            active_session.resolved_targets[group.id] = (pre_entity, pre_topic)
-                    latest_before = await self._fetch_recent_messages(
-                        pre_client, pre_entity, min_id=0, limit=1
-                    )
+                    try:
+                        pre_entity, pre_topic, pre_from_cache, pre_entry = (
+                            await self._resolve_target_for_session(
+                                pre_client,
+                                account,
+                                group,
+                                session=active_session,
+                                allow_process_cache=True,
+                            )
+                        )
+                    except Exception as pre_resolve_exc:
+                        if self._is_deterministic_target_resolve_error(
+                            pre_resolve_exc, has_topic=True
+                        ):
+                            return InteractiveResult(
+                                success=False,
+                                status="send_failed",
+                                sent_message_id=None,
+                                error=str(pre_resolve_exc),
+                                execution_time_ms=(time_module.time() - start) * 1000,
+                            )
+                        raise
+                    try:
+                        latest_before = await self._fetch_recent_messages(
+                            pre_client, pre_entity, min_id=0, limit=1
+                        )
+                    except Exception as fetch_exc:
+                        if pre_from_cache and self._is_entity_cache_invalid_error(
+                            fetch_exc, has_topic=bool(pre_topic)
+                        ):
+                            prev_pre_topic = pre_topic
+                            self._evict_target_cache(
+                                account,
+                                group,
+                                session=active_session,
+                                expected_entry=pre_entry,
+                            )
+                            if stop_event is not None and stop_event.is_set():
+                                return InteractiveResult(
+                                    success=False,
+                                    status="aborted",
+                                    sent_message_id=None,
+                                    error="发送前运行已被中止或失锁",
+                                    execution_time_ms=(time_module.time() - start) * 1000,
+                                )
+                            if absolute_deadline is not None and now_fn() > float(absolute_deadline):
+                                return InteractiveResult(
+                                    success=False,
+                                    status="aborted",
+                                    sent_message_id=None,
+                                    error="发送前预解析已超过批次截止时间窗",
+                                    execution_time_ms=(time_module.time() - start) * 1000,
+                                )
+                            new_pre_entry: Optional[_CachedTargetEntity] = None
+                            try:
+                                pre_entity, pre_topic, _, new_pre_entry = (
+                                    await self._resolve_target_for_session(
+                                        pre_client,
+                                        account,
+                                        group,
+                                        session=active_session,
+                                        allow_process_cache=False,
+                                    )
+                                )
+                                latest_before = await self._fetch_recent_messages(
+                                    pre_client, pre_entity, min_id=0, limit=1
+                                )
+                            except Exception as retry_exc:
+                                if self._is_deterministic_target_resolve_error(
+                                    retry_exc, has_topic=True
+                                ):
+                                    if new_pre_entry is not None:
+                                        self._evict_target_cache(
+                                            account,
+                                            group,
+                                            session=active_session,
+                                            expected_entry=new_pre_entry,
+                                        )
+                                    else:
+                                        self._clear_session_target(active_session, group)
+                                    return InteractiveResult(
+                                        success=False,
+                                        status="send_failed",
+                                        sent_message_id=None,
+                                        error=str(retry_exc),
+                                        execution_time_ms=(time_module.time() - start) * 1000,
+                                    )
+                                raise
+                        else:
+                            raise
                     if latest_before:
                         first_id = getattr(latest_before[0], "id", None)
                         if isinstance(first_id, int) and not isinstance(first_id, bool) and first_id > 0:
@@ -2027,6 +2663,33 @@ class MessageEngine:
                     pre_resolved_bot_filter = await self._resolve_bot_filter(
                         pre_client, active_session, bot_identifier
                     )
+            except asyncio.CancelledError:
+                raise
+            except _SessionAccountMismatchError as exc:
+                return InteractiveResult(
+                    success=False,
+                    status="send_failed",
+                    sent_message_id=None,
+                    error=str(exc),
+                    execution_time_ms=(time_module.time() - start) * 1000,
+                )
+            except FloodWaitError as exc:
+                return InteractiveResult(
+                    success=False,
+                    status="send_failed",
+                    sent_message_id=None,
+                    error=f"FloodWait: {exc.seconds}s",
+                    flood_wait_seconds=float(exc.seconds),
+                    execution_time_ms=(time_module.time() - start) * 1000,
+                )
+            except _PROTECTED_TELETHON_ERRORS as exc:
+                return InteractiveResult(
+                    success=False,
+                    status="send_failed",
+                    sent_message_id=None,
+                    error=str(exc),
+                    execution_time_ms=(time_module.time() - start) * 1000,
+                )
             except Exception as exc:
                 logger.debug(f"Pre-send baseline/identity pre-resolve skipped: {exc}")
 
@@ -2114,7 +2777,7 @@ class MessageEngine:
                     execution_time_ms=(time_module.time() - start) * 1000,
                 )
 
-            client = await active_session.ensure_client()
+            client = await self._ensure_session_client_for_account(active_session, account)
             if not client:
                 return InteractiveResult(
                     success=False,
@@ -2124,14 +2787,16 @@ class MessageEngine:
                     execution_time_ms=(time_module.time() - start) * 1000,
                 )
 
-            cached = active_session.resolved_targets.get(group.id)
-            if cached is not None:
-                entity, topic_id = cached
-            else:
-                entity = await self._resolve_entity(client, group)
-                topic_id = await self._resolve_topic_id(client, group, entity)
-                if group.id is not None:
-                    active_session.resolved_targets[group.id] = (entity, topic_id)
+            entity, topic_id, from_process_cache, current_entry = (
+                await self._resolve_target_for_session(
+                    client,
+                    account,
+                    group,
+                    session=active_session,
+                    allow_process_cache=True,
+                )
+            )
+            poll_cache_self_healed = False
 
             self_user_id = await active_session.ensure_self_user_id(client)
             self._backfill_account_identity(
@@ -2638,12 +3303,73 @@ class MessageEngine:
                 diag.poll_rounds += 1
                 round_msgs: dict[int, Any] = {}
 
+                async def _poll_with_self_heal(
+                    op: Callable[[Any, Optional[int]], Awaitable[Any]],
+                ) -> Any:
+                    nonlocal entity, topic_id, from_process_cache, current_entry
+                    nonlocal poll_cache_self_healed, is_non_general_topic
+                    try:
+                        return await op(entity, topic_id)
+                    except Exception as poll_exc:
+                        if (
+                            from_process_cache
+                            and not poll_cache_self_healed
+                            and self._is_entity_cache_invalid_error(
+                                poll_exc, has_topic=bool(topic_id)
+                            )
+                        ):
+                            prev_topic_id = topic_id
+                            poll_cache_self_healed = True
+                            self._evict_target_cache(
+                                account,
+                                group,
+                                session=active_session,
+                                expected_entry=current_entry,
+                            )
+                            if stop_event is not None and stop_event.is_set():
+                                raise _PollSelfHealInterrupt("aborted")
+                            if now_fn() >= deadline:
+                                raise _PollSelfHealInterrupt("timeout")
+                            entity, topic_id, from_process_cache, current_entry = (
+                                await self._resolve_target_for_session(
+                                    client,
+                                    account,
+                                    group,
+                                    session=active_session,
+                                    allow_process_cache=False,
+                                )
+                            )
+                            is_non_general_topic = topic_id is not None and int(topic_id) > 1
+                            if stop_event is not None and stop_event.is_set():
+                                raise _PollSelfHealInterrupt("aborted")
+                            if now_fn() >= deadline:
+                                raise _PollSelfHealInterrupt("timeout")
+                            try:
+                                return await op(entity, topic_id)
+                            except Exception as retry_exc:
+                                if self._is_entity_cache_invalid_error(
+                                    retry_exc, has_topic=bool(topic_id or prev_topic_id)
+                                ):
+                                    if current_entry is not None:
+                                        self._evict_target_cache(
+                                            account,
+                                            group,
+                                            session=active_session,
+                                            expected_entry=current_entry,
+                                        )
+                                    else:
+                                        self._clear_session_target(active_session, group)
+                                raise
+                        raise
+
                 # 阶段 1A：刷新 pinned_recheck_ids（永不淘汰）与有界 pending_recheck_ids（暂存不提前返回，与本轮统一仲裁 P1）
                 recheck_targets = sorted(pinned_recheck_ids | set(pending_recheck_ids.keys()))
                 if recheck_targets:
                     diag.recheck_polls += 1
-                    rechecked = await self._fetch_messages_by_ids(
-                        client, entity, recheck_targets
+                    rechecked = await _poll_with_self_heal(
+                        lambda cur_e, _cur_t: self._fetch_messages_by_ids(
+                            client, cur_e, recheck_targets
+                        )
                     )
                     for msg in rechecked:
                         mid = getattr(msg, "id", None)
@@ -2658,29 +3384,23 @@ class MessageEngine:
                 used_topic_filter = False
                 if is_non_general_topic:
                     diag.topic_polls += 1
-                    fetched_main, topic_scan_cursor, used_topic_filter, aborted_mid = (
-                        await self._poll_paginated_messages(
+                fetched_main, topic_scan_cursor, used_topic_filter, aborted_mid = (
+                    await _poll_with_self_heal(
+                        lambda cur_e, cur_t: self._poll_paginated_messages(
                             client,
-                            entity,
+                            cur_e,
                             cursor=topic_scan_cursor,
-                            reply_to=int(topic_id),
+                            reply_to=(
+                                int(cur_t) if (cur_t is not None and int(cur_t) > 1) else None
+                            ),
                             stop_event=stop_event,
                             page_limit=self.POLL_PAGE_LIMIT,
                             max_pages=self.POLL_MAX_PAGES,
                         )
                     )
-                else:
-                    fetched_main, topic_scan_cursor, _, aborted_mid = (
-                        await self._poll_paginated_messages(
-                            client,
-                            entity,
-                            cursor=topic_scan_cursor,
-                            reply_to=None,
-                            stop_event=stop_event,
-                            page_limit=self.POLL_PAGE_LIMIT,
-                            max_pages=self.POLL_MAX_PAGES,
-                        )
-                    )
+                )
+                if not is_non_general_topic:
+                    used_topic_filter = False
                 if aborted_mid:
                     return InteractiveResult(
                         success=False,
@@ -2729,14 +3449,16 @@ class MessageEngine:
                     diag.global_fallback_polls += 1
                     unmatched_topic_polls = 0
                     fetched_global, global_scan_cursor, _, aborted_mid = (
-                        await self._poll_paginated_messages(
-                            client,
-                            entity,
-                            cursor=global_scan_cursor,
-                            reply_to=None,
-                            stop_event=stop_event,
-                            page_limit=self.POLL_PAGE_LIMIT,
-                            max_pages=self.POLL_MAX_PAGES,
+                        await _poll_with_self_heal(
+                            lambda cur_e, _cur_t: self._poll_paginated_messages(
+                                client,
+                                cur_e,
+                                cursor=global_scan_cursor,
+                                reply_to=None,
+                                stop_event=stop_event,
+                                page_limit=self.POLL_PAGE_LIMIT,
+                                max_pages=self.POLL_MAX_PAGES,
+                            )
                         )
                     )
                     if aborted_mid:
@@ -3043,6 +3765,19 @@ class MessageEngine:
                 )
         except asyncio.CancelledError:
             raise
+        except _PollSelfHealInterrupt as intr:
+            return InteractiveResult(
+                success=False,
+                status="timeout",
+                sent_message_id=locals().get("sent_msg_id"),
+                error=(
+                    "等待 Bot 回复被中止"
+                    if intr.reason == "aborted"
+                    else f"等待 Bot 回复超时（>{timeout_seconds}s）"
+                ),
+                execution_time_ms=(time_module.time() - start) * 1000,
+                max_seen_msg_id=locals().get("max_seen_msg_id"),
+            )
         except Exception as exc:
             # CR-C04：轮询通信异常不得上抛绕过剧本失败清理，转为规范失败结果
             logger.error(f"send_and_wait_reply polling error: {exc}")
@@ -3051,6 +3786,7 @@ class MessageEngine:
                 status="failure",
                 sent_message_id=locals().get("sent_msg_id"),
                 error=f"等待 Bot 回复通信异常: {exc}",
+                flood_wait_seconds=float(exc.seconds) if isinstance(exc, FloodWaitError) else 0.0,
                 execution_time_ms=(time_module.time() - start) * 1000,
             )
         finally:
@@ -3196,9 +3932,23 @@ class MessageEngine:
                 max_seen_msg_id=max_seen or after_message_id,
             )
 
+        def _make_failure_res(
+            err_msg: str,
+            *,
+            flood_wait_seconds: float = 0.0,
+        ) -> InteractiveResult:
+            return InteractiveResult(
+                success=False,
+                status="failure",
+                error=err_msg,
+                flood_wait_seconds=flood_wait_seconds,
+                execution_time_ms=(time_module.time() - start) * 1000,
+                max_seen_msg_id=max_seen or after_message_id,
+            )
+
         try:
             aborted_io, timed_out_io, client = await self._await_with_stop(
-                active_session.ensure_client(),
+                self._ensure_session_client_for_account(active_session, account),
                 stop_event=stop_event,
                 deadline=io_deadline,
                 clock=now_fn,
@@ -3218,12 +3968,20 @@ class MessageEngine:
                     max_seen_msg_id=max_seen or after_message_id,
                 )
 
-            cached = active_session.resolved_targets.get(group.id)
-            if cached is not None:
-                entity, topic_id = cached
+            fast_cached = self._try_get_cached_target_for_session(
+                account, group, session=active_session
+            )
+            if fast_cached is not None:
+                entity, topic_id, from_process_cache, current_entry = fast_cached
             else:
-                aborted_io, timed_out_io, entity = await self._await_with_stop(
-                    self._resolve_entity(client, group),
+                aborted_io, timed_out_io, resolved_target = await self._await_with_stop(
+                    self._resolve_target_for_session(
+                        client,
+                        account,
+                        group,
+                        session=active_session,
+                        allow_process_cache=False,
+                    ),
                     stop_event=stop_event,
                     deadline=io_deadline,
                     clock=now_fn,
@@ -3232,18 +3990,67 @@ class MessageEngine:
                     return _make_aborted_res()
                 if timed_out_io:
                     return _make_completed_res()
-                aborted_io, timed_out_io, topic_id = await self._await_with_stop(
-                    self._resolve_topic_id(client, group, entity),
-                    stop_event=stop_event,
-                    deadline=io_deadline,
-                    clock=now_fn,
-                )
-                if aborted_io:
-                    return _make_aborted_res()
-                if timed_out_io:
-                    return _make_completed_res()
-                if group.id is not None:
-                    active_session.resolved_targets[group.id] = (entity, topic_id)
+                entity, topic_id, from_process_cache, current_entry = resolved_target
+
+            watch_cache_self_healed = False
+
+            async def _watch_with_self_heal(
+                op: Callable[[Any, Optional[int]], Awaitable[tuple[bool, bool, Any]]],
+            ) -> tuple[bool, bool, Any]:
+                nonlocal entity, topic_id, from_process_cache, current_entry
+                nonlocal watch_cache_self_healed
+                try:
+                    return await op(entity, topic_id)
+                except Exception as watch_exc:
+                    if (
+                        from_process_cache
+                        and not watch_cache_self_healed
+                        and self._is_entity_cache_invalid_error(
+                            watch_exc, has_topic=bool(topic_id)
+                        )
+                    ):
+                        prev_topic_id = topic_id
+                        watch_cache_self_healed = True
+                        self._evict_target_cache(
+                            account,
+                            group,
+                            session=active_session,
+                            expected_entry=current_entry,
+                        )
+                        ab_res, to_res, resolved_new = await self._await_with_stop(
+                            self._resolve_target_for_session(
+                                client,
+                                account,
+                                group,
+                                session=active_session,
+                                allow_process_cache=False,
+                            ),
+                            stop_event=stop_event,
+                            deadline=io_deadline,
+                            clock=now_fn,
+                        )
+                        if ab_res:
+                            return True, False, None
+                        if to_res:
+                            return False, True, None
+                        entity, topic_id, from_process_cache, current_entry = resolved_new
+                        try:
+                            return await op(entity, topic_id)
+                        except Exception as retry_exc:
+                            if self._is_entity_cache_invalid_error(
+                                retry_exc, has_topic=bool(topic_id or prev_topic_id)
+                            ):
+                                if current_entry is not None:
+                                    self._evict_target_cache(
+                                        account,
+                                        group,
+                                        session=active_session,
+                                        expected_entry=current_entry,
+                                    )
+                                else:
+                                    self._clear_session_target(active_session, group)
+                            raise
+                    raise
 
             aborted_io, timed_out_io, self_user_id = await self._await_with_stop(
                 active_session.ensure_self_user_id(client),
@@ -3284,11 +4091,13 @@ class MessageEngine:
 
             min_id = max_seen
             if min_id <= 0:
-                aborted_io, timed_out_io, latest = await self._await_with_stop(
-                    self._fetch_recent_messages(client, entity, min_id=0, limit=1),
-                    stop_event=stop_event,
-                    deadline=io_deadline,
-                    clock=now_fn,
+                aborted_io, timed_out_io, latest = await _watch_with_self_heal(
+                    lambda cur_e, _cur_t: self._await_with_stop(
+                        self._fetch_recent_messages(client, cur_e, min_id=0, limit=1),
+                        stop_event=stop_event,
+                        deadline=io_deadline,
+                        clock=now_fn,
+                    )
                 )
                 if aborted_io:
                     return _make_aborted_res()
@@ -3419,11 +4228,13 @@ class MessageEngine:
                 round_msgs: dict[int, Any] = {}
                 watch_recheck_targets = sorted(pinned_recheck_ids | set(recent_recheck_ids.keys()))
                 if watch_recheck_targets:
-                    aborted_io, timed_out_io, rechecked = await self._await_with_stop(
-                        self._fetch_messages_by_ids(client, entity, watch_recheck_targets),
-                        stop_event=stop_event,
-                        deadline=io_deadline,
-                        clock=now_fn,
+                    aborted_io, timed_out_io, rechecked = await _watch_with_self_heal(
+                        lambda cur_e, _cur_t: self._await_with_stop(
+                            self._fetch_messages_by_ids(client, cur_e, watch_recheck_targets),
+                            stop_event=stop_event,
+                            deadline=io_deadline,
+                            clock=now_fn,
+                        )
                     )
                     if aborted_io:
                         return _make_aborted_res()
@@ -3435,37 +4246,36 @@ class MessageEngine:
                             if seen_msg_texts.get(mid) != self._get_message_text(msg):
                                 round_msgs[mid] = msg
 
-                used_topic_filter = False
-                if is_non_general_topic:
-                    fetched_main, topic_scan_cursor, used_topic_filter, aborted_mid = (
-                        await self._poll_paginated_messages(
-                            client,
-                            entity,
-                            cursor=topic_scan_cursor,
-                            reply_to=int(topic_id),
-                            stop_event=stop_event,
-                            page_limit=self.POLL_PAGE_LIMIT,
-                            max_pages=self.POLL_MAX_PAGES,
-                            deadline=io_deadline,
-                            clock=now_fn,
-                        )
+                async def _poll_main_watch(
+                    cur_e: Any, cur_t: Optional[int]
+                ) -> tuple[bool, bool, Any]:
+                    cur_reply_to = (
+                        int(cur_t) if (cur_t is not None and int(cur_t) > 1) else None
                     )
-                else:
-                    fetched_main, topic_scan_cursor, _, aborted_mid = (
-                        await self._poll_paginated_messages(
-                            client,
-                            entity,
-                            cursor=topic_scan_cursor,
-                            reply_to=None,
-                            stop_event=stop_event,
-                            page_limit=self.POLL_PAGE_LIMIT,
-                            max_pages=self.POLL_MAX_PAGES,
-                            deadline=io_deadline,
-                            clock=now_fn,
-                        )
+                    f_msgs, next_cur, u_tf, ab_mid = await self._poll_paginated_messages(
+                        client,
+                        cur_e,
+                        cursor=topic_scan_cursor,
+                        reply_to=cur_reply_to,
+                        stop_event=stop_event,
+                        page_limit=self.POLL_PAGE_LIMIT,
+                        max_pages=self.POLL_MAX_PAGES,
+                        deadline=io_deadline,
+                        clock=now_fn,
                     )
+                    return ab_mid, False, (f_msgs, next_cur, u_tf)
+
+                aborted_mid, timed_out_io, main_poll_res = await _watch_with_self_heal(
+                    _poll_main_watch
+                )
                 if aborted_mid:
                     return _make_aborted_res()
+                if timed_out_io:
+                    return _make_completed_res()
+                fetched_main, topic_scan_cursor, used_topic_filter = main_poll_res
+                is_non_general_topic = topic_id is not None and int(topic_id) > 1
+                if not is_non_general_topic:
+                    used_topic_filter = False
                 for msg in fetched_main:
                     mid = getattr(msg, "id", None)
                     if isinstance(mid, int) and not isinstance(mid, bool) and mid > min_id:
@@ -3493,10 +4303,13 @@ class MessageEngine:
                 if need_global_fb:
                     did_global_fallback = True
                     unmatched_topic_polls = 0
-                    fetched_global, global_scan_cursor, _, aborted_mid = (
-                        await self._poll_paginated_messages(
+
+                    async def _poll_global_watch(
+                        cur_e: Any, _cur_t: Optional[int]
+                    ) -> tuple[bool, bool, Any]:
+                        f_msgs, next_cur, u_tf, ab_mid = await self._poll_paginated_messages(
                             client,
-                            entity,
+                            cur_e,
                             cursor=global_scan_cursor,
                             reply_to=None,
                             stop_event=stop_event,
@@ -3505,9 +4318,16 @@ class MessageEngine:
                             deadline=io_deadline,
                             clock=now_fn,
                         )
+                        return ab_mid, False, (f_msgs, next_cur, u_tf)
+
+                    aborted_mid, timed_out_io, global_poll_res = await _watch_with_self_heal(
+                        _poll_global_watch
                     )
                     if aborted_mid:
                         return _make_aborted_res()
+                    if timed_out_io:
+                        return _make_completed_res()
+                    fetched_global, global_scan_cursor, _ = global_poll_res
                     extra_msgs: list[Any] = []
                     for msg in fetched_global:
                         mid = getattr(msg, "id", None)
@@ -3544,7 +4364,22 @@ class MessageEngine:
                     return _make_aborted_res()
         except asyncio.CancelledError:
             raise
+        except _SessionAccountMismatchError as exc:
+            logger.error(f"watch_human_verify session account mismatch: {exc}")
+            return _make_failure_res(str(exc))
+        except FloodWaitError as exc:
+            logger.warning(f"watch_human_verify hit FloodWait {exc.seconds}s: {exc}")
+            return _make_failure_res(
+                f"FloodWait: {exc.seconds}s",
+                flood_wait_seconds=float(exc.seconds),
+            )
+        except _PROTECTED_TELETHON_ERRORS as exc:
+            logger.error(f"watch_human_verify hit protected Telethon error: {exc}")
+            return _make_failure_res(str(exc))
         except Exception as exc:
+            if self._is_deterministic_target_resolve_error(exc, has_topic=True):
+                logger.error(f"watch_human_verify fatal entity/topic error: {exc}")
+                return _make_failure_res(str(exc))
             logger.warning(f"watch_human_verify polling transient error, degrading to sleep: {exc}")
             rem = max(0.0, wait_deadline - now_fn())
             ok_sleep = await self._interruptible_sleep(rem, stop_event)
@@ -3622,7 +4457,7 @@ class MessageEngine:
         active_session = session or TelethonSendSession(account=account)
 
         try:
-            client = await active_session.ensure_client()
+            client = await self._ensure_session_client_for_account(active_session, account)
             if not client:
                 return InteractiveResult(
                     success=False,
@@ -3631,14 +4466,76 @@ class MessageEngine:
                     execution_time_ms=(time_module.time() - start) * 1000,
                 )
 
-            cached = active_session.resolved_targets.get(group.id)
-            if cached is not None:
-                entity, topic_id = cached
-            else:
-                entity = await self._resolve_entity(client, group)
-                topic_id = await self._resolve_topic_id(client, group, entity)
-                if group.id is not None:
-                    active_session.resolved_targets[group.id] = (entity, topic_id)
+            entity, topic_id, from_process_cache, current_entry = (
+                await self._resolve_target_for_session(
+                    client,
+                    account,
+                    group,
+                    session=active_session,
+                    allow_process_cache=True,
+                )
+            )
+            wait_cache_self_healed = False
+
+            async def _wait_with_self_heal(
+                op: Callable[[Any, Optional[int]], Awaitable[Any]],
+                *,
+                check_deadline: Optional[Callable[[], bool]] = None,
+            ) -> Any:
+                nonlocal entity, topic_id, from_process_cache, current_entry
+                nonlocal wait_cache_self_healed
+                try:
+                    return await op(entity, topic_id)
+                except Exception as wait_exc:
+                    if (
+                        from_process_cache
+                        and not wait_cache_self_healed
+                        and self._is_entity_cache_invalid_error(
+                            wait_exc, has_topic=bool(topic_id)
+                        )
+                    ):
+                        prev_topic_id = topic_id
+                        wait_cache_self_healed = True
+                        self._evict_target_cache(
+                            account,
+                            group,
+                            session=active_session,
+                            expected_entry=current_entry,
+                        )
+                        if stop_event is not None and stop_event.is_set():
+                            raise _PollSelfHealInterrupt("aborted")
+                        if check_deadline is not None and check_deadline():
+                            raise _PollSelfHealInterrupt("timeout")
+                        entity, topic_id, from_process_cache, current_entry = (
+                            await self._resolve_target_for_session(
+                                client,
+                                account,
+                                group,
+                                session=active_session,
+                                allow_process_cache=False,
+                            )
+                        )
+                        if stop_event is not None and stop_event.is_set():
+                            raise _PollSelfHealInterrupt("aborted")
+                        if check_deadline is not None and check_deadline():
+                            raise _PollSelfHealInterrupt("timeout")
+                        try:
+                            return await op(entity, topic_id)
+                        except Exception as retry_exc:
+                            if self._is_entity_cache_invalid_error(
+                                retry_exc, has_topic=bool(topic_id or prev_topic_id)
+                            ):
+                                if current_entry is not None:
+                                    self._evict_target_cache(
+                                        account,
+                                        group,
+                                        session=active_session,
+                                        expected_entry=current_entry,
+                                    )
+                                else:
+                                    self._clear_session_target(active_session, group)
+                            raise
+                    raise
 
             self_user_id = await active_session.ensure_self_user_id(client)
             self._backfill_account_identity(
@@ -3650,7 +4547,11 @@ class MessageEngine:
                 min_id = int(after_message_id)
             else:
                 # 严格保持旧逻辑：after_message_id=None 时仅关注开始等待之后的新消息
-                latest = await self._fetch_recent_messages(client, entity, min_id=0, limit=1)
+                latest = await _wait_with_self_heal(
+                    lambda cur_e, _cur_t: self._fetch_recent_messages(
+                        client, cur_e, min_id=0, limit=1
+                    )
+                )
                 min_id = getattr(latest[0], "id", 0) if latest else 0
 
             exclude_set = {int(mid) for mid in (exclude_message_ids or set()) if mid is not None}
@@ -3923,29 +4824,25 @@ class MessageEngine:
                 used_topic_filter = False
                 if is_non_general_topic:
                     diag.topic_polls += 1
-                    fetched_main, topic_scan_cursor, used_topic_filter, aborted_mid = (
-                        await self._poll_paginated_messages(
+                fetched_main, topic_scan_cursor, used_topic_filter, aborted_mid = (
+                    await _wait_with_self_heal(
+                        lambda cur_e, cur_t: self._poll_paginated_messages(
                             client,
-                            entity,
+                            cur_e,
                             cursor=topic_scan_cursor,
-                            reply_to=int(topic_id),
+                            reply_to=(
+                                int(cur_t) if (cur_t is not None and int(cur_t) > 1) else None
+                            ),
                             stop_event=stop_event,
                             page_limit=self.POLL_PAGE_LIMIT,
                             max_pages=self.POLL_MAX_PAGES,
-                        )
+                        ),
+                        check_deadline=lambda: loop.time() >= deadline,
                     )
-                else:
-                    fetched_main, topic_scan_cursor, _, aborted_mid = (
-                        await self._poll_paginated_messages(
-                            client,
-                            entity,
-                            cursor=topic_scan_cursor,
-                            reply_to=None,
-                            stop_event=stop_event,
-                            page_limit=self.POLL_PAGE_LIMIT,
-                            max_pages=self.POLL_MAX_PAGES,
-                        )
-                    )
+                )
+                is_non_general_topic = topic_id is not None and int(topic_id) > 1
+                if not is_non_general_topic:
+                    used_topic_filter = False
                 if aborted_mid:
                     return InteractiveResult(
                         success=False,
@@ -3963,9 +4860,13 @@ class MessageEngine:
                 wait_recheck_targets = sorted(pinned_recheck_ids | set(recheck_ids.keys()))
                 if wait_recheck_targets:
                     diag.recheck_polls += 1
-                    rechecked_wait = await self._fetch_messages_by_ids(
-                        client, entity, wait_recheck_targets
+                    rechecked_wait = await _wait_with_self_heal(
+                        lambda cur_e, _cur_t: self._fetch_messages_by_ids(
+                            client, cur_e, wait_recheck_targets
+                        ),
+                        check_deadline=lambda: loop.time() >= deadline,
                     )
+                    is_non_general_topic = topic_id is not None and int(topic_id) > 1
                     for msg in rechecked_wait:
                         mid = getattr(msg, "id", None)
                         if not isinstance(mid, int) or isinstance(mid, bool):
@@ -4015,14 +4916,17 @@ class MessageEngine:
                     diag.global_fallback_polls += 1
                     unmatched_topic_polls = 0
                     fetched_global, global_scan_cursor, _, aborted_mid = (
-                        await self._poll_paginated_messages(
-                            client,
-                            entity,
-                            cursor=global_scan_cursor,
-                            reply_to=None,
-                            stop_event=stop_event,
-                            page_limit=self.POLL_PAGE_LIMIT,
-                            max_pages=self.POLL_MAX_PAGES,
+                        await _wait_with_self_heal(
+                            lambda cur_e, _cur_t: self._poll_paginated_messages(
+                                client,
+                                cur_e,
+                                cursor=global_scan_cursor,
+                                reply_to=None,
+                                stop_event=stop_event,
+                                page_limit=self.POLL_PAGE_LIMIT,
+                                max_pages=self.POLL_MAX_PAGES,
+                            ),
+                            check_deadline=lambda: loop.time() >= deadline,
                         )
                     )
                     if aborted_mid:
@@ -4231,6 +5135,27 @@ class MessageEngine:
                 )
         except asyncio.CancelledError:
             raise
+        except _PollSelfHealInterrupt as intr:
+            if intr.reason == "aborted":
+                return InteractiveResult(
+                    success=False,
+                    status="timeout",
+                    error="等待观察被中止",
+                    execution_time_ms=(time_module.time() - start) * 1000,
+                )
+            if on_timeout == "fail":
+                return InteractiveResult(
+                    success=False,
+                    status="timeout",
+                    error=f"等待观察超时（>{duration_seconds}s）未等到预期 Bot 消息",
+                    execution_time_ms=(time_module.time() - start) * 1000,
+                )
+            return InteractiveResult(
+                success=True,
+                status="timeout",
+                error=None,
+                execution_time_ms=(time_module.time() - start) * 1000,
+            )
         except Exception as exc:
             # CR-C04：观察轮询异常转为规范失败结果，避免绕过状态收口与失败清理
             logger.error(f"wait_for_bot_message polling error: {exc}")
@@ -4238,6 +5163,7 @@ class MessageEngine:
                 success=False,
                 status="failure",
                 error=f"观察轮询通信异常: {exc}",
+                flood_wait_seconds=float(exc.seconds) if isinstance(exc, FloodWaitError) else 0.0,
                 execution_time_ms=(time_module.time() - start) * 1000,
             )
         finally:
@@ -4355,7 +5281,13 @@ class MessageEngine:
         target_set = set(target_ids)
         try:
             res = await client.get_messages(entity, ids=target_ids)
+        except asyncio.CancelledError:
+            raise
+        except _PROTECTED_TELETHON_ERRORS:
+            raise
         except Exception as exc:
+            if MessageEngine._is_entity_cache_invalid_error(exc, has_topic=True):
+                raise
             logger.debug(f"_fetch_messages_by_ids skipped: {exc}")
             return []
         if res is None:
@@ -4463,6 +5395,7 @@ class MessageEngine:
     ) -> SendResult:
         last_error = None
         owns_client = session is None
+        cache_self_healed = False
 
         async def _check_pre_send_abort() -> Optional[str]:
             if stop_event is not None and stop_event.is_set():
@@ -4484,7 +5417,7 @@ class MessageEngine:
             client = None
             try:
                 if session is not None:
-                    client = await session.ensure_client()
+                    client = await self._ensure_session_client_for_account(session, account)
                 else:
                     client = await telethon_manager.get_client(account.session_data)
 
@@ -4495,14 +5428,29 @@ class MessageEngine:
                         execution_time_ms=(time_module.time() - start) * 1000,
                     )
 
-                cached = session.resolved_targets.get(group.id) if session is not None else None
-                if cached is not None:
-                    entity, topic_id = cached
-                else:
-                    entity = await self._resolve_entity(client, group)
-                    topic_id = await self._resolve_topic_id(client, group, entity)
-                    if session is not None and group.id is not None:
-                        session.resolved_targets[group.id] = (entity, topic_id)
+                try:
+                    entity, topic_id, from_process_cache, cached_entry = (
+                        await self._resolve_target_for_session(
+                            client,
+                            account,
+                            group,
+                            session=session,
+                            allow_process_cache=True,
+                        )
+                    )
+                except Exception as initial_resolve_exc:
+                    if self._is_deterministic_target_resolve_error(
+                        initial_resolve_exc, has_topic=True
+                    ):
+                        logger.error(
+                            f"Telethon deterministic target resolve failed: {initial_resolve_exc}"
+                        )
+                        return SendResult(
+                            success=False,
+                            error=str(initial_resolve_exc),
+                            execution_time_ms=(time_module.time() - start) * 1000,
+                        )
+                    raise
 
                 # CR-C01：完成所有连接与实体/主题解析后、真正发信前最后一次硬校验（含重试）
                 abort_err = await _check_pre_send_abort()
@@ -4514,25 +5462,113 @@ class MessageEngine:
                         aborted=True,
                     )
 
+                async def _deliver_once(
+                    target_entity: Any, target_topic_id: Optional[int]
+                ) -> Optional[int]:
+                    if target_topic_id:
+                        # 论坛主题使用 top_msg_id 约束目标线程；若主题不存在则直接失败，不降级到主群。
+                        req = functions.messages.SendMessageRequest(
+                            peer=target_entity,
+                            message=content,
+                            reply_to=types.InputReplyToMessage(
+                                reply_to_msg_id=target_topic_id,
+                                top_msg_id=target_topic_id,
+                            ),
+                        )
+                        updates = await client(req)
+                        return self._extract_sent_message_id(
+                            updates,
+                            expected_random_id=getattr(req, "random_id", None),
+                        )
+                    msg = await client.send_message(target_entity, content)
+                    return getattr(msg, "id", None)
+
                 sent_message_id = None
-                if topic_id:
-                    # 论坛主题使用 top_msg_id 约束目标线程；若主题不存在则直接失败，不降级到主群。
-                    req = functions.messages.SendMessageRequest(
-                        peer=entity,
-                        message=content,
-                        reply_to=types.InputReplyToMessage(
-                            reply_to_msg_id=topic_id,
-                            top_msg_id=topic_id,
-                        ),
-                    )
-                    updates = await client(req)
-                    sent_message_id = self._extract_sent_message_id(
-                        updates,
-                        expected_random_id=getattr(req, "random_id", None),
-                    )
-                else:
-                    msg = await client.send_message(entity, content)
-                    sent_message_id = getattr(msg, "id", None)
+                try:
+                    sent_message_id = await _deliver_once(entity, topic_id)
+                except Exception as send_exc:
+                    if (
+                        from_process_cache
+                        and not cache_self_healed
+                        and self._is_entity_cache_invalid_error(
+                            send_exc, has_topic=bool(topic_id)
+                        )
+                    ):
+                        prev_topic_id = topic_id
+                        cache_self_healed = True
+                        self._evict_target_cache(
+                            account,
+                            group,
+                            session=session,
+                            expected_entry=cached_entry,
+                        )
+                        abort_err = await _check_pre_send_abort()
+                        if abort_err:
+                            return SendResult(
+                                success=False,
+                                error=abort_err,
+                                execution_time_ms=(time_module.time() - start) * 1000,
+                                aborted=True,
+                            )
+                        new_entry: Optional[_CachedTargetEntity] = None
+                        try:
+                            entity, topic_id, _, new_entry = (
+                                await self._resolve_target_for_session(
+                                    client,
+                                    account,
+                                    group,
+                                    session=session,
+                                    allow_process_cache=False,
+                                )
+                            )
+                        except Exception as resolve_exc:
+                            if self._is_deterministic_target_resolve_error(
+                                resolve_exc, has_topic=True
+                            ):
+                                logger.error(
+                                    f"Telethon entity cache self-heal re-resolve failed: {resolve_exc}"
+                                )
+                                return SendResult(
+                                    success=False,
+                                    error=str(resolve_exc),
+                                    execution_time_ms=(time_module.time() - start) * 1000,
+                                )
+                            raise
+
+                        abort_err = await _check_pre_send_abort()
+                        if abort_err:
+                            return SendResult(
+                                success=False,
+                                error=abort_err,
+                                execution_time_ms=(time_module.time() - start) * 1000,
+                                aborted=True,
+                            )
+                        try:
+                            sent_message_id = await _deliver_once(entity, topic_id)
+                        except Exception as retry_exc:
+                            if self._is_entity_cache_invalid_error(
+                                retry_exc, has_topic=bool(topic_id or prev_topic_id)
+                            ):
+                                if new_entry is not None:
+                                    self._evict_target_cache(
+                                        account,
+                                        group,
+                                        session=session,
+                                        expected_entry=new_entry,
+                                    )
+                                else:
+                                    self._clear_session_target(session, group)
+                                logger.error(
+                                    f"Telethon entity cache self-heal retry failed: {retry_exc}"
+                                )
+                                return SendResult(
+                                    success=False,
+                                    error=str(retry_exc),
+                                    execution_time_ms=(time_module.time() - start) * 1000,
+                                )
+                            raise
+                    else:
+                        raise
 
                 if owns_client:
                     # CR-CODE-03：已确认发送成功后的连接清理异常绝不得回退进入重试循环触发重复发送
@@ -4549,6 +5585,14 @@ class MessageEngine:
                 return SendResult(
                     success=True,
                     message_id=sent_message_id,
+                    execution_time_ms=(time_module.time() - start) * 1000,
+                )
+
+            except _SessionAccountMismatchError as e:
+                logger.error(f"Telethon send session account mismatch: {e}")
+                return SendResult(
+                    success=False,
+                    error=str(e),
                     execution_time_ms=(time_module.time() - start) * 1000,
                 )
 
@@ -4636,6 +5680,8 @@ class MessageEngine:
         if group.chat_id:
             try:
                 return await client.get_entity(group.chat_id)
+            except (asyncio.CancelledError, *_PROTECTED_TELETHON_ERRORS):
+                raise
             except Exception:
                 pass
         if group.username:
@@ -4709,17 +5755,25 @@ class MessageEngine:
         """校验目标群是否能被当前发送通道解析，真正发信能力以测试发送结果为准。"""
         if account.account_type == AccountType.USER:
             if not account.session_data:
+                self._evict_target_cache(account, group)
                 return False, "账号未登录或缺少会话信息"
             client = await telethon_manager.get_client(account.session_data)
             if not client:
+                self._evict_target_cache(account, group)
                 return False, "账号未登录或登录态已失效"
             try:
                 entity = await self._resolve_entity(client, group)
                 topic_id = await self._resolve_topic_id(client, group, entity)
+                cacheable_peer = self._extract_cacheable_input_peer(entity)
+                if cacheable_peer is not None:
+                    self._set_cached_target_entity(account, group, cacheable_peer, topic_id)
+                else:
+                    self._evict_target_cache(account, group)
                 if topic_id:
                     return True, f"目标主题可解析，topic_id={topic_id}，可继续测试发送"
                 return True, "目标群可解析，可进一步使用测试发送确认发言权限"
             except Exception as exc:
+                self._evict_target_cache(account, group)
                 logger.error(f"Validate group target failed: group={group.id}, error={exc}")
                 return False, str(exc)
             finally:
@@ -4728,6 +5782,7 @@ class MessageEngine:
                 except Exception:
                     pass
 
+        self._evict_target_cache(account, group)
         return False, f"Unsupported account type: {account.account_type}"
 
     async def send_direct(

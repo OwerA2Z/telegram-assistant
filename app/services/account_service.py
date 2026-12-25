@@ -725,6 +725,10 @@ class AccountService:
                 await db.rollback()
                 raise
 
+        from app.services.message_engine import message_engine
+
+        message_engine.invalidate_entity_cache(account_id=account_id)
+
         out = dict(result)
         out["_affected_task_ids"] = affected_ids
         return out
@@ -823,5 +827,9 @@ class AccountService:
             except Exception:
                 await db.rollback()
                 raise
+
+        from app.services.message_engine import message_engine
+
+        message_engine.invalidate_entity_cache(account_id=account_id)
 
         return {"success": True, "message": "Logged out", "_affected_task_ids": affected_ids}

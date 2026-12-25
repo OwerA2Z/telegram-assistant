@@ -214,7 +214,9 @@ async def update_group(
     )
     if not group:
         return error_response("Group not found")
-    fresh_group = await GroupService.get_by_id(db, group.id, current_user.id)
+    await db.commit()
+    message_engine.invalidate_entity_cache(group_id=group_id)
+    fresh_group = await GroupService.get_by_id(db, group_id, current_user.id)
     return success_response(GroupOut.model_validate(fresh_group or group).model_dump())
 
 
@@ -242,6 +244,7 @@ async def delete_group(
         if not deleted:
             return error_response("Group not found")
         await db.commit()
+        message_engine.invalidate_entity_cache(group_id=group_id)
     for rid in affected_capture_rule_ids:
         await remove_capture_rule_job(rid)
     return success_response(message="Group deleted")

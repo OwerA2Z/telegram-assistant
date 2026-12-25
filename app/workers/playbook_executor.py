@@ -4306,6 +4306,33 @@ class PlaybookExecutor:
                                     return {"status": "cancelled", "error": "前置唤醒等待被取消"}
                                 abort_event.set()
                                 return {"status": "lock_lost", "error": "前置唤醒等待期间锁已丢失"}
+                            if pre_watch.status == "failure":
+                                last_error = (
+                                    pre_watch.error
+                                    or f"步骤 {step_id}: 前置唤醒等待期间观察失败，已停止后续发送"
+                                )
+                                async with db_factory() as db:
+                                    db.add(
+                                        PlaybookRunStep(
+                                            run_id=run_id,
+                                            step_index=step_index,
+                                            step_id=db_step_id,
+                                            step_type="send_command",
+                                            phase=phase,
+                                            role_name=db_role_name,
+                                            account_id=account_id,
+                                            rendered_command=rendered_pre_cmd,
+                                            status=PlaybookStepStatus.FAILED,
+                                            error_message=last_error,
+                                            duration_ms=pre_watch.execution_time_ms
+                                            or (time.time() - attempt_start_ts) * 1000,
+                                            started_at=self._now_wall(),
+                                            completed_at=self._now_wall(),
+                                        )
+                                    )
+                                    await db.commit()
+                                member_finished = True
+                                break
                             if (
                                 isinstance(pre_watch.max_seen_msg_id, int)
                                 and pre_watch.max_seen_msg_id > 0
@@ -5120,6 +5147,31 @@ class PlaybookExecutor:
                             return {"status": "cancelled", "error": "占用重试等待被取消"}
                         abort_event.set()
                         return {"status": "lock_lost", "error": "占用重试等待期间互斥锁或租约已失效"}
+                    if retry_watch.status == "failure":
+                        last_error = (
+                            retry_watch.error
+                            or f"步骤 {step_id}: 占用重试等待期间观察失败，已停止后续重试"
+                        )
+                        async with db_factory() as db:
+                            db.add(
+                                PlaybookRunStep(
+                                    run_id=run_id,
+                                    step_index=step_index,
+                                    step_id=db_step_id,
+                                    step_type="send_command",
+                                    phase=phase,
+                                    role_name=db_role_name,
+                                    account_id=account_id,
+                                    status=PlaybookStepStatus.FAILED,
+                                    error_message=last_error,
+                                    duration_ms=retry_watch.execution_time_ms or 0.0,
+                                    started_at=self._now_wall(),
+                                    completed_at=self._now_wall(),
+                                )
+                            )
+                            await db.commit()
+                        member_finished = True
+                        break
                     if (
                         isinstance(retry_watch.max_seen_msg_id, int)
                         and retry_watch.max_seen_msg_id > 0
