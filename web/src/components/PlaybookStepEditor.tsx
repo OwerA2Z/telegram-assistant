@@ -3,17 +3,22 @@ import {
   Button,
   Card,
   Collapse,
+  Dropdown,
   Input,
   InputNumber,
   Select,
   Space,
   Switch,
   Tag,
+  Tooltip,
   Typography,
 } from "antd";
+import type { MenuProps } from "antd";
 import {
   ArrowDownOutlined,
   ArrowUpOutlined,
+  CodeOutlined,
+  CopyOutlined,
   DeleteOutlined,
   PlusOutlined,
 } from "@ant-design/icons";
@@ -23,88 +28,13 @@ import type {
   PlaybookStep,
   StepCondition,
 } from "../api/playbooks";
+import {
+  checkStepsLossless,
+  collectStepVarHints,
+  makeUniqueStepId,
+} from "../utils/playbookCreateHelpers";
 
-const KNOWN_STEP_KEYS = new Set([
-  "id",
-  "type",
-  "when",
-  "on_error",
-  "target_role",
-  "target_roles",
-  "target_scope",
-  "target_group",
-  "execution_mode",
-  "pre_send_command",
-  "pre_send_delay_seconds",
-  "command",
-  "delay_between_members",
-  "wait_reply",
-  "min_success",
-  "require_all_targets",
-  "save_success_accounts_to",
-  "append_success_accounts_to",
-  "start_window_name",
-  "start_window_seconds",
-  "start_window_when",
-  "deadline_window",
-  "batch_timeout_seconds",
-  "on_deadline_exceeded",
-  "mode",
-  "duration_seconds",
-  "observer_role",
-  "poll_interval_seconds",
-  "keywords",
-  "cursor_mode",
-  "ignore_replies_to_others",
-  "ownership_match",
-  "early_exit_require_ownership",
-  "match_contains",
-  "extract_vars",
-  "required_vars",
-  "failure_keywords",
-  "early_exit_keywords",
-  "early_exit_exclude_keywords",
-  "early_exit_var",
-  "on_timeout",
-  "source_var",
-  "target_var",
-  "rules",
-  "default_value",
-  "on_unmatched",
-  "max_iterations",
-  "iterations_var",
-  "index_var",
-  "start_index",
-  "reset_vars",
-  "reset_windows",
-  "break_when",
-  "steps",
-]);
-
-const KNOWN_WAIT_REPLY_KEYS = new Set([
-  "timeout_seconds",
-  "poll_interval_seconds",
-  "extract_vars",
-  "required_vars",
-  "success_keywords",
-  "failure_keywords",
-  "human_verify_keywords",
-  "match_contains",
-  "reply_match_mode",
-  "ownership_match",
-  "allow_broadcast_keywords",
-  "keep_reply_for_wait",
-  "retry_keywords",
-  "retry_delay_regex",
-  "retry_delay_unit",
-  "retry_delay_buffer_seconds",
-  "retry_default_delay_seconds",
-  "retry_max_delay_seconds",
-  "max_retry_attempts",
-  "quota_exhausted_keywords",
-  "quota_exhausted_regex",
-  "quota_exhausted_scope",
-]);
+export { checkStepsLossless };
 
 const CONDITION_OP_OPTIONS: { label: string; value: ConditionOp }[] = [
   { label: "存在 (exists)", value: "exists" },
@@ -135,91 +65,6 @@ const STEP_TYPE_LABEL: Record<string, string> = {
   map_var: "变量映射",
   loop: "步骤循环",
 };
-
-function checkConditionLossless(
-  cond: unknown,
-  depth = 0
-): { ok: boolean; reason?: string } {
-  if (cond === null || cond === undefined) return { ok: true };
-  if (typeof cond !== "object" || Array.isArray(cond)) {
-    return { ok: false, reason: "条件必须为对象" };
-  }
-  if (depth > 2) {
-    return { ok: false, reason: "条件嵌套深度超过 2 层，需在高级 JSON 模式编辑" };
-  }
-  const obj = cond as Record<string, unknown>;
-  for (const k of Object.keys(obj)) {
-    if (!["var", "op", "value", "all", "any"].includes(k)) {
-      return { ok: false, reason: `条件包含未知字段 '${k}'` };
-    }
-  }
-  if (Array.isArray(obj.all)) {
-    for (const sub of obj.all) {
-      const r = checkConditionLossless(sub, depth + 1);
-      if (!r.ok) return r;
-    }
-  }
-  if (Array.isArray(obj.any)) {
-    for (const sub of obj.any) {
-      const r = checkConditionLossless(sub, depth + 1);
-      if (!r.ok) return r;
-    }
-  }
-  return { ok: true };
-}
-
-export function checkStepsLossless(
-  steps: unknown,
-  depth = 0
-): { ok: boolean; reason?: string } {
-  if (!Array.isArray(steps)) {
-    return { ok: false, reason: "步骤配置必须为 JSON 数组" };
-  }
-  if (depth > 3) {
-    return { ok: false, reason: "步骤循环嵌套深度超过 3 层，已锁定高级 JSON 模式" };
-  }
-  for (const raw of steps) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      return { ok: false, reason: "存在非对象类型的步骤项" };
-    }
-    const step = raw as Record<string, unknown>;
-    const sid = String(step.id ?? "unknown");
-    const stype = String(step.type ?? "");
-    if (!["send_command", "wait", "map_var", "loop"].includes(stype)) {
-      return {
-        ok: false,
-        reason: `步骤 '${sid}' 包含未支持的步骤类型 '${stype}'`,
-      };
-    }
-    for (const k of Object.keys(step)) {
-      if (!KNOWN_STEP_KEYS.has(k)) {
-        return {
-          ok: false,
-          reason: `步骤 '${sid}' 包含高级扩展字段 '${k}'，已锁定高级 JSON 模式防覆写`,
-        };
-      }
-    }
-    if (step.wait_reply && typeof step.wait_reply === "object" && !Array.isArray(step.wait_reply)) {
-      for (const wk of Object.keys(step.wait_reply as Record<string, unknown>)) {
-        if (!KNOWN_WAIT_REPLY_KEYS.has(wk)) {
-          return {
-            ok: false,
-            reason: `步骤 '${sid}' wait_reply 包含高级扩展字段 '${wk}'`,
-          };
-        }
-      }
-    }
-    for (const cf of ["when", "start_window_when", "break_when"] as const) {
-      const cr = checkConditionLossless(step[cf], 0);
-      if (!cr.ok) return { ok: false, reason: `步骤 '${sid}' ${cf}: ${cr.reason}` };
-    }
-    if (stype === "loop") {
-      const lr = checkStepsLossless(step.steps ?? [], depth + 1);
-      if (!lr.ok) return lr;
-    }
-  }
-  return { ok: true };
-}
 
 function parseConditionValue(raw: string, op?: ConditionOp): unknown {
   const trimmed = raw.trim();
@@ -460,17 +305,17 @@ function KeyValueRegexEditor({
         </Button>
       </Space>
       {entries.map(([k, v], idx) => (
-        <Space key={idx} style={{ display: "flex", marginBottom: 4 }} align="center">
+        <Space key={idx} style={{ display: "flex", marginBottom: 4 }} wrap align="center">
           <Input
             size="small"
             style={{ width: 150 }}
-            placeholder="变量名，如 color"
+            placeholder="变量名，如 room_id"
             value={k}
             onChange={(e) => updatePair(idx, e.target.value, v)}
           />
           <Input
             size="small"
-            style={{ width: 380, fontFamily: "monospace" }}
+            style={{ width: 340, maxWidth: "100%", fontFamily: "monospace" }}
             placeholder="正则表达式，如 颜色[：:]\\s*(红|蓝)"
             value={v}
             onChange={(e) => updatePair(idx, k, e.target.value)}
@@ -488,11 +333,82 @@ function KeyValueRegexEditor({
   );
 }
 
-function getTargetMode(step: PlaybookStep): "target_role" | "target_roles" | "target_scope" | "target_group" {
+function getTargetMode(
+  step: PlaybookStep
+): "target_role" | "target_roles" | "target_scope" | "target_group" {
   if (step.target_roles && step.target_roles.length > 0) return "target_roles";
   if (step.target_scope === "all_roles") return "target_scope";
   if (step.target_group) return "target_group";
   return "target_role";
+}
+
+function countSendAdvancedItems(step: PlaybookStep): number {
+  let count = 0;
+  if (step.on_error && step.on_error !== "abort") count += 1;
+  if (step.when) count += 1;
+  if (getTargetMode(step) !== "target_role") count += 1;
+  if (
+    step.delay_between_members &&
+    (step.delay_between_members[0] > 0 || step.delay_between_members[1] > 0)
+  ) {
+    count += 1;
+  }
+  if (step.require_all_targets) count += 1;
+  if (step.min_success != null) count += 1;
+  if (step.pre_send_command) count += 1;
+  if (step.save_success_accounts_to) count += 1;
+  if (step.append_success_accounts_to) count += 1;
+  if (step.deadline_window) count += 1;
+  if (step.batch_timeout_seconds != null) count += 1;
+  if (step.start_window_name) count += 1;
+  return count;
+}
+
+function countWaitReplyAdvancedItems(step: PlaybookStep): number {
+  const wr = step.wait_reply;
+  if (!wr) return 0;
+  let count = 0;
+  if (wr.poll_interval_seconds != null && wr.poll_interval_seconds !== 1) count += 1;
+  if (wr.match_contains) count += 1;
+  if (wr.reply_match_mode && wr.reply_match_mode !== "any") count += 1;
+  if (wr.ownership_match) count += 1;
+  if (wr.keep_reply_for_wait) count += 1;
+  if ((wr.allow_broadcast_keywords?.length ?? 0) > 0) count += 1;
+  if ((wr.required_vars?.length ?? 0) > 0) count += 1;
+  if ((wr.human_verify_keywords?.length ?? 0) > 0) count += 1;
+  if ((wr.retry_keywords?.length ?? 0) > 0) count += 1;
+  if (
+    (wr.quota_exhausted_keywords?.length ?? 0) > 0 ||
+    Boolean(wr.quota_exhausted_regex?.trim())
+  ) {
+    count += 1;
+  }
+  return count;
+}
+
+function countWaitAdvancedItems(step: PlaybookStep): number {
+  let count = 0;
+  if (step.on_error && step.on_error !== "abort") count += 1;
+  if (step.when) count += 1;
+  if ((step.mode ?? "fixed") === "bot_keyword_or_timeout") {
+    if (step.ownership_match) count += 1;
+    if (step.match_contains) count += 1;
+    if ((step.required_vars?.length ?? 0) > 0) count += 1;
+    if ((step.failure_keywords?.length ?? 0) > 0) count += 1;
+    if (step.extract_vars && Object.keys(step.extract_vars).length > 0) count += 1;
+    if ((step.early_exit_keywords?.length ?? 0) > 0) count += 1;
+    if ((step.early_exit_exclude_keywords?.length ?? 0) > 0) count += 1;
+    if (step.early_exit_var) count += 1;
+    if (step.start_window_name) count += 1;
+  }
+  return count;
+}
+
+export interface StepRoleMeta {
+  limit?: number;
+  minCount?: number;
+  mode?: string;
+  accountCount?: number;
 }
 
 export interface PlaybookStepEditorProps {
@@ -502,6 +418,10 @@ export interface PlaybookStepEditorProps {
   isCleanup?: boolean;
   depth?: number;
   idPrefix?: string;
+  defaultSimplified?: boolean;
+  roleMetaMap?: Record<string, StepRoleMeta>;
+  availableVarHints?: string[];
+  highlightStepIndex?: number | null;
 }
 
 export function PlaybookStepEditor({
@@ -511,6 +431,10 @@ export function PlaybookStepEditor({
   isCleanup = false,
   depth = 0,
   idPrefix = "step",
+  defaultSimplified = true,
+  roleMetaMap,
+  availableVarHints,
+  highlightStepIndex = null,
 }: PlaybookStepEditorProps) {
   const roleOptions = roleNames.map((r) => ({ label: r, value: r }));
 
@@ -529,6 +453,16 @@ export function PlaybookStepEditor({
     const next = [...steps];
     const [item] = next.splice(from, 1);
     next.splice(to, 0, item);
+    onChange(next);
+  };
+
+  const duplicateStep = (idx: number) => {
+    const source = steps[idx];
+    if (!source) return;
+    const cloned = JSON.parse(JSON.stringify(source)) as PlaybookStep;
+    cloned.id = makeUniqueStepId(source.id || `${idPrefix}_${idx + 1}`, steps);
+    const next = [...steps];
+    next.splice(idx + 1, 0, cloned);
     onChange(next);
   };
 
@@ -619,14 +553,13 @@ export function PlaybookStepEditor({
 
   const renderStepSummary = (step: PlaybookStep): string => {
     if (step.type === "send_command") {
-      const target =
-        step.target_group
-          ? `名单:${step.target_group}`
-          : step.target_scope === "all_roles"
-          ? "全员(all_roles)"
-          : step.target_roles?.length
-          ? step.target_roles.join("+")
-          : step.target_role || "-";
+      const target = step.target_group
+        ? `名单:${step.target_group}`
+        : step.target_scope === "all_roles"
+        ? "全员(all_roles)"
+        : step.target_roles?.length
+        ? step.target_roles.join("+")
+        : step.target_role || "-";
       return `${target} → ${step.command || "(未填命令)"}`;
     }
     if (step.type === "wait") {
@@ -635,10 +568,165 @@ export function PlaybookStepEditor({
       return `监听 ${step.observer_role || "-"}（${cur}）`;
     }
     if (step.type === "map_var") {
-      return `${step.source_var || "?"} ⇒ ctx.${step.target_var || "?"}（${step.rules?.length ?? 0} 条规则）`;
+      return `${step.source_var || "?"} ⇒ ctx.${step.target_var || "?"}（${
+        step.rules?.length ?? 0
+      } 条规则）`;
     }
     return `最多 ${step.max_iterations ?? 1} 轮（${step.steps?.length ?? 0} 个子步骤）`;
   };
+
+  const shouldShowMultiAccountHint = (step: PlaybookStep): boolean => {
+    if (step.type !== "send_command") return false;
+    if ((step.execution_mode ?? "single") !== "single") return false;
+    if (step.target_scope === "all_roles") return true;
+    if ((step.target_roles?.length ?? 0) > 1) return true;
+    const tMode = getTargetMode(step);
+    if (tMode === "target_role" && step.target_role && roleMetaMap) {
+      const meta = roleMetaMap[step.target_role];
+      if (meta) {
+        if ((meta.limit ?? 0) > 1 || (meta.minCount ?? 0) > 1) return true;
+        if (meta.mode === "explicit" && (meta.accountCount ?? 0) > 1) return true;
+      }
+    }
+    return false;
+  };
+
+  const buildVarInsertMenu = (stepIdx: number, currentCommand: string): MenuProps => {
+    const rawVarKeys = (availableVarHints ?? [])
+      .filter((h) => !h.includes("."))
+      .map((h) => h.trim())
+      .filter(Boolean);
+    const prebuiltHints = (availableVarHints ?? [])
+      .filter((h) => h.includes("."))
+      .map((h) => h.trim())
+      .filter(Boolean);
+    const dynamicHints = collectStepVarHints(steps, stepIdx, rawVarKeys);
+    const merged = Array.from(new Set([...dynamicHints, ...prebuiltHints]));
+
+    return {
+      items: merged.map((token) => ({
+        key: token,
+        label: (
+          <Space size={6}>
+            <code style={{ fontSize: 12 }}>{`{{${token}}}`}</code>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              {token.startsWith("ctx.")
+                ? "前序提取"
+                : token.startsWith("vars.")
+                ? "静态变量"
+                : "当前账号"}
+            </Typography.Text>
+          </Space>
+        ),
+        onClick: () => {
+          const snippet = `{{${token}}}`;
+          const nextCmd = currentCommand
+            ? `${currentCommand}${currentCommand.endsWith(" ") ? "" : " "}${snippet}`
+            : snippet;
+          updateStep(stepIdx, { command: nextCmd });
+        },
+      })),
+    };
+  };
+
+  const renderStepMetaRow = (step: PlaybookStep, idx: number) => (
+    <Space style={{ width: "100%", marginBottom: 8 }} wrap align="center">
+      <Space size={4}>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          ID:
+        </Typography.Text>
+        <Input
+          size="small"
+          style={{ width: 170 }}
+          value={step.id}
+          placeholder="步骤唯一 ID"
+          onChange={(e) => updateStep(idx, { id: e.target.value })}
+        />
+      </Space>
+      <Space size={4}>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          类型:
+        </Typography.Text>
+        <Select
+          size="small"
+          style={{ width: 145 }}
+          value={step.type}
+          options={[
+            { label: "发送指令", value: "send_command" },
+            { label: "等待触发", value: "wait" },
+            { label: "变量映射", value: "map_var" },
+            ...(!isCleanup && depth < 3 ? [{ label: "步骤循环", value: "loop" }] : []),
+          ]}
+          onChange={(newType) => {
+            if (newType === "send_command") {
+              replaceStep(idx, {
+                id: step.id,
+                type: "send_command",
+                when: step.when,
+                on_error: step.on_error ?? "abort",
+                target_role: roleNames[0] || "leader",
+                execution_mode: "single",
+                command: "",
+              });
+            } else if (newType === "wait") {
+              replaceStep(idx, {
+                id: step.id,
+                type: "wait",
+                when: step.when,
+                on_error: step.on_error ?? "abort",
+                mode: "bot_keyword_or_timeout",
+                observer_role: roleNames[0] || "leader",
+                duration_seconds: 60,
+                poll_interval_seconds: 1,
+                cursor_mode: "continue",
+                ignore_replies_to_others: true,
+                keywords: [],
+                on_timeout: "fail",
+              });
+            } else if (newType === "map_var") {
+              replaceStep(idx, {
+                id: step.id,
+                type: "map_var",
+                when: step.when,
+                on_error: step.on_error ?? "abort",
+                source_var: "ctx.",
+                target_var: "action_cmd",
+                rules: [{ match_type: "contains", patterns: [""], value: "" }],
+                default_value: "",
+                on_unmatched: "use_default",
+              });
+            } else {
+              replaceStep(idx, {
+                id: step.id,
+                type: "loop",
+                when: step.when,
+                on_error: step.on_error ?? "abort",
+                max_iterations: 2,
+                index_var: "round",
+                start_index: 1,
+                steps: [],
+              });
+            }
+          }}
+        />
+      </Space>
+      <Space size={4}>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          失败策略:
+        </Typography.Text>
+        <Select
+          size="small"
+          style={{ width: 120 }}
+          value={step.on_error ?? "abort"}
+          options={[
+            { label: "abort 中止", value: "abort" },
+            { label: "continue 继续", value: "continue" },
+          ]}
+          onChange={(val) => updateStep(idx, { on_error: val })}
+        />
+      </Space>
+    </Space>
+  );
 
   return (
     <div>
@@ -663,21 +751,35 @@ export function PlaybookStepEditor({
         <Alert
           type="info"
           showIcon
-          message={isCleanup ? "暂无失败清理步骤（失败时不做额外清理）" : "暂无步骤，点击上方按钮添加"}
+          message={
+            isCleanup
+              ? "暂无失败清理步骤（失败时不做额外清理）"
+              : "暂无步骤，点击上方按钮添加"
+          }
           style={{ marginBottom: 8 }}
         />
       )}
 
       {steps.map((step, idx) => {
         const targetMode = getTargetMode(step);
+        const isHighlighted = depth === 0 && highlightStepIndex === idx;
+        const sendAdvCount = step.type === "send_command" ? countSendAdvancedItems(step) : 0;
+        const wrAdvCount = step.type === "send_command" ? countWaitReplyAdvancedItems(step) : 0;
+        const waitAdvCount = step.type === "wait" ? countWaitAdvancedItems(step) : 0;
+        const showMultiHint = shouldShowMultiAccountHint(step);
+
         return (
           <Card
-            key={`${depth}-${idx}-${step.id}`}
+            key={`${depth}-${idx}`}
             size="small"
             style={{
               marginBottom: 10,
+              borderColor: isHighlighted ? "#ff4d4f" : undefined,
+              boxShadow: isHighlighted ? "0 0 0 2px rgba(255, 77, 79, 0.16)" : undefined,
               borderLeft: `3px solid ${
-                step.type === "loop"
+                isHighlighted
+                  ? "#ff4d4f"
+                  : step.type === "loop"
                   ? "#2f54eb"
                   : step.type === "map_var"
                   ? "#722ed1"
@@ -691,7 +793,9 @@ export function PlaybookStepEditor({
                 <Tag color={STEP_TYPE_COLOR[step.type] ?? "default"}>
                   {STEP_TYPE_LABEL[step.type] ?? step.type}
                 </Tag>
-                <strong>#{idx + 1} {step.id || "(未命名)"}</strong>
+                <strong>
+                  #{idx + 1} {step.id || "(未命名)"}
+                </strong>
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                   {renderStepSummary(step)}
                 </Typography.Text>
@@ -699,6 +803,14 @@ export function PlaybookStepEditor({
             }
             extra={
               <Space size={4}>
+                <Tooltip title="复制此步骤">
+                  <Button
+                    size="small"
+                    icon={<CopyOutlined />}
+                    aria-label="复制步骤"
+                    onClick={() => duplicateStep(idx)}
+                  />
+                </Tooltip>
                 {idx > 0 && (
                   <Button
                     size="small"
@@ -713,195 +825,93 @@ export function PlaybookStepEditor({
                     onClick={() => moveStep(idx, idx + 1)}
                   />
                 )}
-                <Button
-                  size="small"
-                  danger
-                  type="text"
-                  onClick={() => removeStep(idx)}
-                >
+                <Button size="small" danger type="text" onClick={() => removeStep(idx)}>
                   删除
                 </Button>
               </Space>
             }
           >
-            {/* 基础行：ID、类型、失败策略 */}
-            <Space style={{ width: "100%", marginBottom: 8 }} wrap align="center">
-              <Space size={4}>
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>ID:</Typography.Text>
-                <Input
-                  size="small"
-                  style={{ width: 170 }}
-                  value={step.id}
-                  placeholder="步骤唯一 ID"
-                  onChange={(e) => updateStep(idx, { id: e.target.value })}
+            {/* 非 send_command / wait 或非精简模式时，顶部直接展示元信息与条件 */}
+            {(!defaultSimplified ||
+              (step.type !== "send_command" && step.type !== "wait")) && (
+              <>
+                {renderStepMetaRow(step, idx)}
+                <ConditionEditor
+                  label="执行条件 (when)"
+                  value={step.when}
+                  onChange={(nextWhen) => updateStep(idx, { when: nextWhen })}
                 />
-              </Space>
-              <Space size={4}>
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>类型:</Typography.Text>
-                <Select
-                  size="small"
-                  style={{ width: 145 }}
-                  value={step.type}
-                  options={[
-                    { label: "发送指令", value: "send_command" },
-                    { label: "等待触发", value: "wait" },
-                    { label: "变量映射", value: "map_var" },
-                    ...(!isCleanup && depth < 3 ? [{ label: "步骤循环", value: "loop" }] : []),
-                  ]}
-                  onChange={(newType) => {
-                    if (newType === "send_command") {
-                      replaceStep(idx, {
-                        id: step.id,
-                        type: "send_command",
-                        when: step.when,
-                        on_error: step.on_error ?? "abort",
-                        target_role: roleNames[0] || "leader",
-                        execution_mode: "single",
-                        command: "",
-                      });
-                    } else if (newType === "wait") {
-                      replaceStep(idx, {
-                        id: step.id,
-                        type: "wait",
-                        when: step.when,
-                        on_error: step.on_error ?? "abort",
-                        mode: "bot_keyword_or_timeout",
-                        observer_role: roleNames[0] || "leader",
-                        duration_seconds: 60,
-                        poll_interval_seconds: 1,
-                        cursor_mode: "continue",
-                        ignore_replies_to_others: true,
-                        keywords: [],
-                        on_timeout: "fail",
-                      });
-                    } else if (newType === "map_var") {
-                      replaceStep(idx, {
-                        id: step.id,
-                        type: "map_var",
-                        when: step.when,
-                        on_error: step.on_error ?? "abort",
-                        source_var: "ctx.",
-                        target_var: "action_cmd",
-                        rules: [{ match_type: "contains", patterns: [""], value: "" }],
-                        default_value: "",
-                        on_unmatched: "use_default",
-                      });
-                    } else {
-                      replaceStep(idx, {
-                        id: step.id,
-                        type: "loop",
-                        when: step.when,
-                        on_error: step.on_error ?? "abort",
-                        max_iterations: 2,
-                        index_var: "round",
-                        start_index: 1,
-                        steps: [],
-                      });
-                    }
-                  }}
-                />
-              </Space>
-              <Space size={4}>
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>失败策略:</Typography.Text>
-                <Select
-                  size="small"
-                  style={{ width: 120 }}
-                  value={step.on_error ?? "abort"}
-                  options={[
-                    { label: "abort 中止", value: "abort" },
-                    { label: "continue 继续", value: "continue" },
-                  ]}
-                  onChange={(val) => updateStep(idx, { on_error: val })}
-                />
-              </Space>
-            </Space>
-
-            {/* 通用执行条件 when */}
-            <ConditionEditor
-              label="执行条件 (when)"
-              value={step.when}
-              onChange={(nextWhen) => updateStep(idx, { when: nextWhen })}
-            />
+              </>
+            )}
 
             {/* ==================== send_command ==================== */}
             {step.type === "send_command" && (
               <div>
+                {/* 主区核心字段：目标角色、执行方式、发送命令（带变量快捷插入）、是否等待回复 */}
                 <Space style={{ width: "100%", marginBottom: 8 }} wrap align="center">
-                  <Space size={4}>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>目标模式:</Typography.Text>
-                    <Select
-                      size="small"
-                      style={{ width: 155 }}
-                      value={targetMode}
-                      options={[
-                        { label: "指定单角色", value: "target_role" },
-                        { label: "有序多角色", value: "target_roles" },
-                        { label: "全部角色 (all_roles)", value: "target_scope" },
-                        { label: "动态名单 (target_group)", value: "target_group" },
-                      ]}
-                      onChange={(modeVal) => {
-                        const cleared: Partial<PlaybookStep> = {
-                          target_role: undefined,
-                          target_roles: undefined,
-                          target_scope: undefined,
-                          target_group: undefined,
-                        };
-                        if (modeVal === "target_role") {
-                          cleared.target_role = roleNames[0] || "leader";
-                        } else if (modeVal === "target_roles") {
-                          cleared.target_roles = roleNames.slice(0, 2);
-                        } else if (modeVal === "target_scope") {
-                          cleared.target_scope = "all_roles";
-                        } else {
-                          cleared.target_group = "active_players";
-                        }
-                        updateStep(idx, cleared);
-                      }}
-                    />
-                  </Space>
-
                   {targetMode === "target_role" && (
-                    <Select
-                      size="small"
-                      showSearch
-                      style={{ width: 145 }}
-                      placeholder="选择或输入角色"
-                      value={step.target_role ?? undefined}
-                      options={
-                        step.target_role && !roleNames.includes(step.target_role)
-                          ? [{ label: step.target_role, value: step.target_role }, ...roleOptions]
-                          : roleOptions
-                      }
-                      onChange={(val) => updateStep(idx, { target_role: val })}
-                    />
+                    <Space size={4}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        目标角色:
+                      </Typography.Text>
+                      <Select
+                        size="small"
+                        showSearch
+                        style={{ width: 140 }}
+                        placeholder="选择角色"
+                        value={step.target_role ?? undefined}
+                        options={
+                          step.target_role && !roleNames.includes(step.target_role)
+                            ? [
+                                {
+                                  label: `${step.target_role}（未定义）`,
+                                  value: step.target_role,
+                                },
+                                ...roleOptions,
+                              ]
+                            : roleOptions
+                        }
+                        onChange={(val) => updateStep(idx, { target_role: val })}
+                      />
+                    </Space>
                   )}
                   {targetMode === "target_roles" && (
-                    <Select
-                      size="small"
-                      mode="tags"
-                      style={{ minWidth: 200 }}
-                      placeholder="按顺序选择多个角色"
-                      value={step.target_roles ?? []}
-                      options={roleOptions}
-                      onChange={(val) => updateStep(idx, { target_roles: val })}
-                    />
+                    <Space size={4}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        多角色:
+                      </Typography.Text>
+                      <Select
+                        size="small"
+                        mode="tags"
+                        style={{ minWidth: 180 }}
+                        placeholder="按顺序选择多个角色"
+                        value={step.target_roles ?? []}
+                        options={roleOptions}
+                        onChange={(val) => updateStep(idx, { target_roles: val })}
+                      />
+                    </Space>
                   )}
                   {targetMode === "target_scope" && (
-                    <Tag color="blue">按声明顺序合并全部角色账号</Tag>
+                    <Tag color="blue">全员角色 (all_roles)</Tag>
                   )}
                   {targetMode === "target_group" && (
-                    <Input
-                      size="small"
-                      style={{ width: 160 }}
-                      placeholder="动态名单名，如 crew_all"
-                      value={step.target_group ?? ""}
-                      onChange={(e) => updateStep(idx, { target_group: e.target.value })}
-                    />
+                    <Space size={4}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        动态名单:
+                      </Typography.Text>
+                      <Input
+                        size="small"
+                        style={{ width: 150 }}
+                        placeholder="如 crew_all"
+                        value={step.target_group ?? ""}
+                        onChange={(e) => updateStep(idx, { target_group: e.target.value })}
+                      />
+                    </Space>
                   )}
 
                   <Select
                     size="small"
-                    style={{ width: 130 }}
+                    style={{ width: 155 }}
                     value={step.execution_mode ?? "single"}
                     options={[
                       { label: "single（单号）", value: "single" },
@@ -909,78 +919,31 @@ export function PlaybookStepEditor({
                     ]}
                     onChange={(val) => updateStep(idx, { execution_mode: val })}
                   />
-                  <Input
-                    size="small"
-                    style={{ width: 280 }}
-                    placeholder="发送命令，支持 {{ctx.*}} / {{vars.*}} / {{account.*}}"
-                    value={step.command ?? ""}
-                    onChange={(e) => updateStep(idx, { command: e.target.value })}
-                  />
-                </Space>
 
-                <Space style={{ marginBottom: 8 }} wrap align="center">
-                  <Space size={4}>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>错峰最小/最大(s):</Typography.Text>
-                    <InputNumber
+                  <Space.Compact size="small">
+                    <Input
                       size="small"
-                      min={0}
-                      step={0.5}
-                      style={{ width: 70 }}
-                      value={step.delay_between_members?.[0] ?? 0}
-                      onChange={(v) => {
-                        const lo = Number(v ?? 0);
-                        const hi = Math.max(lo, step.delay_between_members?.[1] ?? lo);
-                        updateStep(idx, {
-                          delay_between_members: hi > 0 || lo > 0 ? [lo, hi] : null,
-                        });
-                      }}
+                      style={{ width: 250 }}
+                      placeholder="发送命令，支持 {{ctx.*}} / {{vars.*}}"
+                      value={step.command ?? ""}
+                      onChange={(e) => updateStep(idx, { command: e.target.value })}
                     />
-                    <span>~</span>
-                    <InputNumber
-                      size="small"
-                      min={0}
-                      step={0.5}
-                      style={{ width: 70 }}
-                      value={step.delay_between_members?.[1] ?? 0}
-                      onChange={(v) => {
-                        const lo = step.delay_between_members?.[0] ?? 0;
-                        const hi = Math.max(lo, Number(v ?? 0));
-                        updateStep(idx, {
-                          delay_between_members: hi > 0 || lo > 0 ? [lo, hi] : null,
-                        });
-                      }}
-                    />
-                  </Space>
+                    <Dropdown
+                      menu={buildVarInsertMenu(idx, step.command ?? "")}
+                      trigger={["click"]}
+                    >
+                      <Tooltip title="快捷插入可用模板变量">
+                        <Button size="small" icon={<CodeOutlined />}>
+                          插入变量
+                        </Button>
+                      </Tooltip>
+                    </Dropdown>
+                  </Space.Compact>
 
                   <Space size={4}>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>全员必达:</Typography.Text>
-                    <Switch
-                      size="small"
-                      checked={Boolean(step.require_all_targets)}
-                      onChange={(checked) =>
-                        updateStep(idx, {
-                          require_all_targets: checked,
-                          min_success: checked ? null : step.min_success,
-                        })
-                      }
-                    />
-                  </Space>
-
-                  {!step.require_all_targets && (
-                    <Space size={4}>
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>最少成功数:</Typography.Text>
-                      <InputNumber
-                        size="small"
-                        min={1}
-                        style={{ width: 70 }}
-                        value={step.min_success ?? undefined}
-                        onChange={(v) => updateStep(idx, { min_success: v ? Number(v) : null })}
-                      />
-                    </Space>
-                  )}
-
-                  <Space size={4}>
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>等待回复:</Typography.Text>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      等待回复:
+                    </Typography.Text>
                     <Switch
                       size="small"
                       checked={Boolean(step.wait_reply)}
@@ -1002,16 +965,720 @@ export function PlaybookStepEditor({
                   </Space>
                 </Space>
 
-                {/* 动态参与名单 & 时间窗折叠面板 */}
+                {/* 多人角色处于 single 时的轻量行内提示（绝不静默篡改存量配置） */}
+                {showMultiHint && (
+                  <Alert
+                    type="info"
+                    showIcon
+                    style={{ marginBottom: 8, padding: "4px 10px" }}
+                    message={
+                      <Space size={8} wrap align="center">
+                        <span style={{ fontSize: 12 }}>
+                          该目标可能包含多个账号，当前为单号模式（仅首个账号发送）。
+                        </span>
+                        <Button
+                          size="small"
+                          type="link"
+                          style={{ padding: 0, height: "auto", fontSize: 12 }}
+                          onClick={() => updateStep(idx, { execution_mode: "sequential" })}
+                        >
+                          一键改为依次执行 (sequential)
+                        </Button>
+                      </Space>
+                    }
+                  />
+                )}
+
+                {/* 回复捕获主卡片（核心字段直出，低频项折叠） */}
+                {step.wait_reply && (
+                  <Card
+                    size="small"
+                    type="inner"
+                    title="回复捕获与变量提取"
+                    style={{ marginBottom: 8 }}
+                  >
+                    <Space wrap style={{ marginBottom: 6 }}>
+                      <InputNumber
+                        size="small"
+                        min={1}
+                        max={300}
+                        addonBefore="超时(s)"
+                        style={{ width: 130 }}
+                        value={step.wait_reply.timeout_seconds ?? 15}
+                        onChange={(v) =>
+                          updateStep(idx, {
+                            wait_reply: {
+                              ...step.wait_reply,
+                              timeout_seconds: Number(v ?? 15),
+                            },
+                          })
+                        }
+                      />
+                      <Select
+                        size="small"
+                        mode="tags"
+                        style={{ minWidth: 190 }}
+                        placeholder="成功关键词（回车添加）"
+                        value={step.wait_reply.success_keywords ?? []}
+                        onChange={(v) =>
+                          updateStep(idx, {
+                            wait_reply: { ...step.wait_reply, success_keywords: v },
+                          })
+                        }
+                      />
+                      <Select
+                        size="small"
+                        mode="tags"
+                        style={{ minWidth: 190 }}
+                        placeholder="失败关键词（回车添加）"
+                        value={step.wait_reply.failure_keywords ?? []}
+                        onChange={(v) =>
+                          updateStep(idx, {
+                            wait_reply: { ...step.wait_reply, failure_keywords: v },
+                          })
+                        }
+                      />
+                    </Space>
+
+                    <KeyValueRegexEditor
+                      value={step.wait_reply.extract_vars}
+                      onChange={(nextVars) =>
+                        updateStep(idx, {
+                          wait_reply: { ...step.wait_reply, extract_vars: nextVars },
+                        })
+                      }
+                    />
+
+                    <Collapse
+                      size="small"
+                      defaultActiveKey={defaultSimplified ? [] : ["wr_adv"]}
+                      items={[
+                        {
+                          key: "wr_adv",
+                          label: (
+                            <Space size={6}>
+                              <span>回执高级匹配、重试与次数已满</span>
+                              {wrAdvCount > 0 && (
+                                <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                                  已配置 {wrAdvCount} 项
+                                </Tag>
+                              )}
+                            </Space>
+                          ),
+                          children: (
+                            <Space direction="vertical" style={{ width: "100%" }} size="small">
+                              <Space wrap>
+                                <InputNumber
+                                  size="small"
+                                  min={0.1}
+                                  max={30}
+                                  step={0.5}
+                                  addonBefore="轮询(s)"
+                                  style={{ width: 130 }}
+                                  value={step.wait_reply.poll_interval_seconds ?? 1}
+                                  onChange={(v) =>
+                                    updateStep(idx, {
+                                      wait_reply: {
+                                        ...step.wait_reply,
+                                        poll_interval_seconds: Number(v ?? 1),
+                                      },
+                                    })
+                                  }
+                                />
+                                <Input
+                                  size="small"
+                                  style={{ width: 220 }}
+                                  addonBefore="防串房词"
+                                  placeholder="支持 {{account.name}}"
+                                  value={step.wait_reply.match_contains ?? ""}
+                                  onChange={(e) =>
+                                    updateStep(idx, {
+                                      wait_reply: {
+                                        ...step.wait_reply,
+                                        match_contains: e.target.value || undefined,
+                                      },
+                                    })
+                                  }
+                                />
+                                <Select
+                                  size="small"
+                                  style={{ width: 210 }}
+                                  value={step.wait_reply.reply_match_mode ?? "any"}
+                                  options={[
+                                    { label: "回执: 任意 (any·旧默认)", value: "any" },
+                                    {
+                                      label: "回执: 直回或@本方 (direct_or_mention)",
+                                      value: "direct_or_mention",
+                                    },
+                                    { label: "回执: 仅直回 (direct_only)", value: "direct_only" },
+                                  ]}
+                                  onChange={(v) =>
+                                    updateStep(idx, {
+                                      wait_reply: {
+                                        ...step.wait_reply,
+                                        reply_match_mode: v as
+                                          | "any"
+                                          | "direct_only"
+                                          | "direct_or_mention",
+                                      },
+                                    })
+                                  }
+                                />
+                              </Space>
+
+                              <Space wrap>
+                                <Input
+                                  size="small"
+                                  style={{ width: 210 }}
+                                  addonBefore="归属标识"
+                                  placeholder="支持 {{vars.*}}"
+                                  value={step.wait_reply.ownership_match ?? ""}
+                                  onChange={(e) =>
+                                    updateStep(idx, {
+                                      wait_reply: {
+                                        ...step.wait_reply,
+                                        ownership_match: e.target.value.trim() || undefined,
+                                      },
+                                    })
+                                  }
+                                />
+                                <Space size={4}>
+                                  <Typography.Text style={{ fontSize: 12 }}>
+                                    保留给后续等待
+                                  </Typography.Text>
+                                  <Switch
+                                    size="small"
+                                    checked={Boolean(step.wait_reply.keep_reply_for_wait)}
+                                    onChange={(checked) =>
+                                      updateStep(idx, {
+                                        wait_reply: {
+                                          ...step.wait_reply,
+                                          keep_reply_for_wait: checked || undefined,
+                                        },
+                                      })
+                                    }
+                                  />
+                                </Space>
+                              </Space>
+
+                              <Space style={{ width: "100%" }} wrap>
+                                <Select
+                                  size="small"
+                                  mode="tags"
+                                  style={{ minWidth: 230 }}
+                                  placeholder="允许广播回执词 (allow_broadcast_keywords)"
+                                  value={step.wait_reply.allow_broadcast_keywords ?? []}
+                                  onChange={(v) =>
+                                    updateStep(idx, {
+                                      wait_reply: {
+                                        ...step.wait_reply,
+                                        allow_broadcast_keywords: v.length > 0 ? v : undefined,
+                                      },
+                                    })
+                                  }
+                                />
+                                <Select
+                                  size="small"
+                                  mode="tags"
+                                  style={{ minWidth: 160 }}
+                                  placeholder="必填提取变量名"
+                                  value={step.wait_reply.required_vars ?? []}
+                                  onChange={(v) =>
+                                    updateStep(idx, {
+                                      wait_reply: { ...step.wait_reply, required_vars: v },
+                                    })
+                                  }
+                                />
+                                <Select
+                                  size="small"
+                                  mode="tags"
+                                  style={{ minWidth: 180 }}
+                                  placeholder="额外反挂机词（可选）"
+                                  value={step.wait_reply.human_verify_keywords ?? []}
+                                  onChange={(v) =>
+                                    updateStep(idx, {
+                                      wait_reply: {
+                                        ...step.wait_reply,
+                                        human_verify_keywords: v.length > 0 ? v : undefined,
+                                      },
+                                    })
+                                  }
+                                />
+                              </Space>
+
+                              <Collapse
+                                size="small"
+                                defaultActiveKey={[
+                                  ...((step.wait_reply.retry_keywords?.length ?? 0) > 0
+                                    ? ["busy_retry"]
+                                    : []),
+                                  ...((step.wait_reply.quota_exhausted_keywords?.length ?? 0) >
+                                    0 || Boolean(step.wait_reply.quota_exhausted_regex?.trim())
+                                    ? ["quota_exhausted"]
+                                    : []),
+                                ]}
+                                items={[
+                                  {
+                                    key: "quota_exhausted",
+                                    label: "Bot 次数已满识别与次日零点冷却（可选）",
+                                    children: (
+                                      <Space
+                                        direction="vertical"
+                                        style={{ width: "100%" }}
+                                        size="small"
+                                      >
+                                        <Space wrap style={{ width: "100%" }}>
+                                          <Select
+                                            size="small"
+                                            mode="tags"
+                                            style={{ minWidth: 240 }}
+                                            placeholder="次数已满关键词，如 已打满, 今日次数已满"
+                                            value={
+                                              step.wait_reply.quota_exhausted_keywords ?? []
+                                            }
+                                            onChange={(v) => {
+                                              const cleaned = v
+                                                .map((s) => s.trim())
+                                                .filter(Boolean);
+                                              const nextWr = { ...step.wait_reply };
+                                              if (cleaned.length > 0) {
+                                                nextWr.quota_exhausted_keywords = cleaned;
+                                              } else {
+                                                delete nextWr.quota_exhausted_keywords;
+                                              }
+                                              const hasRegex = Boolean(
+                                                nextWr.quota_exhausted_regex &&
+                                                  nextWr.quota_exhausted_regex.trim()
+                                              );
+                                              if (cleaned.length === 0 && !hasRegex) {
+                                                delete nextWr.quota_exhausted_scope;
+                                              }
+                                              updateStep(idx, { wait_reply: nextWr });
+                                            }}
+                                          />
+                                          {((step.wait_reply.quota_exhausted_keywords?.length ??
+                                            0) > 0 ||
+                                            Boolean(
+                                              step.wait_reply.quota_exhausted_regex?.trim()
+                                            )) && (
+                                            <Select
+                                              size="small"
+                                              style={{ width: 220 }}
+                                              value={
+                                                step.wait_reply.quota_exhausted_scope ??
+                                                "playbook"
+                                              }
+                                              options={[
+                                                {
+                                                  label: "冷却范围：整本冷却（默认）",
+                                                  value: "playbook",
+                                                },
+                                                {
+                                                  label: "冷却范围：仅触发账号（多成员补位）",
+                                                  value: "account",
+                                                },
+                                              ]}
+                                              onChange={(v) =>
+                                                updateStep(idx, {
+                                                  wait_reply: {
+                                                    ...step.wait_reply,
+                                                    quota_exhausted_scope: v as
+                                                      | "playbook"
+                                                      | "account",
+                                                  },
+                                                })
+                                              }
+                                            />
+                                          )}
+                                        </Space>
+                                        <Input
+                                          size="small"
+                                          style={{
+                                            width: "100%",
+                                            maxWidth: 500,
+                                            fontFamily: "monospace",
+                                          }}
+                                          addonBefore="次数已满正则"
+                                          placeholder="可选，如 今日[^。\\n]{0,40}已打满\\s*[（(]\\s*(\\d+)\\s*/\\s*(\\d+)\\s*局?\\s*[)）]"
+                                          value={step.wait_reply.quota_exhausted_regex ?? ""}
+                                          onChange={(e) => {
+                                            const rawVal = e.target.value;
+                                            const nextWr = { ...step.wait_reply };
+                                            if (rawVal.trim()) {
+                                              nextWr.quota_exhausted_regex = rawVal;
+                                            } else {
+                                              delete nextWr.quota_exhausted_regex;
+                                            }
+                                            const hasKws =
+                                              (nextWr.quota_exhausted_keywords?.length ?? 0) >
+                                              0;
+                                            if (!hasKws && !rawVal.trim()) {
+                                              delete nextWr.quota_exhausted_scope;
+                                            }
+                                            updateStep(idx, { wait_reply: nextWr });
+                                          }}
+                                        />
+                                        <Typography.Text
+                                          type="secondary"
+                                          style={{ fontSize: 12 }}
+                                        >
+                                          优先级：反挂机验证 &gt; 次数已满 &gt; 占用重试 &gt;
+                                          失败 &gt; 成功；命中后写入冷却至系统时区次日 00:00。
+                                        </Typography.Text>
+                                      </Space>
+                                    ),
+                                  },
+                                  {
+                                    key: "busy_retry",
+                                    label: "占用/可重试延迟重试（可选，需开启账号独占锁）",
+                                    children: (
+                                      <Space
+                                        direction="vertical"
+                                        style={{ width: "100%" }}
+                                        size="small"
+                                      >
+                                        <Space wrap style={{ width: "100%" }}>
+                                          <Select
+                                            size="small"
+                                            mode="tags"
+                                            style={{ minWidth: 240 }}
+                                            placeholder="占用/重试关键词，如 正在占用, 稍后重试"
+                                            value={step.wait_reply.retry_keywords ?? []}
+                                            onChange={(v) => {
+                                              const cleaned = v
+                                                .map((s) => s.trim())
+                                                .filter(Boolean);
+                                              if (cleaned.length === 0) {
+                                                const nextWr = { ...step.wait_reply };
+                                                delete nextWr.retry_keywords;
+                                                delete nextWr.retry_delay_regex;
+                                                delete nextWr.retry_delay_unit;
+                                                delete nextWr.retry_delay_buffer_seconds;
+                                                delete nextWr.retry_default_delay_seconds;
+                                                delete nextWr.retry_max_delay_seconds;
+                                                delete nextWr.max_retry_attempts;
+                                                updateStep(idx, { wait_reply: nextWr });
+                                              } else {
+                                                updateStep(idx, {
+                                                  wait_reply: {
+                                                    ...step.wait_reply,
+                                                    retry_keywords: cleaned,
+                                                    max_retry_attempts:
+                                                      step.wait_reply?.max_retry_attempts ?? 3,
+                                                    retry_delay_unit:
+                                                      step.wait_reply?.retry_delay_unit ??
+                                                      "minutes",
+                                                    retry_delay_buffer_seconds:
+                                                      step.wait_reply
+                                                        ?.retry_delay_buffer_seconds !== null &&
+                                                      step.wait_reply
+                                                        ?.retry_delay_buffer_seconds !==
+                                                        undefined
+                                                        ? step.wait_reply
+                                                            .retry_delay_buffer_seconds
+                                                        : 30,
+                                                    retry_default_delay_seconds:
+                                                      step.wait_reply
+                                                        ?.retry_default_delay_seconds ?? 150,
+                                                    retry_max_delay_seconds:
+                                                      step.wait_reply
+                                                        ?.retry_max_delay_seconds ?? 600,
+                                                  },
+                                                });
+                                              }
+                                            }}
+                                          />
+                                          {(step.wait_reply.retry_keywords?.length ?? 0) > 0 && (
+                                            <InputNumber
+                                              size="small"
+                                              min={1}
+                                              max={10}
+                                              precision={0}
+                                              addonBefore="最多重试"
+                                              addonAfter="次"
+                                              style={{ width: 155 }}
+                                              value={step.wait_reply.max_retry_attempts ?? 3}
+                                              onChange={(v) =>
+                                                updateStep(idx, {
+                                                  wait_reply: {
+                                                    ...step.wait_reply,
+                                                    max_retry_attempts:
+                                                      v !== null && v !== undefined
+                                                        ? Math.trunc(Number(v))
+                                                        : 3,
+                                                  },
+                                                })
+                                              }
+                                            />
+                                          )}
+                                        </Space>
+                                        {(step.wait_reply.retry_keywords?.length ?? 0) > 0 && (
+                                          <>
+                                            <Space wrap style={{ width: "100%" }}>
+                                              <Input
+                                                size="small"
+                                                style={{ width: 280, fontFamily: "monospace" }}
+                                                addonBefore="时长提取正则"
+                                                placeholder="如 稍等\\s*(\\d+)\\s*分钟"
+                                                value={step.wait_reply.retry_delay_regex ?? ""}
+                                                onChange={(e) =>
+                                                  updateStep(idx, {
+                                                    wait_reply: {
+                                                      ...step.wait_reply,
+                                                      retry_delay_regex:
+                                                        e.target.value || undefined,
+                                                    },
+                                                  })
+                                                }
+                                              />
+                                              <Select
+                                                size="small"
+                                                style={{ width: 130 }}
+                                                value={
+                                                  step.wait_reply.retry_delay_unit ?? "minutes"
+                                                }
+                                                options={[
+                                                  { label: "单位: 分钟", value: "minutes" },
+                                                  { label: "单位: 秒", value: "seconds" },
+                                                ]}
+                                                onChange={(v) =>
+                                                  updateStep(idx, {
+                                                    wait_reply: {
+                                                      ...step.wait_reply,
+                                                      retry_delay_unit: v as
+                                                        | "minutes"
+                                                        | "seconds",
+                                                    },
+                                                  })
+                                                }
+                                              />
+                                            </Space>
+                                            <Space wrap>
+                                              <InputNumber
+                                                size="small"
+                                                min={0}
+                                                max={600}
+                                                addonBefore="缓冲(s)"
+                                                style={{ width: 140 }}
+                                                value={
+                                                  step.wait_reply
+                                                    .retry_delay_buffer_seconds !== null &&
+                                                  step.wait_reply
+                                                    .retry_delay_buffer_seconds !== undefined
+                                                    ? step.wait_reply
+                                                        .retry_delay_buffer_seconds
+                                                    : 30
+                                                }
+                                                onChange={(v) =>
+                                                  updateStep(idx, {
+                                                    wait_reply: {
+                                                      ...step.wait_reply,
+                                                      retry_delay_buffer_seconds:
+                                                        v !== null && v !== undefined
+                                                          ? Number(v)
+                                                          : 30,
+                                                    },
+                                                  })
+                                                }
+                                              />
+                                              <InputNumber
+                                                size="small"
+                                                min={1}
+                                                max={3600}
+                                                addonBefore="兜底(s)"
+                                                style={{ width: 140 }}
+                                                value={
+                                                  step.wait_reply
+                                                    .retry_default_delay_seconds ?? 150
+                                                }
+                                                onChange={(v) =>
+                                                  updateStep(idx, {
+                                                    wait_reply: {
+                                                      ...step.wait_reply,
+                                                      retry_default_delay_seconds:
+                                                        v !== null && v !== undefined
+                                                          ? Number(v)
+                                                          : 150,
+                                                    },
+                                                  })
+                                                }
+                                              />
+                                              <InputNumber
+                                                size="small"
+                                                min={1}
+                                                max={3600}
+                                                addonBefore="上限(s)"
+                                                style={{ width: 140 }}
+                                                value={
+                                                  step.wait_reply.retry_max_delay_seconds ??
+                                                  600
+                                                }
+                                                onChange={(v) =>
+                                                  updateStep(idx, {
+                                                    wait_reply: {
+                                                      ...step.wait_reply,
+                                                      retry_max_delay_seconds:
+                                                        v !== null && v !== undefined
+                                                          ? Number(v)
+                                                          : 600,
+                                                    },
+                                                  })
+                                                }
+                                              />
+                                            </Space>
+                                          </>
+                                        )}
+                                      </Space>
+                                    ),
+                                  },
+                                ]}
+                              />
+                            </Space>
+                          ),
+                        },
+                      ]}
+                    />
+                  </Card>
+                )}
+
+                {/* send_command 步骤级高级设置折叠面板 */}
                 <Collapse
                   size="small"
-                  style={{ marginBottom: 6 }}
+                  defaultActiveKey={defaultSimplified ? [] : ["step_adv"]}
                   items={[
                     {
-                      key: "adv_send",
-                      label: "前置唤醒、动态参与名单与时间窗约束（可选）",
+                      key: "step_adv",
+                      label: (
+                        <Space size={6}>
+                          <span>高级设置（ID、条件、目标模式、错峰、唤醒与时间窗）</span>
+                          {sendAdvCount > 0 && (
+                            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                              已配置 {sendAdvCount} 项
+                            </Tag>
+                          )}
+                        </Space>
+                      ),
                       children: (
                         <Space direction="vertical" style={{ width: "100%" }} size="small">
+                          {defaultSimplified && (
+                            <>
+                              {renderStepMetaRow(step, idx)}
+                              <ConditionEditor
+                                label="执行条件 (when)"
+                                value={step.when}
+                                onChange={(nextWhen) => updateStep(idx, { when: nextWhen })}
+                              />
+                            </>
+                          )}
+
+                          <Space wrap align="center">
+                            <Space size={4}>
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                目标模式:
+                              </Typography.Text>
+                              <Select
+                                size="small"
+                                style={{ width: 160 }}
+                                value={targetMode}
+                                options={[
+                                  { label: "指定单角色", value: "target_role" },
+                                  { label: "有序多角色", value: "target_roles" },
+                                  { label: "全部角色 (all_roles)", value: "target_scope" },
+                                  { label: "动态名单 (target_group)", value: "target_group" },
+                                ]}
+                                onChange={(modeVal) => {
+                                  const cleared: Partial<PlaybookStep> = {
+                                    target_role: undefined,
+                                    target_roles: undefined,
+                                    target_scope: undefined,
+                                    target_group: undefined,
+                                  };
+                                  if (modeVal === "target_role") {
+                                    cleared.target_role = roleNames[0] || "leader";
+                                  } else if (modeVal === "target_roles") {
+                                    cleared.target_roles = roleNames.slice(0, 2);
+                                  } else if (modeVal === "target_scope") {
+                                    cleared.target_scope = "all_roles";
+                                  } else {
+                                    cleared.target_group = "active_players";
+                                  }
+                                  updateStep(idx, cleared);
+                                }}
+                              />
+                            </Space>
+
+                            <Space size={4}>
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                错峰最小/最大(s):
+                              </Typography.Text>
+                              <InputNumber
+                                size="small"
+                                min={0}
+                                step={0.5}
+                                style={{ width: 70 }}
+                                value={step.delay_between_members?.[0] ?? 0}
+                                onChange={(v) => {
+                                  const lo = Number(v ?? 0);
+                                  const hi = Math.max(
+                                    lo,
+                                    step.delay_between_members?.[1] ?? lo
+                                  );
+                                  updateStep(idx, {
+                                    delay_between_members: hi > 0 || lo > 0 ? [lo, hi] : null,
+                                  });
+                                }}
+                              />
+                              <span>~</span>
+                              <InputNumber
+                                size="small"
+                                min={0}
+                                step={0.5}
+                                style={{ width: 70 }}
+                                value={step.delay_between_members?.[1] ?? 0}
+                                onChange={(v) => {
+                                  const lo = step.delay_between_members?.[0] ?? 0;
+                                  const hi = Math.max(lo, Number(v ?? 0));
+                                  updateStep(idx, {
+                                    delay_between_members: hi > 0 || lo > 0 ? [lo, hi] : null,
+                                  });
+                                }}
+                              />
+                            </Space>
+
+                            <Space size={4}>
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                全员必达:
+                              </Typography.Text>
+                              <Switch
+                                size="small"
+                                checked={Boolean(step.require_all_targets)}
+                                onChange={(checked) =>
+                                  updateStep(idx, {
+                                    require_all_targets: checked,
+                                    min_success: checked ? null : step.min_success,
+                                  })
+                                }
+                              />
+                            </Space>
+
+                            {!step.require_all_targets && (
+                              <Space size={4}>
+                                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                  最少成功数:
+                                </Typography.Text>
+                                <InputNumber
+                                  size="small"
+                                  min={1}
+                                  style={{ width: 70 }}
+                                  value={step.min_success ?? undefined}
+                                  onChange={(v) =>
+                                    updateStep(idx, { min_success: v ? Number(v) : null })
+                                  }
+                                />
+                              </Space>
+                            )}
+                          </Space>
+
                           <Space wrap>
                             <Input
                               size="small"
@@ -1061,6 +1728,7 @@ export function PlaybookStepEditor({
                               />
                             )}
                           </Space>
+
                           <Space wrap>
                             <Input
                               size="small"
@@ -1087,6 +1755,7 @@ export function PlaybookStepEditor({
                               }
                             />
                           </Space>
+
                           <Space wrap>
                             <Input
                               size="small"
@@ -1119,11 +1788,15 @@ export function PlaybookStepEditor({
                               value={step.on_deadline_exceeded ?? "fail"}
                               options={[
                                 { label: "超窗失败 (fail)", value: "fail" },
-                                { label: "跳过余下 (skip_remaining)", value: "skip_remaining" },
+                                {
+                                  label: "跳过余下 (skip_remaining)",
+                                  value: "skip_remaining",
+                                },
                               ]}
                               onChange={(v) => updateStep(idx, { on_deadline_exceeded: v })}
                             />
                           </Space>
+
                           <Space wrap>
                             <Input
                               size="small"
@@ -1151,6 +1824,7 @@ export function PlaybookStepEditor({
                               }
                             />
                           </Space>
+
                           {step.start_window_name && (
                             <ConditionEditor
                               label="起算窗触发条件 (start_window_when)"
@@ -1163,455 +1837,6 @@ export function PlaybookStepEditor({
                     },
                   ]}
                 />
-
-                {step.wait_reply && (
-                  <Card size="small" type="inner" title="回复捕获与变量提取">
-                    <Space wrap style={{ marginBottom: 6 }}>
-                      <InputNumber
-                        size="small"
-                        min={1}
-                        max={300}
-                        addonBefore="超时(s)"
-                        style={{ width: 130 }}
-                        value={step.wait_reply.timeout_seconds ?? 15}
-                        onChange={(v) =>
-                          updateStep(idx, {
-                            wait_reply: { ...step.wait_reply, timeout_seconds: Number(v ?? 15) },
-                          })
-                        }
-                      />
-                      <InputNumber
-                        size="small"
-                        min={0.1}
-                        max={30}
-                        step={0.5}
-                        addonBefore="轮询(s)"
-                        style={{ width: 130 }}
-                        value={step.wait_reply.poll_interval_seconds ?? 1}
-                        onChange={(v) =>
-                          updateStep(idx, {
-                            wait_reply: { ...step.wait_reply, poll_interval_seconds: Number(v ?? 1) },
-                          })
-                        }
-                      />
-                      <Input
-                        size="small"
-                        style={{ width: 240 }}
-                        addonBefore="防串房词"
-                        placeholder="支持 {{account.name}}"
-                        value={step.wait_reply.match_contains ?? ""}
-                        onChange={(e) =>
-                          updateStep(idx, {
-                            wait_reply: {
-                              ...step.wait_reply,
-                              match_contains: e.target.value || undefined,
-                            },
-                          })
-                        }
-                      />
-                    </Space>
-                    <Space wrap style={{ marginBottom: 6 }}>
-                      <Select
-                        size="small"
-                        style={{ width: 210 }}
-                        value={step.wait_reply.reply_match_mode ?? "any"}
-                        options={[
-                          { label: "回执: 任意 (any·旧默认)", value: "any" },
-                          { label: "回执: 直回或@本方 (direct_or_mention)", value: "direct_or_mention" },
-                          { label: "回执: 仅直回 (direct_only)", value: "direct_only" },
-                        ]}
-                        onChange={(v) =>
-                          updateStep(idx, {
-                            wait_reply: {
-                              ...step.wait_reply,
-                              reply_match_mode: v as "any" | "direct_only" | "direct_or_mention",
-                            },
-                          })
-                        }
-                      />
-                      <Input
-                        size="small"
-                        style={{ width: 220 }}
-                        addonBefore="归属标识"
-                        placeholder="支持 {{vars.*}}"
-                        value={step.wait_reply.ownership_match ?? ""}
-                        onChange={(e) =>
-                          updateStep(idx, {
-                            wait_reply: {
-                              ...step.wait_reply,
-                              ownership_match: e.target.value.trim() || undefined,
-                            },
-                          })
-                        }
-                      />
-                      <Space size={4}>
-                        <Typography.Text style={{ fontSize: 12 }}>保留给后续等待</Typography.Text>
-                        <Switch
-                          size="small"
-                          checked={Boolean(step.wait_reply.keep_reply_for_wait)}
-                          onChange={(checked) =>
-                            updateStep(idx, {
-                              wait_reply: {
-                                ...step.wait_reply,
-                                keep_reply_for_wait: checked || undefined,
-                              },
-                            })
-                          }
-                        />
-                      </Space>
-                    </Space>
-                    <Space style={{ width: "100%", marginBottom: 6 }} wrap>
-                      <Select
-                        size="small"
-                        mode="tags"
-                        style={{ minWidth: 260 }}
-                        placeholder="允许广播回执词 (allow_broadcast_keywords)"
-                        value={step.wait_reply.allow_broadcast_keywords ?? []}
-                        onChange={(v) =>
-                          updateStep(idx, {
-                            wait_reply: {
-                              ...step.wait_reply,
-                              allow_broadcast_keywords: v.length > 0 ? v : undefined,
-                            },
-                          })
-                        }
-                      />
-                    </Space>
-                    <KeyValueRegexEditor
-                      value={step.wait_reply.extract_vars}
-                      onChange={(nextVars) =>
-                        updateStep(idx, {
-                          wait_reply: { ...step.wait_reply, extract_vars: nextVars },
-                        })
-                      }
-                    />
-                    <Space style={{ width: "100%" }} wrap>
-                      <Select
-                        size="small"
-                        mode="tags"
-                        style={{ minWidth: 170 }}
-                        placeholder="必填变量名"
-                        value={step.wait_reply.required_vars ?? []}
-                        onChange={(v) =>
-                          updateStep(idx, {
-                            wait_reply: { ...step.wait_reply, required_vars: v },
-                          })
-                        }
-                      />
-                      <Select
-                        size="small"
-                        mode="tags"
-                        style={{ minWidth: 200 }}
-                        placeholder="成功关键词"
-                        value={step.wait_reply.success_keywords ?? []}
-                        onChange={(v) =>
-                          updateStep(idx, {
-                            wait_reply: { ...step.wait_reply, success_keywords: v },
-                          })
-                        }
-                      />
-                      <Select
-                        size="small"
-                        mode="tags"
-                        style={{ minWidth: 200 }}
-                        placeholder="失败关键词"
-                        value={step.wait_reply.failure_keywords ?? []}
-                        onChange={(v) =>
-                          updateStep(idx, {
-                            wait_reply: { ...step.wait_reply, failure_keywords: v },
-                          })
-                        }
-                      />
-                      <Select
-                        size="small"
-                        mode="tags"
-                        style={{ minWidth: 180 }}
-                        placeholder="额外反挂机词（可选）"
-                        value={step.wait_reply.human_verify_keywords ?? []}
-                        onChange={(v) =>
-                          updateStep(idx, {
-                            wait_reply: {
-                              ...step.wait_reply,
-                              human_verify_keywords: v.length > 0 ? v : undefined,
-                            },
-                          })
-                        }
-                      />
-                    </Space>
-                    <Collapse
-                      size="small"
-                      style={{ marginTop: 8 }}
-                      defaultActiveKey={[
-                        ...((step.wait_reply.retry_keywords?.length ?? 0) > 0
-                          ? ["busy_retry"]
-                          : []),
-                        ...((step.wait_reply.quota_exhausted_keywords?.length ?? 0) > 0 ||
-                        Boolean(step.wait_reply.quota_exhausted_regex?.trim())
-                          ? ["quota_exhausted"]
-                          : []),
-                      ]}
-                      items={[
-                        {
-                          key: "quota_exhausted",
-                          label: "Bot 次数已满识别与次日零点冷却（可选）",
-                          children: (
-                            <Space direction="vertical" style={{ width: "100%" }} size="small">
-                              <Space wrap style={{ width: "100%" }}>
-                                <Select
-                                  size="small"
-                                  mode="tags"
-                                  style={{ minWidth: 260 }}
-                                  placeholder="次数已满关键词，如 已打满, 今日次数已满"
-                                  value={step.wait_reply.quota_exhausted_keywords ?? []}
-                                  onChange={(v) => {
-                                    const cleaned = v.map((s) => s.trim()).filter(Boolean);
-                                    const nextWr = { ...step.wait_reply };
-                                    if (cleaned.length > 0) {
-                                      nextWr.quota_exhausted_keywords = cleaned;
-                                    } else {
-                                      delete nextWr.quota_exhausted_keywords;
-                                    }
-                                    const hasRegex = Boolean(
-                                      nextWr.quota_exhausted_regex &&
-                                        nextWr.quota_exhausted_regex.trim()
-                                    );
-                                    if (cleaned.length === 0 && !hasRegex) {
-                                      delete nextWr.quota_exhausted_scope;
-                                    }
-                                    updateStep(idx, { wait_reply: nextWr });
-                                  }}
-                                />
-                                {((step.wait_reply.quota_exhausted_keywords?.length ?? 0) > 0 ||
-                                  Boolean(step.wait_reply.quota_exhausted_regex?.trim())) && (
-                                  <Select
-                                    size="small"
-                                    style={{ width: 220 }}
-                                    value={step.wait_reply.quota_exhausted_scope ?? "playbook"}
-                                    options={[
-                                      {
-                                        label: "冷却范围：整本冷却（默认）",
-                                        value: "playbook",
-                                      },
-                                      {
-                                        label: "冷却范围：仅触发账号（多成员补位）",
-                                        value: "account",
-                                      },
-                                    ]}
-                                    onChange={(v) =>
-                                      updateStep(idx, {
-                                        wait_reply: {
-                                          ...step.wait_reply,
-                                          quota_exhausted_scope: v as "playbook" | "account",
-                                        },
-                                      })
-                                    }
-                                  />
-                                )}
-                              </Space>
-                              <Input
-                                size="small"
-                                style={{ width: "100%", maxWidth: 520, fontFamily: "monospace" }}
-                                addonBefore="次数已满正则"
-                                placeholder="可选，如 今日[^。\\n]{0,40}已打满\\s*[（(]\\s*(\\d+)\\s*/\\s*(\\d+)\\s*局?\\s*[)）]"
-                                value={step.wait_reply.quota_exhausted_regex ?? ""}
-                                onChange={(e) => {
-                                  const rawVal = e.target.value;
-                                  const nextWr = { ...step.wait_reply };
-                                  if (rawVal.trim()) {
-                                    nextWr.quota_exhausted_regex = rawVal;
-                                  } else {
-                                    delete nextWr.quota_exhausted_regex;
-                                  }
-                                  const hasKws =
-                                    (nextWr.quota_exhausted_keywords?.length ?? 0) > 0;
-                                  if (!hasKws && !rawVal.trim()) {
-                                    delete nextWr.quota_exhausted_scope;
-                                  }
-                                  updateStep(idx, { wait_reply: nextWr });
-                                }}
-                              />
-                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                                优先级：反挂机验证 &gt; 次数已满 &gt; 占用重试 &gt; 失败 &gt; 成功；命中后写入冷却至系统时区次日 00:00。整本冷却或因账号冷却导致步骤可用人数不足时，将无条件硬停手动循环批次；若账号级冷却后余下成员仍达标则自动补位继续。
-                              </Typography.Text>
-                            </Space>
-                          ),
-                        },
-                        {
-                          key: "busy_retry",
-                          label: "占用/可重试延迟重试（可选，需开启账号独占锁）",
-                          children: (
-                            <Space direction="vertical" style={{ width: "100%" }} size="small">
-                              <Space wrap style={{ width: "100%" }}>
-                                <Select
-                                  size="small"
-                                  mode="tags"
-                                  style={{ minWidth: 260 }}
-                                  placeholder="占用/重试关键词，如 正在占用, 稍后重试"
-                                  value={step.wait_reply.retry_keywords ?? []}
-                                  onChange={(v) => {
-                                    const cleaned = v.map((s) => s.trim()).filter(Boolean);
-                                    if (cleaned.length === 0) {
-                                      const nextWr = { ...step.wait_reply };
-                                      delete nextWr.retry_keywords;
-                                      delete nextWr.retry_delay_regex;
-                                      delete nextWr.retry_delay_unit;
-                                      delete nextWr.retry_delay_buffer_seconds;
-                                      delete nextWr.retry_default_delay_seconds;
-                                      delete nextWr.retry_max_delay_seconds;
-                                      delete nextWr.max_retry_attempts;
-                                      updateStep(idx, { wait_reply: nextWr });
-                                    } else {
-                                      updateStep(idx, {
-                                        wait_reply: {
-                                          ...step.wait_reply,
-                                          retry_keywords: cleaned,
-                                          max_retry_attempts:
-                                            step.wait_reply?.max_retry_attempts ?? 3,
-                                          retry_delay_unit:
-                                            step.wait_reply?.retry_delay_unit ?? "minutes",
-                                          retry_delay_buffer_seconds:
-                                            step.wait_reply?.retry_delay_buffer_seconds !==
-                                              null &&
-                                            step.wait_reply?.retry_delay_buffer_seconds !==
-                                              undefined
-                                              ? step.wait_reply.retry_delay_buffer_seconds
-                                              : 30,
-                                          retry_default_delay_seconds:
-                                            step.wait_reply?.retry_default_delay_seconds ?? 150,
-                                          retry_max_delay_seconds:
-                                            step.wait_reply?.retry_max_delay_seconds ?? 600,
-                                        },
-                                      });
-                                    }
-                                  }}
-                                />
-                                {(step.wait_reply.retry_keywords?.length ?? 0) > 0 && (
-                                  <InputNumber
-                                    size="small"
-                                    min={1}
-                                    max={10}
-                                    precision={0}
-                                    addonBefore="最多重试"
-                                    addonAfter="次"
-                                    style={{ width: 155 }}
-                                    value={step.wait_reply.max_retry_attempts ?? 3}
-                                    onChange={(v) =>
-                                      updateStep(idx, {
-                                        wait_reply: {
-                                          ...step.wait_reply,
-                                          max_retry_attempts:
-                                            v !== null && v !== undefined
-                                              ? Math.trunc(Number(v))
-                                              : 3,
-                                        },
-                                      })
-                                    }
-                                  />
-                                )}
-                              </Space>
-                              {(step.wait_reply.retry_keywords?.length ?? 0) > 0 && (
-                                <>
-                                  <Space wrap style={{ width: "100%" }}>
-                                    <Input
-                                      size="small"
-                                      style={{ width: 300, fontFamily: "monospace" }}
-                                      addonBefore="时长提取正则"
-                                      placeholder="如 稍等\\s*(\\d+)\\s*分钟"
-                                      value={step.wait_reply.retry_delay_regex ?? ""}
-                                      onChange={(e) =>
-                                        updateStep(idx, {
-                                          wait_reply: {
-                                            ...step.wait_reply,
-                                            retry_delay_regex: e.target.value || undefined,
-                                          },
-                                        })
-                                      }
-                                    />
-                                    <Select
-                                      size="small"
-                                      style={{ width: 130 }}
-                                      value={step.wait_reply.retry_delay_unit ?? "minutes"}
-                                      options={[
-                                        { label: "单位: 分钟", value: "minutes" },
-                                        { label: "单位: 秒", value: "seconds" },
-                                      ]}
-                                      onChange={(v) =>
-                                        updateStep(idx, {
-                                          wait_reply: {
-                                            ...step.wait_reply,
-                                            retry_delay_unit: v as "minutes" | "seconds",
-                                          },
-                                        })
-                                      }
-                                    />
-                                  </Space>
-                                  <Space wrap>
-                                    <InputNumber
-                                      size="small"
-                                      min={0}
-                                      max={600}
-                                      addonBefore="缓冲(s)"
-                                      style={{ width: 140 }}
-                                      value={
-                                        step.wait_reply.retry_delay_buffer_seconds !== null &&
-                                        step.wait_reply.retry_delay_buffer_seconds !== undefined
-                                          ? step.wait_reply.retry_delay_buffer_seconds
-                                          : 30
-                                      }
-                                      onChange={(v) =>
-                                        updateStep(idx, {
-                                          wait_reply: {
-                                            ...step.wait_reply,
-                                            retry_delay_buffer_seconds:
-                                              v !== null && v !== undefined ? Number(v) : 30,
-                                          },
-                                        })
-                                      }
-                                    />
-                                    <InputNumber
-                                      size="small"
-                                      min={1}
-                                      max={3600}
-                                      addonBefore="兜底(s)"
-                                      style={{ width: 140 }}
-                                      value={step.wait_reply.retry_default_delay_seconds ?? 150}
-                                      onChange={(v) =>
-                                        updateStep(idx, {
-                                          wait_reply: {
-                                            ...step.wait_reply,
-                                            retry_default_delay_seconds:
-                                              v !== null && v !== undefined ? Number(v) : 150,
-                                          },
-                                        })
-                                      }
-                                    />
-                                    <InputNumber
-                                      size="small"
-                                      min={1}
-                                      max={3600}
-                                      addonBefore="上限(s)"
-                                      style={{ width: 140 }}
-                                      value={step.wait_reply.retry_max_delay_seconds ?? 600}
-                                      onChange={(v) =>
-                                        updateStep(idx, {
-                                          wait_reply: {
-                                            ...step.wait_reply,
-                                            retry_max_delay_seconds:
-                                              v !== null && v !== undefined ? Number(v) : 600,
-                                          },
-                                        })
-                                      }
-                                    />
-                                  </Space>
-                                </>
-                              )}
-                            </Space>
-                          ),
-                        },
-                      ]}
-                    />
-                  </Card>
-                )}
               </div>
             )}
 
@@ -1651,36 +1876,28 @@ export function PlaybookStepEditor({
                         value={step.observer_role ?? undefined}
                         options={
                           step.observer_role && !roleNames.includes(step.observer_role)
-                            ? [{ label: step.observer_role, value: step.observer_role }, ...roleOptions]
+                            ? [
+                                {
+                                  label: `${step.observer_role}（未定义）`,
+                                  value: step.observer_role,
+                                },
+                                ...roleOptions,
+                              ]
                             : roleOptions
                         }
                         onChange={(v) => updateStep(idx, { observer_role: v })}
                       />
-                      <InputNumber
+                      <Select
                         size="small"
-                        min={0.1}
-                        max={300}
-                        step={0.5}
-                        addonBefore="轮询(s)"
-                        style={{ width: 135 }}
-                        value={step.poll_interval_seconds ?? 15}
-                        onChange={(v) =>
-                          updateStep(idx, { poll_interval_seconds: Number(v ?? 15) })
-                        }
+                        mode="tags"
+                        style={{ minWidth: 210 }}
+                        placeholder="命中关键词 (keywords)"
+                        value={step.keywords ?? []}
+                        onChange={(v) => updateStep(idx, { keywords: v })}
                       />
                       <Select
                         size="small"
-                        style={{ width: 165 }}
-                        value={step.cursor_mode ?? "latest"}
-                        options={[
-                          { label: "游标: latest (旧默认)", value: "latest" },
-                          { label: "游标: continue (续接防漏)", value: "continue" },
-                        ]}
-                        onChange={(v) => updateStep(idx, { cursor_mode: v })}
-                      />
-                      <Select
-                        size="small"
-                        style={{ width: 160 }}
+                        style={{ width: 155 }}
                         value={step.on_timeout ?? "continue"}
                         options={[
                           { label: "超时继续 (continue)", value: "continue" },
@@ -1692,137 +1909,211 @@ export function PlaybookStepEditor({
                   )}
                 </Space>
 
-                {(step.mode ?? "fixed") === "bot_keyword_or_timeout" && (
-                  <>
-                    <Space wrap>
-                      <Space size={4}>
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>忽略回复他人:</Typography.Text>
-                        <Switch
-                          size="small"
-                          checked={Boolean(step.ignore_replies_to_others)}
-                          onChange={(checked) =>
-                            updateStep(idx, { ignore_replies_to_others: checked })
-                          }
-                        />
-                      </Space>
-                      <Space size={4}>
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>早停需验归属:</Typography.Text>
-                        <Switch
-                          size="small"
-                          checked={Boolean(step.early_exit_require_ownership)}
-                          onChange={(checked) =>
-                            updateStep(idx, { early_exit_require_ownership: checked })
-                          }
-                        />
-                      </Space>
-                      <Input
-                        size="small"
-                        style={{ width: 210 }}
-                        addonBefore="归属词"
-                        placeholder="如 {{vars.boat_marker}}"
-                        value={step.ownership_match ?? ""}
-                        onChange={(e) =>
-                          updateStep(idx, { ownership_match: e.target.value || null })
-                        }
-                      />
-                      <Input
-                        size="small"
-                        style={{ width: 210 }}
-                        addonBefore="轮次过滤"
-                        placeholder="如 第{{ctx.day}}日"
-                        value={step.match_contains ?? ""}
-                        onChange={(e) =>
-                          updateStep(idx, { match_contains: e.target.value || null })
-                        }
-                      />
-                    </Space>
+                <Collapse
+                  size="small"
+                  defaultActiveKey={defaultSimplified ? [] : ["wait_adv"]}
+                  items={[
+                    {
+                      key: "wait_adv",
+                      label: (
+                        <Space size={6}>
+                          <span>高级设置（ID、条件、游标、提取变量与早停规则）</span>
+                          {waitAdvCount > 0 && (
+                            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                              已配置 {waitAdvCount} 项
+                            </Tag>
+                          )}
+                        </Space>
+                      ),
+                      children: (
+                        <Space direction="vertical" style={{ width: "100%" }} size="small">
+                          {defaultSimplified && (
+                            <>
+                              {renderStepMetaRow(step, idx)}
+                              <ConditionEditor
+                                label="执行条件 (when)"
+                                value={step.when}
+                                onChange={(nextWhen) => updateStep(idx, { when: nextWhen })}
+                              />
+                            </>
+                          )}
+                          {(step.mode ?? "fixed") === "bot_keyword_or_timeout" && (
+                            <>
+                              <Space wrap>
+                                <InputNumber
+                                  size="small"
+                                  min={0.1}
+                                  max={300}
+                                  step={0.5}
+                                  addonBefore="轮询(s)"
+                                  style={{ width: 135 }}
+                                  value={step.poll_interval_seconds ?? 15}
+                                  onChange={(v) =>
+                                    updateStep(idx, {
+                                      poll_interval_seconds: Number(v ?? 15),
+                                    })
+                                  }
+                                />
+                                <Select
+                                  size="small"
+                                  style={{ width: 165 }}
+                                  value={step.cursor_mode ?? "latest"}
+                                  options={[
+                                    { label: "游标: latest (旧默认)", value: "latest" },
+                                    { label: "游标: continue (续接防漏)", value: "continue" },
+                                  ]}
+                                  onChange={(v) => updateStep(idx, { cursor_mode: v })}
+                                />
+                                <Space size={4}>
+                                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                    忽略回复他人:
+                                  </Typography.Text>
+                                  <Switch
+                                    size="small"
+                                    checked={Boolean(step.ignore_replies_to_others)}
+                                    onChange={(checked) =>
+                                      updateStep(idx, { ignore_replies_to_others: checked })
+                                    }
+                                  />
+                                </Space>
+                                <Space size={4}>
+                                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                    早停需验归属:
+                                  </Typography.Text>
+                                  <Switch
+                                    size="small"
+                                    checked={Boolean(step.early_exit_require_ownership)}
+                                    onChange={(checked) =>
+                                      updateStep(idx, {
+                                        early_exit_require_ownership: checked,
+                                      })
+                                    }
+                                  />
+                                </Space>
+                              </Space>
 
-                    <Space wrap style={{ width: "100%" }}>
-                      <Select
-                        size="small"
-                        mode="tags"
-                        style={{ minWidth: 220 }}
-                        placeholder="命中关键词 (keywords)"
-                        value={step.keywords ?? []}
-                        onChange={(v) => updateStep(idx, { keywords: v })}
-                      />
-                      <Select
-                        size="small"
-                        mode="tags"
-                        style={{ minWidth: 160 }}
-                        placeholder="必填提取变量"
-                        value={step.required_vars ?? []}
-                        onChange={(v) => updateStep(idx, { required_vars: v })}
-                      />
-                      <Select
-                        size="small"
-                        mode="tags"
-                        style={{ minWidth: 180 }}
-                        placeholder="失败关键词"
-                        value={step.failure_keywords ?? []}
-                        onChange={(v) => updateStep(idx, { failure_keywords: v })}
-                      />
-                    </Space>
+                              <Space wrap>
+                                <Input
+                                  size="small"
+                                  style={{ width: 210 }}
+                                  addonBefore="归属词"
+                                  placeholder="如 {{vars.boat_marker}}"
+                                  value={step.ownership_match ?? ""}
+                                  onChange={(e) =>
+                                    updateStep(idx, {
+                                      ownership_match: e.target.value || null,
+                                    })
+                                  }
+                                />
+                                <Input
+                                  size="small"
+                                  style={{ width: 210 }}
+                                  addonBefore="轮次过滤"
+                                  placeholder="如 第{{ctx.day}}日"
+                                  value={step.match_contains ?? ""}
+                                  onChange={(e) =>
+                                    updateStep(idx, {
+                                      match_contains: e.target.value || null,
+                                    })
+                                  }
+                                />
+                              </Space>
 
-                    <KeyValueRegexEditor
-                      value={step.extract_vars}
-                      onChange={(nextVars) => updateStep(idx, { extract_vars: nextVars })}
-                    />
+                              <Space wrap style={{ width: "100%" }}>
+                                <Select
+                                  size="small"
+                                  mode="tags"
+                                  style={{ minWidth: 160 }}
+                                  placeholder="必填提取变量"
+                                  value={step.required_vars ?? []}
+                                  onChange={(v) => updateStep(idx, { required_vars: v })}
+                                />
+                                <Select
+                                  size="small"
+                                  mode="tags"
+                                  style={{ minWidth: 180 }}
+                                  placeholder="失败关键词"
+                                  value={step.failure_keywords ?? []}
+                                  onChange={(v) => updateStep(idx, { failure_keywords: v })}
+                                />
+                              </Space>
 
-                    <Space wrap>
-                      <Select
-                        size="small"
-                        mode="tags"
-                        style={{ minWidth: 200 }}
-                        placeholder="提前结束词 (early_exit_keywords)"
-                        value={step.early_exit_keywords ?? []}
-                        onChange={(v) => updateStep(idx, { early_exit_keywords: v })}
-                      />
-                      <Select
-                        size="small"
-                        mode="tags"
-                        style={{ minWidth: 180 }}
-                        placeholder="早停排除词 (如 非终局事件词)"
-                        value={step.early_exit_exclude_keywords ?? []}
-                        onChange={(v) => updateStep(idx, { early_exit_exclude_keywords: v })}
-                      />
-                      <Input
-                        size="small"
-                        style={{ width: 210 }}
-                        addonBefore="早停变量名"
-                        placeholder="ended_early_reason"
-                        value={step.early_exit_var ?? ""}
-                        onChange={(e) =>
-                          updateStep(idx, { early_exit_var: e.target.value.trim() || null })
-                        }
-                      />
-                    </Space>
+                              <KeyValueRegexEditor
+                                value={step.extract_vars}
+                                onChange={(nextVars) =>
+                                  updateStep(idx, { extract_vars: nextVars })
+                                }
+                              />
 
-                    <Space wrap>
-                      <Input
-                        size="small"
-                        style={{ width: 210 }}
-                        addonBefore="起算时间窗名"
-                        placeholder="如 round_window"
-                        value={step.start_window_name ?? ""}
-                        onChange={(e) =>
-                          updateStep(idx, { start_window_name: e.target.value.trim() || null })
-                        }
-                      />
-                      <InputNumber
-                        size="small"
-                        min={1}
-                        max={3600}
-                        style={{ width: 170 }}
-                        addonBefore="窗口时长(s)"
-                        value={step.start_window_seconds ?? undefined}
-                        onChange={(v) =>
-                          updateStep(idx, { start_window_seconds: v ? Number(v) : null })
-                        }
-                      />
-                    </Space>
-                  </>
-                )}
+                              <Space wrap>
+                                <Select
+                                  size="small"
+                                  mode="tags"
+                                  style={{ minWidth: 200 }}
+                                  placeholder="提前结束词 (early_exit_keywords)"
+                                  value={step.early_exit_keywords ?? []}
+                                  onChange={(v) =>
+                                    updateStep(idx, { early_exit_keywords: v })
+                                  }
+                                />
+                                <Select
+                                  size="small"
+                                  mode="tags"
+                                  style={{ minWidth: 180 }}
+                                  placeholder="早停排除词 (如 非终局事件词)"
+                                  value={step.early_exit_exclude_keywords ?? []}
+                                  onChange={(v) =>
+                                    updateStep(idx, { early_exit_exclude_keywords: v })
+                                  }
+                                />
+                                <Input
+                                  size="small"
+                                  style={{ width: 210 }}
+                                  addonBefore="早停变量名"
+                                  placeholder="ended_early_reason"
+                                  value={step.early_exit_var ?? ""}
+                                  onChange={(e) =>
+                                    updateStep(idx, {
+                                      early_exit_var: e.target.value.trim() || null,
+                                    })
+                                  }
+                                />
+                              </Space>
+
+                              <Space wrap>
+                                <Input
+                                  size="small"
+                                  style={{ width: 210 }}
+                                  addonBefore="起算时间窗名"
+                                  placeholder="如 round_window"
+                                  value={step.start_window_name ?? ""}
+                                  onChange={(e) =>
+                                    updateStep(idx, {
+                                      start_window_name: e.target.value.trim() || null,
+                                    })
+                                  }
+                                />
+                                <InputNumber
+                                  size="small"
+                                  min={1}
+                                  max={3600}
+                                  style={{ width: 170 }}
+                                  addonBefore="窗口时长(s)"
+                                  value={step.start_window_seconds ?? undefined}
+                                  onChange={(v) =>
+                                    updateStep(idx, {
+                                      start_window_seconds: v ? Number(v) : null,
+                                    })
+                                  }
+                                />
+                              </Space>
+                            </>
+                          )}
+                        </Space>
+                      ),
+                    },
+                  ]}
+                />
               </Space>
             )}
 
@@ -1889,7 +2180,12 @@ export function PlaybookStepEditor({
                     </Button>
                   </Space>
                   {(step.rules ?? []).map((rule: MapVarRule, rIdx: number) => (
-                    <Space key={rIdx} style={{ display: "flex", marginBottom: 4 }} wrap align="center">
+                    <Space
+                      key={rIdx}
+                      style={{ display: "flex", marginBottom: 4 }}
+                      wrap
+                      align="center"
+                    >
                       <Select
                         size="small"
                         style={{ width: 110 }}
@@ -2023,6 +2319,9 @@ export function PlaybookStepEditor({
                     isCleanup={false}
                     depth={depth + 1}
                     idPrefix={`${step.id || "loop"}_sub`}
+                    defaultSimplified={defaultSimplified}
+                    roleMetaMap={roleMetaMap}
+                    availableVarHints={availableVarHints}
                   />
                 </Card>
               </Space>

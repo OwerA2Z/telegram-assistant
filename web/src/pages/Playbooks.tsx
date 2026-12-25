@@ -7,6 +7,7 @@ import {
   Card,
   Checkbox,
   Col,
+  Collapse,
   Descriptions,
   Drawer,
   Dropdown,
@@ -38,8 +39,10 @@ import {
   ArrowDownOutlined,
   ArrowUpOutlined,
   CalendarOutlined,
+  CheckCircleOutlined,
   ClockCircleOutlined,
   CodeOutlined,
+  CopyOutlined,
   DeleteOutlined,
   DownloadOutlined,
   EditOutlined,
@@ -115,21 +118,22 @@ import { formatIsoInTimeZone } from "../utils/timezone";
 import {
   PlaybookStepEditor,
   checkStepsLossless,
+  type StepRoleMeta,
 } from "../components/PlaybookStepEditor";
-
-type RoleRowForm = {
-  role_name: string;
-  mode: "by_tags" | "explicit" | "by_task_set";
-  task_set_id?: number;
-  account_ids?: number[];
-  required_tags?: string[];
-  exclude_tags?: string[];
-  only_active?: boolean;
-  only_idle?: boolean;
-  limit?: number;
-  selection_order?: "id_asc" | "id_desc" | "random";
-  min_count: number;
-};
+import { PlaybookCreateWizard } from "../components/PlaybookCreateWizard";
+import {
+  DEFAULT_HUMAN_VERIFY_KEYWORDS,
+  buildClonedPlaybookDraft,
+  buildInitialWizardDraft,
+  canVarsBeRows,
+  collectAvailableAccountTags,
+  estimateRoleAccounts,
+  isCodeConflictError,
+  validateRolesList,
+  validateStepsAgainstRoles,
+  type PlaybookDraft,
+  type RoleRowForm,
+} from "../utils/playbookCreateHelpers";
 
 type VarValueType = "string" | "number" | "boolean" | "null";
 
@@ -243,16 +247,6 @@ function formatRunDuration(startedAt?: string | null, completedAt?: string | nul
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
   return secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分钟`;
-}
-
-function canVarsBeRows(vars: Record<string, unknown>): boolean {
-  return Object.values(vars).every(
-    (v) =>
-      v === null ||
-      typeof v === "string" ||
-      (typeof v === "number" && Number.isFinite(v)) ||
-      typeof v === "boolean"
-  );
 }
 
 function detectVarType(value: unknown): VarValueType | "json" {
@@ -429,6 +423,17 @@ export function Playbooks() {
   const qc = useQueryClient();
   const [editOpen, setEditOpen] = useState(false);
   const [editRecord, setEditRecord] = useState<Playbook | null>(null);
+  const [editActiveTab, setEditActiveTab] = useState<string>("basic");
+  const [formErrorMsg, setFormErrorMsg] = useState<string | null>(null);
+  const [expertDraftBanner, setExpertDraftBanner] = useState<string | null>(null);
+  const [editHighlightStepIndex, setEditHighlightStepIndex] = useState<number | null>(null);
+  const [cleanupHighlightStepIndex, setCleanupHighlightStepIndex] = useState<number | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardInitialDraft, setWizardInitialDraft] = useState<PlaybookDraft | null>(null);
+  const [wizardSubmitError, setWizardSubmitError] = useState<string | null>(null);
+  const [wizardSubmitErrorSeq, setWizardSubmitErrorSeq] = useState(0);
+  // 编辑/新建弹窗会话序号：用于隔离提交中慢响应，杜绝迟到回包污染或误关新开草稿（CR-04）
+  const editorSessionRef = useRef(0);
   const [form] = Form.useForm();
   const watchedRoles = Form.useWatch("roles_list", form) as RoleRowForm[] | undefined;
 
@@ -515,8 +520,9 @@ export function Playbooks() {
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
   const [clearCooldownConfirmId, setClearCooldownConfirmId] = useState<number | null>(null);
 
-  // CR-C05：包含 importOpen、regexOpen 与清除冷却确认气泡在内的全部交互期间均暂停后台轮询
+  // CR-C05 / R-RES-02：包含新建向导、编辑弹窗、importOpen、regexOpen 与清除冷却确认气泡在内的全部交互期间均暂停后台轮询
   const anyModalOpen =
+    wizardOpen ||
     editOpen ||
     Boolean(runModalRecord) ||
     tplModalOpen ||
@@ -606,36 +612,121 @@ export function Playbooks() {
   };
 
   const allAccounts: Account[] = accountsData?.items ?? [];
+  const accountsTotal: number = accountsData?.total ?? allAccounts.length;
+  const availableAccountTags = useMemo(
+    () => collectAvailableAccountTags(allAccounts),
+    [allAccounts]
+  );
   const allTaskSets: TaskSetSummary[] = taskSetsData ?? [];
-  const taskSetMap = new Map<number, TaskSetSummary>(
-    allTaskSets.map((ts) => [ts.id, ts])
+  const taskSetMap = useMemo(
+    () => new Map<number, TaskSetSummary>(allTaskSets.map((ts) => [ts.id, ts])),
+    [allTaskSets]
   );
   const currentRoleNames: string[] = (watchedRoles ?? [])
     .map((r) => (r?.role_name || "").trim())
     .filter(Boolean);
+  const currentRoleMetaMap = useMemo(() => {
+    const map: Record<string, StepRoleMeta> = {};
+    for (const r of watchedRoles ?? []) {
+      const name = (r?.role_name || "").trim();
+      if (!name) continue;
+      map[name] = {
+        limit: r.limit,
+        minCount: r.min_count,
+        mode: r.mode,
+        accountCount: r.account_ids?.length,
+      };
+    }
+    return map;
+  }, [watchedRoles]);
+  const currentVarKeys = useMemo(() => {
+    if (varsMode === "form") {
+      return varsRows.map((r) => r.key.trim()).filter(Boolean);
+    }
+    try {
+      const parsed = JSON.parse(varsJsonText || "{}");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return Object.keys(parsed);
+      }
+    } catch {
+      // ignore invalid transient json
+    }
+    return [];
+  }, [varsMode, varsRows, varsJsonText]);
 
   const createMut = useMutation({
-    mutationFn: (payload: Record<string, unknown>) => createPlaybook(payload),
-    onSuccess: () => {
+    mutationFn: ({
+      payload,
+    }: {
+      payload: Record<string, unknown>;
+      sessionId: number;
+      source: "wizard" | "expert";
+    }) => createPlaybook(payload),
+    onSuccess: (_data, variables) => {
       message.success("协同剧本创建成功");
       qc.invalidateQueries({ queryKey: ["playbooks"] });
+      if (variables.sessionId !== editorSessionRef.current) return;
+      editorSessionRef.current += 1;
+      setWizardOpen(false);
+      setWizardInitialDraft(null);
+      setWizardSubmitError(null);
       setEditOpen(false);
+      setEditRecord(null);
+      setFormErrorMsg(null);
+      setExpertDraftBanner(null);
+      setEditHighlightStepIndex(null);
+      setCleanupHighlightStepIndex(null);
       form.resetFields();
     },
-    onError: (err: Error) => message.error(err.message || "创建剧本失败"),
+    onError: (err: Error, variables) => {
+      const msg = extractApiErrorMessage(err, "创建剧本失败");
+      message.error(msg);
+      if (variables.sessionId !== editorSessionRef.current) return;
+      if (variables.source === "wizard") {
+        setWizardSubmitError(msg);
+        setWizardSubmitErrorSeq((prev) => prev + 1);
+      } else {
+        setFormErrorMsg(msg);
+        if (isCodeConflictError(msg)) {
+          setEditActiveTab("basic");
+          form.setFields([{ name: "code", errors: [msg] }]);
+        }
+      }
+    },
   });
 
   const updateMut = useMutation({
-    mutationFn: ({ id, ...payload }: { id: number } & Record<string, unknown>) =>
-      updatePlaybook(id, payload),
-    onSuccess: () => {
+    mutationFn: ({
+      id,
+      payload,
+    }: {
+      id: number;
+      payload: Record<string, unknown>;
+      sessionId: number;
+    }) => updatePlaybook(id, payload),
+    onSuccess: (_data, variables) => {
       message.success("协同剧本更新成功");
       qc.invalidateQueries({ queryKey: ["playbooks"] });
+      if (variables.sessionId !== editorSessionRef.current) return;
+      editorSessionRef.current += 1;
       setEditOpen(false);
       setEditRecord(null);
+      setFormErrorMsg(null);
+      setExpertDraftBanner(null);
+      setEditHighlightStepIndex(null);
+      setCleanupHighlightStepIndex(null);
       form.resetFields();
     },
-    onError: (err: Error) => message.error(err.message || "更新剧本失败"),
+    onError: (err: Error, variables) => {
+      const msg = extractApiErrorMessage(err, "更新剧本失败");
+      message.error(msg);
+      if (variables.sessionId !== editorSessionRef.current) return;
+      setFormErrorMsg(msg);
+      if (isCodeConflictError(msg)) {
+        setEditActiveTab("basic");
+        form.setFields([{ name: "code", errors: [msg] }]);
+      }
+    },
   });
 
   const deleteMut = useMutation({
@@ -923,62 +1014,122 @@ export function Playbooks() {
     },
   });
 
-  const openCreateModal = () => {
+  const openExpertModalFromDraft = (draft: PlaybookDraft) => {
+    editorSessionRef.current += 1;
+    setWizardOpen(false);
+    setWizardSubmitError(null);
     setEditRecord(null);
+    setEditActiveTab("basic");
+    setFormErrorMsg(null);
+    setEditHighlightStepIndex(null);
+    setCleanupHighlightStepIndex(null);
+    if (draft.clonedFromName && draft.requiresExpertMode) {
+      setExpertDraftBanner(
+        `复制自「${draft.clonedFromName}」：检测到不可无损高级配置（${(
+          draft.expertLockReasons ?? []
+        ).join("；")}），已自动以完整专业视图（JSON 无损锁）打开，确保字段零丢失。`
+      );
+    } else if (draft.clonedFromName) {
+      setExpertDraftBanner(
+        `已从「${draft.clonedFromName}」复制全部配置，当前处于完整专业视图新建模式。`
+      );
+    } else {
+      setExpertDraftBanner("已从快速向导无损带入当前草稿，您可在完整专业视图中继续配置。");
+    }
+
     form.resetFields();
     form.setFieldsValue({
-      is_active: true,
-      exclusive_lock: true,
-      max_lock_ttl_seconds: 600,
-      cancel_queued_conflict_tasks: false,
-      normalize_dot_prefix: true,
-      human_verify_keywords: ["自证", "验证码", "举报机器人"],
-      roles_list: [
-        {
-          role_name: "leader",
-          mode: "by_tags",
-          required_tags: ["大号"],
-          exclude_tags: [],
-          only_active: true,
-          only_idle: true,
-          limit: 1,
-          min_count: 1,
-        },
-      ],
+      code: draft.code,
+      name: draft.name,
+      description: draft.description,
+      group_id: draft.group_id ?? undefined,
+      bot_identifier: draft.bot_identifier ?? undefined,
+      is_active: draft.is_active,
+      exclusive_lock: draft.exclusive_lock,
+      max_lock_ttl_seconds: draft.max_lock_ttl_seconds,
+      cancel_queued_conflict_tasks: draft.cancel_queued_conflict_tasks,
+      normalize_dot_prefix: draft.normalize_dot_prefix,
+      human_verify_keywords:
+        draft.human_verify_keywords ?? [...DEFAULT_HUMAN_VERIFY_KEYWORDS],
+      roles_list: draft.roles_list,
     });
-    setScheduleQuota({ ...DEFAULT_SCHEDULE_QUOTA });
-    setVarsMode("form");
-    setVarsRows([]);
-    setVarsJsonText("{}");
-    setVarsLockedReason(null);
+    setScheduleQuota({ ...draft.scheduleQuota });
 
-    const defaultSteps: PlaybookStep[] = [
-      {
-        id: "step_1",
-        type: "send_command",
-        target_role: "leader",
-        execution_mode: "single",
-        command: "",
-        on_error: "abort",
-      },
-    ];
-    setStepsMode("form");
-    setStepsValue(defaultSteps);
-    setStepsJsonText(JSON.stringify(defaultSteps, null, 2));
-    setStepsLockedReason(null);
+    const draftVars = draft.vars ?? {};
+    setVarsJsonText(JSON.stringify(draftVars, null, 2));
+    if (canVarsBeRows(draftVars)) {
+      setVarsRows(varsObjectToRows(draftVars));
+      setVarsMode("form");
+      setVarsLockedReason(null);
+    } else {
+      setVarsRows([]);
+      setVarsMode("json");
+      setVarsLockedReason("变量包含嵌套对象或数组，已自动锁定 JSON 模式以保持无损");
+    }
 
-    setCleanupMode("form");
-    setCleanupValue([]);
-    setCleanupJsonText("[]");
-    setCleanupLockedReason(null);
-    setOutputTemplateMounts([]);
+    const rawSteps = (draft.steps ?? []) as PlaybookStep[];
+    const stepLossless = checkStepsLossless(rawSteps);
+    setStepsJsonText(JSON.stringify(rawSteps, null, 2));
+    if (stepLossless.ok) {
+      setStepsValue(JSON.parse(JSON.stringify(rawSteps)));
+      setStepsMode("form");
+      setStepsLockedReason(null);
+    } else {
+      setStepsValue([]);
+      setStepsMode("json");
+      setStepsLockedReason(stepLossless.reason ?? "包含高级配置，已锁定高级 JSON 模式");
+    }
+
+    const rawCleanup = (draft.on_failure_steps ?? []) as PlaybookStep[];
+    const cleanupLossless = checkStepsLossless(rawCleanup);
+    setCleanupJsonText(JSON.stringify(rawCleanup, null, 2));
+    if (cleanupLossless.ok) {
+      setCleanupValue(JSON.parse(JSON.stringify(rawCleanup)));
+      setCleanupMode("form");
+      setCleanupLockedReason(null);
+    } else {
+      setCleanupValue([]);
+      setCleanupMode("json");
+      setCleanupLockedReason(cleanupLossless.reason ?? "包含高级配置，已锁定高级 JSON 模式");
+    }
+
+    setOutputTemplateMounts([...(draft.output_template_mounts ?? [])]);
     setSelectedAddTplId(undefined);
-
     setEditOpen(true);
   };
 
+  const openCreateModal = () => {
+    editorSessionRef.current += 1;
+    const initialDraft = buildInitialWizardDraft(
+      playbooksData?.items ?? [],
+      "single_sequence"
+    );
+    setWizardSubmitError(null);
+    setWizardInitialDraft(initialDraft);
+    setWizardOpen(true);
+  };
+
+  const handleClonePlaybook = (record: Playbook) => {
+    const existingCodes = (playbooksData?.items ?? []).map((p) => p.code);
+    const clonedDraft = buildClonedPlaybookDraft(record, existingCodes);
+    if (clonedDraft.requiresExpertMode) {
+      openExpertModalFromDraft(clonedDraft);
+      return;
+    }
+    editorSessionRef.current += 1;
+    setWizardSubmitError(null);
+    setWizardInitialDraft(clonedDraft);
+    setWizardOpen(true);
+  };
+
   const openEditModal = (record: Playbook) => {
+    editorSessionRef.current += 1;
     setEditRecord(record);
+    setEditActiveTab("basic");
+    setFormErrorMsg(null);
+    setExpertDraftBanner(null);
+    setEditHighlightStepIndex(null);
+    setCleanupHighlightStepIndex(null);
     const rolesList: RoleRowForm[] = Object.entries(record.roles ?? {}).map(
       ([role_name, cfg]) => ({
         role_name,
@@ -1143,24 +1294,64 @@ export function Playbooks() {
     }
   };
 
+  const handleFormFinishFailed = (errorInfo: {
+    errorFields?: Array<{ name: (string | number)[]; errors: string[] }>;
+  }) => {
+    const firstErr = errorInfo.errorFields?.[0];
+    const rootField = String(firstErr?.name?.[0] ?? "");
+    const targetTab = rootField === "roles_list" ? "roles" : "basic";
+    setEditActiveTab(targetTab);
+    const firstMsg = firstErr?.errors?.[0] || "请检查表单中的必填项";
+    const totalCount = errorInfo.errorFields?.length ?? 1;
+    const summary =
+      totalCount > 1
+        ? `表单校验未通过（共 ${totalCount} 项），已自动跳转至对应页签：${firstMsg}`
+        : `表单校验未通过，已自动跳转至对应页签：${firstMsg}`;
+    setFormErrorMsg(summary);
+    message.error(firstMsg);
+  };
+
   const handleSavePlaybook = (submittedVals: Record<string, unknown>) => {
+    if (createMut.isPending || updateMut.isPending) return;
+    setFormErrorMsg(null);
+    setEditHighlightStepIndex(null);
+    setCleanupHighlightStepIndex(null);
+    let parseStage: "basic" | "steps" | "cleanup" = "basic";
     try {
       // CR-C07：合并全表单 store（含未切换 Tab 字段），杜绝直接保存基础信息时清空角色
       const vals: Record<string, unknown> = {
         ...form.getFieldsValue(true),
         ...submittedVals,
       };
+      // CR-06：编辑原本 roles 为空 / steps 为空的存量记录且保持为空时放行，不强迫自动补填；新建及原本非空记录维持非空校验
+      const requireNonEmptyRoles =
+        !editRecord || Object.keys(editRecord.roles ?? {}).length > 0;
+      const requireNonEmptySteps =
+        !editRecord || (editRecord.steps ?? []).length > 0;
+
+      const rolesList = (vals.roles_list as RoleRowForm[]) ?? [];
+      const { issues: roleIssues, definedRoleNames } = validateRolesList(
+        rolesList,
+        {
+          taskSetMap,
+          taskSetsLoaded,
+          requireNonEmpty: requireNonEmptyRoles,
+        }
+      );
+      if (roleIssues.length > 0) {
+        const firstRoleErr = roleIssues[0];
+        setEditActiveTab("roles");
+        setFormErrorMsg(firstRoleErr.message);
+        message.error(firstRoleErr.message);
+        return;
+      }
+
       const roles: Record<string, PlaybookRoleConfig> = {};
-      for (const r of (vals.roles_list as RoleRowForm[]) ?? []) {
+      for (const r of rolesList) {
         const name = (r.role_name || "").trim();
-        if (!name) continue;
         const mode = r.mode ?? "by_tags";
         if (mode === "by_task_set") {
-          const tsId = r.task_set_id;
-          if (typeof tsId !== "number" || !Number.isInteger(tsId) || tsId < 1) {
-            message.error(`角色 "${name}" 请选择一个有效的任务集合`);
-            return;
-          }
+          const tsId = r.task_set_id!;
           roles[name] = {
             selector: {
               mode: "by_task_set",
@@ -1192,19 +1383,58 @@ export function Playbooks() {
         }
       }
 
+      parseStage = "basic";
       const vars =
         varsMode === "json"
           ? JSON.parse(varsJsonText || "{}")
           : rowsToVarsObject(varsRows);
+      parseStage = "steps";
       const steps =
         stepsMode === "json" ? JSON.parse(stepsJsonText || "[]") : stepsValue;
+      parseStage = "cleanup";
       const on_failure_steps =
         cleanupMode === "json"
           ? JSON.parse(cleanupJsonText || "[]")
           : cleanupValue;
 
+      const stepIssues = validateStepsAgainstRoles(steps, definedRoleNames, {
+        tabKey: "steps",
+        requireNonEmpty: requireNonEmptySteps,
+      });
+      if (stepIssues.length > 0) {
+        const firstStepErr = stepIssues[0];
+        setEditActiveTab("steps");
+        setEditHighlightStepIndex(
+          stepsMode === "form" ? (firstStepErr.stepIndex ?? null) : null
+        );
+        setFormErrorMsg(firstStepErr.message);
+        message.error(firstStepErr.message);
+        return;
+      }
+
+      const cleanupIssues = validateStepsAgainstRoles(
+        on_failure_steps,
+        definedRoleNames,
+        {
+          tabKey: "cleanup",
+          requireNonEmpty: false,
+        }
+      );
+      if (cleanupIssues.length > 0) {
+        const firstCleanupErr = cleanupIssues[0];
+        setEditActiveTab("cleanup");
+        setCleanupHighlightStepIndex(
+          cleanupMode === "form" ? (firstCleanupErr.stepIndex ?? null) : null
+        );
+        setFormErrorMsg(firstCleanupErr.message);
+        message.error(firstCleanupErr.message);
+        return;
+      }
+
       const scheduleErr = validateScheduleQuotaValue(scheduleQuota);
       if (scheduleErr) {
+        setEditActiveTab("schedule");
+        setFormErrorMsg(scheduleErr);
         message.error(scheduleErr);
         return;
       }
@@ -1241,13 +1471,17 @@ export function Playbooks() {
         output_template_mounts: outputTemplateMounts,
       };
 
+      const sessionId = editorSessionRef.current;
       if (editRecord) {
-        updateMut.mutate({ id: editRecord.id, ...payload });
+        updateMut.mutate({ id: editRecord.id, payload, sessionId });
       } else {
-        createMut.mutate(payload);
+        createMut.mutate({ payload, sessionId, source: "expert" });
       }
     } catch (err) {
-      message.error(`JSON 格式解析失败：${(err as Error).message}`);
+      const errMsg = `JSON 格式解析失败：${(err as Error).message}`;
+      setEditActiveTab(parseStage);
+      setFormErrorMsg(errMsg);
+      message.error(errMsg);
     }
   };
 
@@ -1520,13 +1754,21 @@ export function Playbooks() {
             onChange={(next) => {
               if (isCleanup) {
                 setCleanupValue(next);
+                setCleanupHighlightStepIndex(null);
               } else {
                 setStepsValue(next);
+                setEditHighlightStepIndex(null);
               }
             }}
             roleNames={currentRoleNames}
             isCleanup={isCleanup}
             idPrefix={isCleanup ? "cleanup" : "step"}
+            defaultSimplified={true}
+            roleMetaMap={currentRoleMetaMap}
+            availableVarHints={currentVarKeys}
+            highlightStepIndex={
+              isCleanup ? cleanupHighlightStepIndex : editHighlightStepIndex
+            }
           />
         ) : (
           <Input.TextArea
@@ -1933,6 +2175,12 @@ export function Playbooks() {
       render: (_: unknown, record: Playbook) => {
         const moreItems: MenuProps["items"] = [
           {
+            key: "clone",
+            icon: <CopyOutlined />,
+            label: "复制为新剧本",
+            onClick: () => handleClonePlaybook(record),
+          },
+          {
             key: "runs",
             icon: <HistoryOutlined />,
             label: "运行记录",
@@ -2232,20 +2480,100 @@ export function Playbooks() {
         />
       </Card>
 
-      {/* 新建 / 编辑剧本弹窗 */}
+      {/* 3 步新建 / 复制协同剧本向导 */}
+      <PlaybookCreateWizard
+        open={wizardOpen}
+        initialDraft={wizardInitialDraft}
+        allPlaybooks={allPlaybooks}
+        allAccounts={allAccounts}
+        accountsTotal={accountsTotal}
+        allTaskSets={allTaskSets}
+        taskSetsLoading={taskSetsLoading}
+        taskSetsError={taskSetsError}
+        taskSetsLoaded={taskSetsLoaded}
+        onRefetchTaskSets={() => void refetchTaskSets()}
+        appTimezone={defaultAppTimezone}
+        submitting={createMut.isPending}
+        submitError={wizardSubmitError}
+        submitErrorSeq={wizardSubmitErrorSeq}
+        onClearSubmitError={() => setWizardSubmitError(null)}
+        onCancel={() => {
+          if (createMut.isPending) return;
+          editorSessionRef.current += 1;
+          setWizardOpen(false);
+          setWizardInitialDraft(null);
+          setWizardSubmitError(null);
+        }}
+        onSwitchToExpert={(draft) => {
+          if (createMut.isPending) return;
+          openExpertModalFromDraft(draft);
+        }}
+        onSubmit={(payload) => {
+          if (createMut.isPending) return;
+          setWizardSubmitError(null);
+          createMut.mutate({
+            payload,
+            sessionId: editorSessionRef.current,
+            source: "wizard",
+          });
+        }}
+      />
+
+      {/* 完整专业视图：新建 / 编辑剧本弹窗 */}
       <Modal
-        title={editRecord ? `编辑剧本：${editRecord.name}` : "新建协同剧本"}
+        title={editRecord ? `编辑剧本：${editRecord.name}` : "新建协同剧本（完整专业视图）"}
         open={editOpen}
         width={1060}
+        style={{ maxWidth: "calc(100vw - 24px)" }}
+        closable={!(createMut.isPending || updateMut.isPending)}
+        maskClosable={!(createMut.isPending || updateMut.isPending)}
+        keyboard={!(createMut.isPending || updateMut.isPending)}
+        cancelButtonProps={{ disabled: createMut.isPending || updateMut.isPending }}
         onCancel={() => {
+          if (createMut.isPending || updateMut.isPending) return;
+          editorSessionRef.current += 1;
           setEditOpen(false);
           setEditRecord(null);
+          setFormErrorMsg(null);
+          setExpertDraftBanner(null);
+          setEditHighlightStepIndex(null);
+          setCleanupHighlightStepIndex(null);
         }}
-        onOk={() => form.submit()}
+        onOk={() => {
+          if (createMut.isPending || updateMut.isPending) return;
+          form.submit();
+        }}
         confirmLoading={createMut.isPending || updateMut.isPending}
       >
-        <Form form={form} layout="vertical" onFinish={handleSavePlaybook}>
+        {expertDraftBanner && (
+          <Alert
+            type="info"
+            showIcon
+            closable
+            style={{ marginBottom: 12 }}
+            message={expertDraftBanner}
+            onClose={() => setExpertDraftBanner(null)}
+          />
+        )}
+        {formErrorMsg && (
+          <Alert
+            type="error"
+            showIcon
+            closable
+            style={{ marginBottom: 12 }}
+            message={formErrorMsg}
+            onClose={() => setFormErrorMsg(null)}
+          />
+        )}
+        <Form
+          form={form}
+          layout="vertical"
+          onFinish={handleSavePlaybook}
+          onFinishFailed={handleFormFinishFailed}
+        >
           <Tabs
+            activeKey={editActiveTab}
+            onChange={setEditActiveTab}
             items={[
               {
                 key: "basic",
@@ -2253,68 +2581,127 @@ export function Playbooks() {
                 forceRender: true,
                 children: (
                   <>
-                    <Space style={{ width: "100%" }} size="middle" align="start">
+                    <Space style={{ width: "100%" }} size="middle" align="start" wrap>
                       <Form.Item
                         name="code"
                         label="剧本唯一 Code"
-                        rules={[{ required: true, message: "必填" }]}
-                        style={{ flex: 1 }}
+                        rules={[{ required: true, whitespace: true, message: "请填写剧本唯一 Code" }]}
+                        style={{ flex: 1, minWidth: 220 }}
                       >
                         <Input placeholder="如 custom_team_checkin" />
                       </Form.Item>
                       <Form.Item
                         name="name"
                         label="剧本名称"
-                        rules={[{ required: true, message: "必填" }]}
-                        style={{ flex: 2 }}
+                        rules={[{ required: true, whitespace: true, message: "请填写剧本名称" }]}
+                        style={{ flex: 2, minWidth: 240 }}
                       >
                         <Input placeholder="如 协同签到" />
-                      </Form.Item>
-                    </Space>
-                    <Form.Item name="description" label="描述">
-                      <Input />
-                    </Form.Item>
-                    <Space style={{ width: "100%" }} size="middle" align="start">
-                      <Form.Item name="group_id" label="目标群组" style={{ flex: 1 }}>
-                        <GroupSelect
-                          allowClear
-                          fallbackGroupName={editRecord?.group_name}
-                        />
-                      </Form.Item>
-                      <Form.Item name="bot_identifier" label="目标机器人（@用户名或数字 ID）" style={{ flex: 1 }}>
-                        <Input placeholder="@your_game_bot" />
-                      </Form.Item>
-                    </Space>
-                    <Space size="large" wrap>
-                      <Form.Item name="exclusive_lock" label="执行时锁定账号防冲突" valuePropName="checked">
-                        <Switch />
-                      </Form.Item>
-                      <Form.Item name="max_lock_ttl_seconds" label="最长锁定保护（秒）">
-                        <InputNumber min={30} max={86400} />
-                      </Form.Item>
-                      <Form.Item
-                        name="cancel_queued_conflict_tasks"
-                        label="执行时取消同账号冲突排队任务"
-                        valuePropName="checked"
-                      >
-                        <Switch />
-                      </Form.Item>
-                      <Form.Item
-                        name="normalize_dot_prefix"
-                        label="自动把开头中文句号转为英文点（。→.）"
-                        valuePropName="checked"
-                      >
-                        <Switch />
                       </Form.Item>
                       <Form.Item name="is_active" label="启用剧本" valuePropName="checked">
                         <Switch />
                       </Form.Item>
                     </Space>
-                    <Form.Item
-                      name="human_verify_keywords"
-                      label="反挂机验证暂停关键词（命中即停号并中止，严禁自动解题）"
-                    >
-                      <Select mode="tags" />
+                    <Form.Item name="description" label="描述">
+                      <Input />
+                    </Form.Item>
+                    <Space style={{ width: "100%" }} size="middle" align="start" wrap>
+                      <Form.Item name="group_id" label="目标群组" style={{ flex: 1, minWidth: 240 }}>
+                        <GroupSelect
+                          allowClear
+                          fallbackGroupName={editRecord?.group_name}
+                        />
+                      </Form.Item>
+                      <Form.Item
+                        name="bot_identifier"
+                        label="目标机器人（@用户名或数字 ID）"
+                        style={{ flex: 1, minWidth: 240 }}
+                      >
+                        <Input placeholder="@your_game_bot" />
+                      </Form.Item>
+                    </Space>
+
+                    <Form.Item noStyle shouldUpdate>
+                      {() => {
+                        const exLock = form.getFieldValue("exclusive_lock");
+                        const lockTtl = form.getFieldValue("max_lock_ttl_seconds");
+                        const cancelConflict = form.getFieldValue("cancel_queued_conflict_tasks");
+                        const normDot = form.getFieldValue("normalize_dot_prefix");
+                        const hvKws = (form.getFieldValue("human_verify_keywords") ?? []) as string[];
+                        let customRiskCount = 0;
+                        if (exLock === false) customRiskCount += 1;
+                        if (lockTtl != null && Number(lockTtl) !== 600) customRiskCount += 1;
+                        if (cancelConflict === true) customRiskCount += 1;
+                        if (normDot === false) customRiskCount += 1;
+                        if (
+                          hvKws.length !== DEFAULT_HUMAN_VERIFY_KEYWORDS.length ||
+                          hvKws.some((k, idx) => k !== DEFAULT_HUMAN_VERIFY_KEYWORDS[idx])
+                        ) {
+                          customRiskCount += 1;
+                        }
+                        return (
+                          <Collapse
+                            size="small"
+                            style={{ marginBottom: 14 }}
+                            items={[
+                              {
+                                key: "risk_controls",
+                                forceRender: true,
+                                label: (
+                                  <Space size={6}>
+                                    <span>风控锁、前缀规范化与反挂机词（低频高级项）</span>
+                                    {customRiskCount > 0 && (
+                                      <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                                        已自定义 {customRiskCount} 项
+                                      </Tag>
+                                    )}
+                                  </Space>
+                                ),
+                                children: (
+                                  <>
+                                    <Space size="large" wrap>
+                                      <Form.Item
+                                        name="exclusive_lock"
+                                        label="执行时锁定账号防冲突"
+                                        valuePropName="checked"
+                                      >
+                                        <Switch />
+                                      </Form.Item>
+                                      <Form.Item
+                                        name="max_lock_ttl_seconds"
+                                        label="最长锁定保护（秒）"
+                                      >
+                                        <InputNumber min={30} max={86400} />
+                                      </Form.Item>
+                                      <Form.Item
+                                        name="cancel_queued_conflict_tasks"
+                                        label="执行时取消同账号冲突排队任务"
+                                        valuePropName="checked"
+                                      >
+                                        <Switch />
+                                      </Form.Item>
+                                      <Form.Item
+                                        name="normalize_dot_prefix"
+                                        label="自动把开头中文句号转为英文点（。→.）"
+                                        valuePropName="checked"
+                                      >
+                                        <Switch />
+                                      </Form.Item>
+                                    </Space>
+                                    <Form.Item
+                                      name="human_verify_keywords"
+                                      label="反挂机验证暂停关键词（命中即停号并中止，严禁自动解题）"
+                                      style={{ marginBottom: 0 }}
+                                    >
+                                      <Select mode="tags" />
+                                    </Form.Item>
+                                  </>
+                                ),
+                              },
+                            ]}
+                          />
+                        );
+                      }}
                     </Form.Item>
 
                     <Card
@@ -2455,18 +2842,6 @@ export function Playbooks() {
                 ),
               },
               {
-                key: "schedule",
-                label: "定时与周期配额",
-                forceRender: true,
-                children: (
-                  <PlaybookScheduleEditor
-                    value={scheduleQuota}
-                    onChange={setScheduleQuota}
-                    appTimezone={editRecord?.app_timezone ?? defaultAppTimezone}
-                  />
-                ),
-              },
-              {
                 key: "roles",
                 label: "角色与账号池",
                 forceRender: true,
@@ -2513,7 +2888,7 @@ export function Playbooks() {
                               <Form.Item
                                 name={[field.name, "role_name"]}
                                 label="角色名"
-                                rules={[{ required: true, message: "必填" }]}
+                                rules={[{ required: true, whitespace: true, message: "请填写角色名" }]}
                                 style={{ width: 130 }}
                               >
                                 <Input placeholder="leader / members" />
@@ -2607,9 +2982,16 @@ export function Playbooks() {
                                         <Form.Item
                                           name={[field.name, "exclude_tags"]}
                                           label="排除标签"
-                                          style={{ width: 150 }}
+                                          style={{ width: 160 }}
                                         >
-                                          <Select mode="tags" />
+                                          <Select
+                                            mode="tags"
+                                            placeholder="选择或输入标签"
+                                            options={availableAccountTags.map((t) => ({
+                                              value: t.value,
+                                              label: t.label,
+                                            }))}
+                                          />
                                         </Form.Item>
                                       </>
                                     );
@@ -2619,16 +3001,30 @@ export function Playbooks() {
                                       <Form.Item
                                         name={[field.name, "required_tags"]}
                                         label="必须标签"
-                                        style={{ width: 200 }}
+                                        style={{ width: 210 }}
                                       >
-                                        <Select mode="tags" placeholder="如 大号 / 协同小号" />
+                                        <Select
+                                          mode="tags"
+                                          placeholder="选择已有标签或直接输入"
+                                          options={availableAccountTags.map((t) => ({
+                                            value: t.value,
+                                            label: t.label,
+                                          }))}
+                                        />
                                       </Form.Item>
                                       <Form.Item
                                         name={[field.name, "exclude_tags"]}
                                         label="排除标签"
-                                        style={{ width: 150 }}
+                                        style={{ width: 160 }}
                                       >
-                                        <Select mode="tags" />
+                                        <Select
+                                          mode="tags"
+                                          placeholder="选择或输入标签"
+                                          options={availableAccountTags.map((t) => ({
+                                            value: t.value,
+                                            label: t.label,
+                                          }))}
+                                        />
                                       </Form.Item>
                                     </>
                                   );
@@ -2676,6 +3072,67 @@ export function Playbooks() {
                                 <Switch />
                               </Form.Item>
                             </Space>
+                            <Form.Item noStyle shouldUpdate>
+                              {() => {
+                                const roleVal = form.getFieldValue([
+                                  "roles_list",
+                                  field.name,
+                                ]) as RoleRowForm | undefined;
+                                if (!roleVal) return null;
+                                const est = estimateRoleAccounts(
+                                  roleVal,
+                                  allAccounts,
+                                  accountsTotal,
+                                  taskSetMap
+                                );
+                                return (
+                                  <div
+                                    style={{
+                                      marginTop: 6,
+                                      padding: "5px 10px",
+                                      borderRadius: 6,
+                                      background: est.isInsufficient ? "#fffbe6" : "#f8fafc",
+                                      border: `1px solid ${
+                                        est.isInsufficient ? "#ffe58f" : "#e2e8f0"
+                                      }`,
+                                      fontSize: 12,
+                                      display: "flex",
+                                      justifyContent: "space-between",
+                                      alignItems: "center",
+                                      flexWrap: "wrap",
+                                      gap: 6,
+                                    }}
+                                  >
+                                    <Space size={6} wrap>
+                                      {est.isInsufficient ? (
+                                        <WarningOutlined style={{ color: "#d97706" }} />
+                                      ) : (
+                                        <CheckCircleOutlined style={{ color: "#16a34a" }} />
+                                      )}
+                                      <span>
+                                        静态预计命中 <strong>{est.matchedCount}</strong> 个可用账号
+                                        {roleVal.limit ? `（最多选取 ${est.cappedCount} 个）` : ""}
+                                      </span>
+                                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                        · {est.modeNote}
+                                      </Typography.Text>
+                                    </Space>
+                                    <Space size={6} wrap>
+                                      {est.isInsufficient && (
+                                        <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                                          低于最少人数 {est.minCount}
+                                        </Tag>
+                                      )}
+                                      {est.isTruncated && est.truncationNote && (
+                                        <Tag color="processing" style={{ marginInlineEnd: 0 }}>
+                                          {est.truncationNote}
+                                        </Tag>
+                                      )}
+                                    </Space>
+                                  </div>
+                                );
+                              }}
+                            </Form.Item>
                             <Form.Item noStyle shouldUpdate>
                               {() => {
                                 const rMode =
@@ -2754,6 +3211,18 @@ export function Playbooks() {
                 label: "主步骤流",
                 forceRender: true,
                 children: renderDualModeStepsTab(false),
+              },
+              {
+                key: "schedule",
+                label: "定时与周期配额",
+                forceRender: true,
+                children: (
+                  <PlaybookScheduleEditor
+                    value={scheduleQuota}
+                    onChange={setScheduleQuota}
+                    appTimezone={editRecord?.app_timezone ?? defaultAppTimezone}
+                  />
+                ),
               },
               {
                 key: "output_templates",
