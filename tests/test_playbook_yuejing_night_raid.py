@@ -3240,3 +3240,517 @@ async def test_ac09_capacity_precheck_imported_5player_template_and_real_rate_li
             assert r["allowed"] is True
     finally:
         await engine.dispose()
+
+
+# ============================================================================
+# 真实群聊 Bot 原文回归：5人自动入城 / 3轮查访 / 分兵迎战 / 教主回合 / 30s 超时
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_yuejing_real_bot_wording_and_timeout_regression(monkeypatch):
+    """对齐真实群聊截图与录屏原文，回归 5 人自动入城、3 人入城防旧消息串读、3 轮查访、分兵迎战、教主 5 回合及 6 处 30s 超时。"""
+    engine, raw_factory = await _make_db()
+    tracker = _TrackingSessionFactory(raw_factory)
+    _patch_fast_runtime(monkeypatch)
+    try:
+        bundle_dict = _load_yuejing_bundle_dict()
+        assert "真凰符" not in json.dumps(bundle_dict, ensure_ascii=False)
+
+        # 1. 静态核验 6 个 send_command 的 wait_reply.timeout_seconds 均为 30，且 members_join/enter_city 不保留旧回复
+        raw_steps = bundle_dict["playbooks"][0]["steps"]
+        flat_steps: dict[str, dict[str, Any]] = {}
+
+        def _collect(step_list: list[dict[str, Any]]) -> None:
+            for item in step_list:
+                flat_steps[item["id"]] = item
+                if item.get("type") == "loop" and isinstance(item.get("steps"), list):
+                    _collect(item["steps"])
+
+        _collect(raw_steps)
+        expected_timeout_steps = [
+            "open_gather",
+            "members_join",
+            "enter_city",
+            "send_visit",
+            "send_palace_challenge",
+            "send_boss_action",
+        ]
+        for sid in expected_timeout_steps:
+            assert flat_steps[sid]["wait_reply"]["timeout_seconds"] == 30
+        assert flat_steps["members_join"]["wait_reply"].get("keep_reply_for_wait") is True
+        assert flat_steps["enter_city"]["wait_reply"].get("keep_reply_for_wait") is True
+        assert flat_steps["wait_visit_ready"].get("when") is None
+        assert flat_steps["wait_visit_settle"].get("required_vars") == ["visit_settled"]
+
+        # 2. 导入模板并准备 5 名不同五行账号
+        elements_by_id = {1: "金", 2: "土", 3: "木", 4: "水", 5: "土"}
+        async with raw_factory() as db:
+            for aid in range(1, 6):
+                db.add(
+                    Account(
+                        id=aid,
+                        owner_user_id=1,
+                        name=f"实机道友{aid}",
+                        session_data=f"real_yj_s{aid}",
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                        tags_json='["大号"]' if aid == 1 else '["副本小号"]',
+                        custom_vars_json=json.dumps({"elements": elements_by_id[aid]}, ensure_ascii=False),
+                    )
+                )
+            await db.commit()
+
+            bundle = CommandSetBundle.model_validate(bundle_dict)
+            await CommandSetService.import_bundle(db, owner_user_id=1, bundle=bundle, dry_run=False)
+            await db.commit()
+            pb = await PlaybookService.get_by_code(db, 1, "dungeon_yuejing_night")
+            assert pb is not None
+            pb.steps_json = json.dumps(
+                _shorten_step_delays(json.loads(pb.steps_json)), ensure_ascii=False
+            )
+            await db.commit()
+            pb_id = pb.id
+
+        sess_map = {f"real_yj_s{i}": i for i in range(1, 6)}
+
+        # ---- 场景 1：5 人满员自动入城（仅使用真实 Bot 原文，不含旧测试兼容词）----
+        bus_5 = _YuejingFakeBus(tracker=tracker)
+        for aid in range(1, 6):
+            bus_5.register_account(
+                aid, 8100 + aid, "leader01" if aid == 1 else f"member0{aid}", f"实机道友{aid}"
+            )
+
+        state_5 = {"joins": 0, "visit_round": 1, "visit_votes": 0, "palace_hits": 0, "boss_round": 1, "boss_hits": 0}
+        omens_5 = [
+            OMEN_1_BLOOD_WALL,
+            OMEN_3_CLAW_CROUCH,
+            OMEN_5_DRAIN_POOL,
+            OMEN_2_BLOOD_COCOON,
+            OMEN_4_CLAW_SHADOW,
+        ]
+
+        def _on_send_real_5(b: _YuejingFakeBus, aid: int, mid: int, text: str):
+            b.post_outsider_message(".打坐")
+            if text == ".夜探越京":
+                b.post_bot_message(OPEN_GATHER_RULE_REPLY, reply_to_msg_id=mid)
+            elif text == ".同往":
+                state_5["joins"] += 1
+                if state_5["joins"] < 4:
+                    b.post_bot_message(
+                        f"@member0{aid} 加入越京夜行（{state_5['joins'] + 1}/5）",
+                        reply_to_msg_id=mid,
+                    )
+                else:
+                    b.post_bot_message(
+                        "@member05 加入越京夜行（5/5），满 5 人将进入 25 秒确认倒计时！",
+                        reply_to_msg_id=mid,
+                    )
+                    # 真实 5 人自动入城原文（不含旧模板的「潜入越京」「第1轮」「【越京夜行·查访】」）
+                    b.post_bot_message(
+                        "【越京夜行】夜色里，@leader01 @member02 @member03 @member04 @member05 潜入越国京城。"
+                        "城门戒备森严，众人分头暗探。\n"
+                        "第 1/3 轮查访：.查访 地点（60 秒，1.秦府夜宴 2.散修集市 3.城南道观 4.小王爷府）"
+                    )
+            elif text.startswith(".查访 "):
+                state_5["visit_votes"] += 1
+                r = state_5["visit_round"]
+                loc_names = {1: "散修集市", 2: "小王爷府", 3: "秦府夜宴"}
+                if state_5["visit_votes"] < 5:
+                    # 仅返回「记下了」与「人已选」，校验新增关键词生效
+                    b.post_bot_message(
+                        f"记下了：地点已定（{state_5['visit_votes']}/5 人已选）。",
+                        reply_to_msg_id=mid,
+                    )
+                else:
+                    state_5["visit_votes"] = 0
+                    state_5["visit_round"] += 1
+                    if r == 1:
+                        # 真实群聊截图原文（不含「查访结果」「第2轮」）
+                        b.post_bot_message(
+                            "记下了：散修集市（5/5 人已选）。\n"
+                            "【越京夜行·查访】散修集市：打听到四血侍动向（看清四血侍的五行，惊动 +10）\n"
+                            "第 2/3 轮：.查访 秦府夜宴 城南道观 小王爷府。惊动 30。",
+                            reply_to_msg_id=mid,
+                        )
+                    elif r == 2:
+                        b.post_bot_message(
+                            "记下了：小王爷府（5/5 人已选）。\n"
+                            "【越京夜行·查访】小王爷府：截获血煞密函（惊动 +10）\n"
+                            "第 3/3 轮：.查访 秦府夜宴 城南道观。惊动 40。",
+                            reply_to_msg_id=mid,
+                        )
+                    else:
+                        b.post_bot_message(
+                            f"记下了：{loc_names[r]}（5/5 人已选）。\n"
+                            "【越京夜行·查访】秦府夜宴：借夜宴掩护潜入王宫（惊动 -15）\n"
+                            "【越京夜行·闯宫】王宫四殿各有一名血侍：青纹（木） 铁罗（水） 冰妖（土） 叶蛇（火）",
+                            reply_to_msg_id=mid,
+                        )
+            elif text.startswith(".迎战 "):
+                state_5["palace_hits"] += 1
+                if state_5["palace_hits"] < 5:
+                    # 真实「分兵：」回复（不含「迎战」「击退」「镇压」）
+                    b.post_bot_message(
+                        "分兵：青纹：@leader01 铁罗：@member02 冰妖：@member03 叶蛇：@member04",
+                        reply_to_msg_id=mid,
+                    )
+                else:
+                    # 末位附带【越京夜行·四殿战报】与【越京夜行·教主】及「第 1/5 回合」
+                    b.post_bot_message(
+                        "分兵：青纹：@leader01 @member05 铁罗：@member02 冰妖：@member03 叶蛇：@member04\n"
+                        "【越京夜行·四殿战报】四殿同时告破，直逼血祭大殿！\n"
+                        f"【越京夜行·教主】第 1/5 回合：{omens_5[0]}",
+                        reply_to_msg_id=mid,
+                    )
+            elif text in (".破幕", ".闪身", ".强攻"):
+                state_5["boss_hits"] += 1
+                if state_5["boss_hits"] < 5:
+                    # 仅含「记下了」「人已选」，不含动作词与旧词「已出招」
+                    b.post_bot_message(
+                        f"记下了：出手已定（{state_5['boss_hits']}/5 人已选）。",
+                        reply_to_msg_id=mid,
+                    )
+                else:
+                    br = state_5["boss_round"]
+                    state_5["boss_hits"] = 0
+                    state_5["boss_round"] += 1
+                    if br < 5:
+                        # 真实标题【越京夜行·第 N 回合】与「第 N+1/5 回合」（不含【越京夜行·黑煞教主】与「第2回合」）
+                        b.post_bot_message(
+                            f"记下了：出手已定（5/5 人已选）。\n"
+                            f"【越京夜行·第 {br} 回合】众人合力压制血煞！\n"
+                            f"第 {br + 1}/5 回合：{omens_5[br]}",
+                            reply_to_msg_id=mid,
+                        )
+                    else:
+                        b.post_bot_message(
+                            "记下了：出手已定（5/5 人已选）。\n"
+                            "【越京夜行·第 5 回合】血阵崩碎！\n"
+                            "【越京夜行·战果】大获全胜！（本周 1/2）",
+                            reply_to_msg_id=mid,
+                        )
+
+        bus_5.on_send = _on_send_real_5
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s: asyncio.sleep(0, result=bus_5.make_client(sess_map[s])),
+        )
+
+        run_5 = await PlaybookExecutor().trigger_run(
+            pb_id, 1, tracker, ignore_quota_check=True, wait_completion=True
+        )
+        assert run_5 is not None and run_5.status == PlaybookRunStatus.COMPLETED
+        sent_5 = [(aid, txt) for aid, _mid, txt in bus_5.sent_log]
+        assert len(sent_5) == 50
+        assert all(".入城" not in txt for _, txt in sent_5)
+        assert all("真凰符" not in txt for _, txt in sent_5)
+        assert [(aid, txt) for aid, txt in sent_5 if txt.startswith(".查访 ")] == (
+            [(aid, ".查访 集市") for aid in range(1, 6)]
+            + [(aid, ".查访 小王爷府") for aid in range(1, 6)]
+            + [(aid, ".查访 秦府") for aid in range(1, 6)]
+        )
+        assert [(aid, txt) for aid, txt in sent_5 if txt.startswith(".迎战 ")] == [
+            (1, ".迎战 青纹"),
+            (2, ".迎战 铁罗"),
+            (3, ".迎战 冰妖"),
+            (4, ".迎战 叶蛇"),
+            (5, ".迎战 青纹"),
+        ]
+        assert [(aid, txt) for aid, txt in sent_5 if txt in (".破幕", ".闪身", ".强攻")] == [
+            (aid, cmd)
+            for cmd in (".破幕", ".闪身", ".强攻", ".破幕", ".闪身")
+            for aid in range(1, 6)
+        ]
+
+        # ---- 场景 2（R1）：3 人手动 .入城收到无引用、无 @ 的旧版入城裸广播，延迟首轮结算，断言结算前不提前发第二轮 ----
+        async with raw_factory() as db:
+            for aid in (4, 5):
+                acc = await db.get(Account, aid)
+                acc.is_active = False
+            await db.commit()
+
+        bus_3 = _YuejingFakeBus(tracker=tracker)
+        for aid in range(1, 4):
+            bus_3.register_account(
+                aid, 8100 + aid, "leader01" if aid == 1 else f"member0{aid}", f"实机道友{aid}"
+            )
+
+        state_3 = {
+            "visit_round": 1,
+            "visit_votes": 0,
+            "pending_visit_broadcast": None,
+            "pending_polls_left": 0,
+            "settled_rounds": set(),
+            "palace_hits": 0,
+            "boss_hits": 0,
+        }
+
+        def _on_send_real_3(b: _YuejingFakeBus, aid: int, mid: int, text: str):
+            if text == ".夜探越京":
+                b.post_bot_message(OPEN_GATHER_RULE_REPLY, reply_to_msg_id=mid)
+            elif text == ".同往":
+                b.post_bot_message(f"@member0{aid} 加入越京夜行", reply_to_msg_id=mid)
+            elif text == ".入城":
+                # 无 reply_to、无 @ 的旧版入城裸广播（触发 matched_via_broadcast=True），验证 wait_visit_ready 显式消费且首轮 wait_visit_settle 不误吞
+                b.post_bot_message("【越京夜行·查访】入城成功，第1轮查访开始！")
+            elif text.startswith(".查访 "):
+                if text == ".查访 小王爷府":
+                    assert 1 in state_3["settled_rounds"], "首轮查访结算广播未发出前不得提前发送第 2 轮查访"
+                elif text == ".查访 秦府":
+                    assert 2 in state_3["settled_rounds"], "第 2 轮查访结算广播未发出前不得提前发送第 3 轮查访"
+                state_3["visit_votes"] += 1
+                b.post_bot_message(
+                    f"记下了：地点已定（{state_3['visit_votes']}/3 人已选）。",
+                    reply_to_msg_id=mid,
+                )
+                if state_3["visit_votes"] == 3:
+                    r = state_3["visit_round"]
+                    state_3["visit_votes"] = 0
+                    state_3["visit_round"] += 1
+                    # 刻意延迟到 wait_visit_settle 多次轮询后才广播真实结算，若旧版入城裸广播未被消费或被误匹配则会在发送第 2 轮时立即断言失败
+                    state_3["pending_polls_left"] = 2
+                    if r == 1:
+                        state_3["pending_visit_broadcast"] = (
+                            1,
+                            "【越京夜行·查访】散修集市：探明四血侍五行（惊动 +10）\n"
+                            "第 2/3 轮：.查访 秦府夜宴 城南道观 小王爷府。惊动 30。",
+                        )
+                    elif r == 2:
+                        state_3["pending_visit_broadcast"] = (
+                            2,
+                            "【越京夜行·查访】小王爷府：探明教主布局（惊动 +10）\n"
+                            "第 3/3 轮：.查访 秦府夜宴 城南道观。惊动 40。",
+                        )
+                    else:
+                        state_3["pending_visit_broadcast"] = (
+                            3,
+                            "【越京夜行·查访】秦府夜宴：惊动 -15\n"
+                            "【越京夜行·闯宫】王宫四殿各有一名血侍：青纹（木） 铁罗（水） 冰妖（土） 叶蛇（火）",
+                        )
+            elif text.startswith(".迎战 "):
+                state_3["palace_hits"] += 1
+                b.post_bot_message(
+                    "分兵：青纹：@leader01 铁罗：@member02 冰妖：@member03",
+                    reply_to_msg_id=mid,
+                )
+                if state_3["palace_hits"] == 3:
+                    b.post_bot_message(
+                        "【越京夜行·四殿战报】三殿告破！\n"
+                        f"【越京夜行·教主】第 1/5 回合：{OMEN_6_DRAIN_SILK}"
+                    )
+            elif text in (".破幕", ".闪身", ".强攻"):
+                state_3["boss_hits"] += 1
+                b.post_bot_message(
+                    f"记下了：出手已定（{state_3['boss_hits']}/3 人已选）。",
+                    reply_to_msg_id=mid,
+                )
+                if state_3["boss_hits"] == 3:
+                    b.post_bot_message(
+                        "【越京夜行·第 1 回合】一击制胜！\n"
+                        "【越京夜行·战果】大获全胜！（本周 2/2）"
+                    )
+
+        def _on_get_real_3(b: _YuejingFakeBus, aid: int, min_id: int):
+            pending = state_3.get("pending_visit_broadcast")
+            if pending is not None and aid == 1:
+                if state_3["pending_polls_left"] > 0:
+                    state_3["pending_polls_left"] -= 1
+                    return
+                r_no, broadcast_txt = pending
+                state_3["pending_visit_broadcast"] = None
+                state_3["settled_rounds"].add(r_no)
+                b.post_bot_message(broadcast_txt)
+
+        bus_3.on_send = _on_send_real_3
+        bus_3.on_get_messages = _on_get_real_3
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s: asyncio.sleep(0, result=bus_3.make_client(sess_map[s])),
+        )
+
+        run_3 = await PlaybookExecutor().trigger_run(
+            pb_id, 1, tracker, ignore_quota_check=True, wait_completion=True
+        )
+        assert run_3 is not None and run_3.status == PlaybookRunStatus.COMPLETED
+        assert state_3["pending_visit_broadcast"] is None
+        assert state_3["settled_rounds"] == {1, 2, 3}
+
+        # 核验 wait_visit_ready 消费了入城裸广播，且 3 轮 wait_visit_settle 依次命中 第 2/3 轮 -> 第 3/3 轮 -> 【越京夜行·闯宫】
+        async with raw_factory() as db:
+            ready_steps_3 = list(
+                (
+                    await db.execute(
+                        select(PlaybookRunStep).where(
+                            PlaybookRunStep.run_id == run_3.id,
+                            PlaybookRunStep.step_id == "wait_visit_ready",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            settle_steps = list(
+                (
+                    await db.execute(
+                        select(PlaybookRunStep)
+                        .where(
+                            PlaybookRunStep.run_id == run_3.id,
+                            PlaybookRunStep.step_id.like("%wait_visit_settle%"),
+                        )
+                        .order_by(PlaybookRunStep.id.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert len(ready_steps_3) == 1 and ready_steps_3[0].status == PlaybookStepStatus.SUCCESS
+        assert "入城成功" in (ready_steps_3[0].bot_reply_text or "")
+        assert len(settle_steps) == 3
+        assert "第 2/3 轮" in (settle_steps[0].bot_reply_text or "")
+        assert "入城成功" not in (settle_steps[0].bot_reply_text or "")
+        assert "第1轮" not in (settle_steps[0].bot_reply_text or "")
+        assert "第 3/3 轮" in (settle_steps[1].bot_reply_text or "")
+        assert "【越京夜行·闯宫】" in (settle_steps[2].bot_reply_text or "")
+
+        # ---- 场景 3（R1）：5 人 .同往末位直接收到无引用、无 @ 的旧版入城裸广播（跳过 .入城），延迟首轮结算不误吞 ----
+        async with raw_factory() as db:
+            for aid in (4, 5):
+                acc = await db.get(Account, aid)
+                acc.is_active = True
+            await db.commit()
+
+        bus_5_direct_bc = _YuejingFakeBus(tracker=tracker)
+        for aid in range(1, 6):
+            bus_5_direct_bc.register_account(
+                aid, 8100 + aid, "leader01" if aid == 1 else f"member0{aid}", f"实机道友{aid}"
+            )
+
+        state_5b = {
+            "joins": 0,
+            "visit_round": 1,
+            "visit_votes": 0,
+            "pending_visit_broadcast": None,
+            "pending_polls_left": 0,
+            "settled_rounds": set(),
+            "palace_hits": 0,
+            "boss_hits": 0,
+        }
+
+        def _on_send_real_5b(b: _YuejingFakeBus, aid: int, mid: int, text: str):
+            if text == ".夜探越京":
+                b.post_bot_message(OPEN_GATHER_RULE_REPLY, reply_to_msg_id=mid)
+            elif text == ".同往":
+                state_5b["joins"] += 1
+                if state_5b["joins"] < 4:
+                    b.post_bot_message(f"@member0{aid} 加入越京夜行（{state_5b['joins'] + 1}/5）", reply_to_msg_id=mid)
+                else:
+                    # 末位队员直接收到无引用、无 @ 的旧版入城裸广播（不发倒计时，直接跳过 .入城）
+                    b.post_bot_message("【越京夜行·查访】入城成功，第1轮查访开始！")
+            elif text.startswith(".查访 "):
+                if text == ".查访 小王爷府":
+                    assert 1 in state_5b["settled_rounds"], "5人直入城裸广播下首轮结算前不得提前发第 2 轮"
+                elif text == ".查访 秦府":
+                    assert 2 in state_5b["settled_rounds"], "5人直入城裸广播下第 2 轮结算前不得提前发第 3 轮"
+                state_5b["visit_votes"] += 1
+                b.post_bot_message(
+                    f"记下了：地点已定（{state_5b['visit_votes']}/5 人已选）。",
+                    reply_to_msg_id=mid,
+                )
+                if state_5b["visit_votes"] == 5:
+                    r = state_5b["visit_round"]
+                    state_5b["visit_votes"] = 0
+                    state_5b["visit_round"] += 1
+                    state_5b["pending_polls_left"] = 2
+                    if r == 1:
+                        state_5b["pending_visit_broadcast"] = (
+                            1,
+                            "【越京夜行·查访】散修集市：探明四血侍五行（惊动 +10）\n"
+                            "第 2/3 轮：.查访 秦府夜宴 城南道观 小王爷府。惊动 30。",
+                        )
+                    elif r == 2:
+                        state_5b["pending_visit_broadcast"] = (
+                            2,
+                            "【越京夜行·查访】小王爷府：探明教主布局（惊动 +10）\n"
+                            "第 3/3 轮：.查访 秦府夜宴 城南道观。惊动 40。",
+                        )
+                    else:
+                        state_5b["pending_visit_broadcast"] = (
+                            3,
+                            "【越京夜行·查访】秦府夜宴：惊动 -15\n"
+                            "【越京夜行·闯宫】王宫四殿各有一名血侍：青纹（木） 铁罗（水） 冰妖（土） 叶蛇（火）",
+                        )
+            elif text.startswith(".迎战 "):
+                state_5b["palace_hits"] += 1
+                b.post_bot_message(
+                    "分兵：青纹：@leader01 铁罗：@member02 冰妖：@member03 叶蛇：@member04",
+                    reply_to_msg_id=mid,
+                )
+                if state_5b["palace_hits"] == 5:
+                    b.post_bot_message(
+                        "【越京夜行·四殿战报】四殿全破！\n"
+                        f"【越京夜行·教主】第 1/5 回合：{OMEN_1_BLOOD_WALL}"
+                    )
+            elif text in (".破幕", ".闪身", ".强攻"):
+                state_5b["boss_hits"] += 1
+                b.post_bot_message(
+                    f"记下了：出手已定（{state_5b['boss_hits']}/5 人已选）。",
+                    reply_to_msg_id=mid,
+                )
+                if state_5b["boss_hits"] == 5:
+                    b.post_bot_message(
+                        "【越京夜行·第 1 回合】一举破敌！\n"
+                        "【越京夜行·战果】大获全胜！（本周 2/2）"
+                    )
+
+        def _on_get_real_5b(b: _YuejingFakeBus, aid: int, min_id: int):
+            pending = state_5b.get("pending_visit_broadcast")
+            if pending is not None and aid == 1:
+                if state_5b["pending_polls_left"] > 0:
+                    state_5b["pending_polls_left"] -= 1
+                    return
+                r_no, broadcast_txt = pending
+                state_5b["pending_visit_broadcast"] = None
+                state_5b["settled_rounds"].add(r_no)
+                b.post_bot_message(broadcast_txt)
+
+        bus_5_direct_bc.on_send = _on_send_real_5b
+        bus_5_direct_bc.on_get_messages = _on_get_real_5b
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s: asyncio.sleep(0, result=bus_5_direct_bc.make_client(sess_map[s])),
+        )
+
+        run_5b = await PlaybookExecutor().trigger_run(
+            pb_id, 1, tracker, ignore_quota_check=True, wait_completion=True
+        )
+        assert run_5b is not None and run_5b.status == PlaybookRunStatus.COMPLETED
+        assert all(txt != ".入城" for _, _, txt in bus_5_direct_bc.sent_log)
+        assert state_5b["pending_visit_broadcast"] is None
+        assert state_5b["settled_rounds"] == {1, 2, 3}
+
+        async with raw_factory() as db:
+            settle_steps_5b = list(
+                (
+                    await db.execute(
+                        select(PlaybookRunStep)
+                        .where(
+                            PlaybookRunStep.run_id == run_5b.id,
+                            PlaybookRunStep.step_id.like("%wait_visit_settle%"),
+                        )
+                        .order_by(PlaybookRunStep.id.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert len(settle_steps_5b) == 3
+        assert "第 2/3 轮" in (settle_steps_5b[0].bot_reply_text or "")
+        assert "入城成功" not in (settle_steps_5b[0].bot_reply_text or "")
+        assert "第 3/3 轮" in (settle_steps_5b[1].bot_reply_text or "")
+        assert "【越京夜行·闯宫】" in (settle_steps_5b[2].bot_reply_text or "")
+    finally:
+        await engine.dispose()
