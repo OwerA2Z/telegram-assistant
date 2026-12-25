@@ -1,317 +1,171 @@
 import asyncio
-import multiprocessing
+import json
+from pathlib import Path
 import re
-import unicodedata
+import sys
 from typing import Any, Optional
 
 from app.core.config import get_settings
-
-MAX_REGEX_LENGTH = 300
-MAX_SAMPLE_TEXT_LENGTH = 2000
-
-# 静态检测明显灾难性回溯（嵌套量词，如 (a+)+, (a*)+, ([^x]+)*, (\w+){2,}）
-_NESTED_QUANTIFIER_RE = re.compile(
-    r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\s*\d+\s*,)"
+from app.services._regex_sandbox_worker import (
+    MAX_REGEX_LENGTH,
+    MAX_SAMPLE_TEXT_LENGTH,
+    READY_MARKER as _SUBPROCESS_READY_MARKER,
+    RegexValidationError,
+    _NESTED_QUANTIFIER_RE,
+    _normalize_keywords,
+    compute_retry_delay_seconds,
+    evaluate_reply_text,
+    validate_regex_pattern,
 )
 
+# 独立纯标准库 worker 路径：通过 `python -I -S` 启动，不导入 app.* 与任何三方依赖
+_SANDBOX_WORKER_PATH = Path(__file__).resolve().with_name("_regex_sandbox_worker.py")
+# 子进程解释器冷启动握手宽限（独立于正则匹配超时预算，防低配 VPS / 容器抖动误杀）
+_SUBPROCESS_STARTUP_TIMEOUT_SECONDS = 5.0
+_SUBPROCESS_TERM_GRACE_SECONDS = 0.2
+_SUBPROCESS_KILL_WAIT_SECONDS = 1.0
 
-class RegexValidationError(ValueError):
-    """正则校验失败或存在高危回溯风险。"""
-
-
-def validate_regex_pattern(pattern: str, *, allow_unsafe_nested: bool = False) -> None:
-    if not isinstance(pattern, str) or not pattern:
-        raise RegexValidationError("正则表达式不能为空")
-    if len(pattern) > MAX_REGEX_LENGTH:
-        raise RegexValidationError(f"正则表达式长度超出上限（最大 {MAX_REGEX_LENGTH} 字符）")
-    if not allow_unsafe_nested and _NESTED_QUANTIFIER_RE.search(pattern):
-        raise RegexValidationError("检测到高危嵌套量词正则，存在 ReDoS 回溯风险，已拒绝")
-    try:
-        re.compile(pattern)
-    except re.error as exc:
-        raise RegexValidationError(f"正则语法错误: {exc}") from exc
-
-
-def _normalize_keywords(keywords: Optional[list[str] | str]) -> list[str]:
-    if not keywords:
-        return []
-    if isinstance(keywords, str):
-        return [item.strip() for item in re.split(r"[,，\n]+", keywords) if item.strip()]
-    return [str(item).strip() for item in keywords if str(item).strip()]
+__all__ = [
+    "MAX_REGEX_LENGTH",
+    "MAX_SAMPLE_TEXT_LENGTH",
+    "RegexValidationError",
+    "validate_regex_pattern",
+    "evaluate_reply_text",
+    "compute_retry_delay_seconds",
+    "compute_retry_delay_in_subprocess",
+    "match_regex_in_subprocess",
+    "finditer_named_groups_in_subprocess",
+    "test_regex_in_subprocess",
+]
 
 
-def evaluate_reply_text(
-    sample_text: str,
+async def _terminate_and_reap_process(
+    proc: asyncio.subprocess.Process,
     *,
-    extract_vars: Optional[dict[str, str]] = None,
-    required_vars: Optional[list[str]] = None,
-    success_keywords: Optional[list[str]] = None,
-    failure_keywords: Optional[list[str]] = None,
-    human_verify_keywords: Optional[list[str]] = None,
-    quota_exhausted_keywords: Optional[list[str]] = None,
-    quota_exhausted_regex: Optional[str] = None,
-    retry_keywords: Optional[list[str]] = None,
-    allow_unsafe_nested: bool = False,
-) -> dict[str, Any]:
-    """
-    按既定优先级判定 Bot 回复：
-    1. human_verify_keywords -> human_verify（绝对最高优先级）
-    2. quota_exhausted_keywords / quota_exhausted_regex -> quota_exhausted（不提取变量，防上下文污染）
-    3. retry_keywords -> retry（不提取变量，防上下文污染）
-    4. failure_keywords -> failure
-    5. extract_vars + required_vars -> extract_failed（缺必填变量）
-    6. success_keywords -> success / no_match（未配置则视为 success）
-    """
-    text = (sample_text or "")[:MAX_SAMPLE_TEXT_LENGTH]
-    hv_kws = _normalize_keywords(human_verify_keywords)
-    quota_kws = _normalize_keywords(quota_exhausted_keywords)
-    retry_kws = _normalize_keywords(retry_keywords)
-    fail_kws = _normalize_keywords(failure_keywords)
-    succ_kws = _normalize_keywords(success_keywords)
-    extract_map = dict(extract_vars or {})
-    req_vars = [str(v) for v in (required_vars or []) if str(v)]
-
-    extracted: dict[str, str] = {}
-    errors: list[str] = []
-    matched_keywords: list[str] = []
-
-    # 1. 反挂机关键词最高优先级
-    for kw in hv_kws:
-        if kw in text:
-            matched_keywords.append(kw)
-    if matched_keywords:
-        return {
-            "matched_status": "human_verify",
-            "extracted_vars": {},
-            "missing_required_vars": [],
-            "matched_keywords": matched_keywords,
-            "matched_quota_regex": None,
-            "errors": [],
-        }
-
-    # 2. Bot 当日/周期次数已满判定（次于 P1 反挂机，高于 retry / failure / success；严禁发布提取变量）
-    for kw in quota_kws:
-        if kw in text:
-            matched_keywords.append(kw)
-    if matched_keywords:
-        return {
-            "matched_status": "quota_exhausted",
-            "extracted_vars": {},
-            "missing_required_vars": [],
-            "matched_keywords": matched_keywords,
-            "matched_quota_regex": None,
-            "errors": [],
-        }
-    if quota_exhausted_regex is not None:
-        q_pat = str(quota_exhausted_regex)
-        if not q_pat.strip():
-            return {
-                "matched_status": "error",
-                "extracted_vars": {},
-                "missing_required_vars": [v for v in req_vars],
-                "matched_keywords": [],
-                "matched_quota_regex": None,
-                "errors": ["quota_exhausted_regex: 正则表达式不能为空白字符串"],
-            }
+    force: bool = False,
+) -> None:
+    """强杀并回收沙箱子进程，关闭残留 stdin 管道，防止僵尸进程与 FD 泄漏。"""
+    if proc.stdin is not None:
         try:
-            validate_regex_pattern(q_pat, allow_unsafe_nested=allow_unsafe_nested)
-        except RegexValidationError as exc:
-            return {
-                "matched_status": "error",
-                "extracted_vars": {},
-                "missing_required_vars": [v for v in req_vars],
-                "matched_keywords": [],
-                "matched_quota_regex": None,
-                "errors": [f"quota_exhausted_regex: {exc}"],
-            }
-        q_match = re.search(q_pat, text)
-        if q_match:
-            return {
-                "matched_status": "quota_exhausted",
-                "extracted_vars": {},
-                "missing_required_vars": [],
-                "matched_keywords": [],
-                "matched_quota_regex": q_match.group(0),
-                "errors": [],
-            }
+            proc.stdin.close()
+        except Exception:
+            pass
 
-    # 3. 占用/可重试提示关键词（次于次数已满，高于宽泛失败词；严禁发布提取变量）
-    for kw in retry_kws:
-        if kw in text:
-            matched_keywords.append(kw)
-    if matched_keywords:
-        return {
-            "matched_status": "retry",
-            "extracted_vars": {},
-            "missing_required_vars": [],
-            "matched_keywords": matched_keywords,
-            "matched_quota_regex": None,
-            "errors": [],
-        }
+    if proc.returncode is not None:
+        return
 
-    # 4. 失败关键词
-    for kw in fail_kws:
-        if kw in text:
-            matched_keywords.append(kw)
-    if matched_keywords:
-        return {
-            "matched_status": "failure",
-            "extracted_vars": {},
-            "missing_required_vars": [],
-            "matched_keywords": matched_keywords,
-            "matched_quota_regex": None,
-            "errors": [],
-        }
-
-    # 5. 正则提取变量
-    for var_name, pattern in extract_map.items():
+    if not force:
         try:
-            validate_regex_pattern(pattern, allow_unsafe_nested=allow_unsafe_nested)
-        except RegexValidationError as exc:
-            errors.append(f"{var_name}: {exc}")
-            continue
-        match = re.search(pattern, text)
-        if match:
-            if match.lastindex and match.lastindex >= 1:
-                val = match.group(1)
-            else:
-                val = match.group(0)
-            # CR-C03：拒绝空串/纯空白捕获满足 required_vars
-            if val is not None and val.strip():
-                extracted[var_name] = val.strip()
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=_SUBPROCESS_TERM_GRACE_SECONDS)
+            return
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
 
-    if errors:
-        return {
-            "matched_status": "error",
-            "extracted_vars": extracted,
-            "missing_required_vars": [v for v in req_vars if v not in extracted],
-            "matched_keywords": [],
-            "matched_quota_regex": None,
-            "errors": errors,
-        }
-
-    missing_required = [v for v in req_vars if v not in extracted]
-    if missing_required:
-        return {
-            "matched_status": "extract_failed",
-            "extracted_vars": extracted,
-            "missing_required_vars": missing_required,
-            "matched_keywords": [],
-            "matched_quota_regex": None,
-            "errors": [],
-        }
-
-    # 6. 成功关键词
-    if succ_kws:
-        for kw in succ_kws:
-            if kw in text:
-                matched_keywords.append(kw)
-        if matched_keywords:
-            return {
-                "matched_status": "success",
-                "extracted_vars": extracted,
-                "missing_required_vars": [],
-                "matched_keywords": matched_keywords,
-                "matched_quota_regex": None,
-                "errors": [],
-            }
-        return {
-            "matched_status": "no_match",
-            "extracted_vars": extracted,
-            "missing_required_vars": [],
-            "matched_keywords": [],
-            "matched_quota_regex": None,
-            "errors": [],
-        }
-
-    return {
-        "matched_status": "success",
-        "extracted_vars": extracted,
-        "missing_required_vars": [],
-        "matched_keywords": [],
-        "matched_quota_regex": None,
-        "errors": [],
-    }
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=_SUBPROCESS_KILL_WAIT_SECONDS)
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
 
 
-def compute_retry_delay_seconds(
-    reply_text: str,
+async def _run_regex_sandbox_op(
+    op: str,
+    payload: dict[str, Any],
     *,
-    retry_delay_regex: Optional[str] = None,
-    retry_delay_unit: str = "minutes",
-    buffer_seconds: float = 30.0,
-    default_delay_seconds: float = 150.0,
-    max_delay_seconds: float = 600.0,
-    allow_unsafe_nested: bool = False,
-) -> tuple[float, Optional[int]]:
+    timeout_seconds: float,
+    startup_timeout_seconds: Optional[float] = None,
+) -> tuple[str, Optional[dict[str, Any]], Optional[str]]:
     """
-    从命中 retry_keywords 的 Bot 回复中解析延迟等待秒数（纯同步核心，供子进程沙箱与单测调用）。
-    - 依据 match.re.groups 判断是否声明捕获组：声明了捕获组则严取 group(1)（None 直接走兜底，不回退 group(0)）；
-    - 仅接受纯数字正整数，先消除前导零（全零走兜底，有效数字 >9 位直接防溢出钳位至 max_delay_seconds）；
-    - 解析失败或未配正则时回退 default_delay_seconds，并最终钳位到 [1.0, max_delay_seconds]。
+    在轻量级纯标准库隔离子进程（`python -I -S`）中执行正则任务：
+    1. 先等待子进程输出 `READY\n` 握手行（独立启动宽限），避免冷启动开销挤占正则超时预算；
+    2. 握手完成后再开始计正则执行超时，通过 `communicate()` 并发收发 stdin/stdout/stderr 防管道阻塞；
+    3. 发生执行超时、启动超时或任务取消（CancelledError）时立即强杀并 `wait()` 回收，杜绝僵尸进程。
+
+    返回值：(status, message, error_detail)
+    - status == "ok": message 为 worker 返回的 dict
+    - status == "timeout": 正则执行阶段真实超时并已强杀
+    - status == "worker_error": worker 捕获到的业务/校验错误
+    - status == "process_error": 子进程启动失败、握手超时或异常退出
     """
-    text = (reply_text or "")[:MAX_SAMPLE_TEXT_LENGTH]
-    unit_mult = 60.0 if retry_delay_unit == "minutes" else 1.0
-    eff_buf = max(0.0, float(buffer_seconds))
-    eff_def = max(1.0, float(default_delay_seconds))
-    eff_max = max(eff_def, float(max_delay_seconds))
-    fallback = min(max(eff_def, 1.0), eff_max)
+    startup_timeout = (
+        float(startup_timeout_seconds)
+        if startup_timeout_seconds is not None
+        else max(float(_SUBPROCESS_STARTUP_TIMEOUT_SECONDS), 0.1)
+    )
+    exec_timeout = max(float(timeout_seconds), 0.05)
 
-    if not retry_delay_regex or not str(retry_delay_regex).strip():
-        return fallback, None
-
-    pattern = str(retry_delay_regex)
-    validate_regex_pattern(pattern, allow_unsafe_nested=allow_unsafe_nested)
-    match = re.search(pattern, text)
-    if not match:
-        return fallback, None
-
-    if match.re.groups >= 1:
-        raw = match.group(1)
-    else:
-        raw = match.group(0)
-    if raw is None:
-        return fallback, None
-
-    cleaned = raw.strip()
-    if not cleaned:
-        return fallback, None
-
-    ascii_digits: list[str] = []
-    for ch in cleaned:
-        try:
-            d = unicodedata.decimal(ch)
-        except ValueError:
-            return fallback, None
-        ascii_digits.append(str(d))
-
-    normalized = "".join(ascii_digits).lstrip("0")
-    if not normalized:
-        # 全零（含 ASCII "0"、全角 "０" 等 Unicode 十进制零）统一走兜底
-        return fallback, None
-    if len(normalized) > 9:
-        # 有效位数超过 9 位必远超 3600s 上限，先防浮点溢出直接钳位
-        return eff_max, None
-
-    val = int(normalized)
-    computed = val * unit_mult + eff_buf
-    return min(max(computed, 1.0), eff_max), val
-
-
-def _retry_delay_subprocess_worker(payload: dict[str, Any], result_queue: Any) -> None:
     try:
-        delay_secs, parsed_val = compute_retry_delay_seconds(
-            payload["reply_text"],
-            retry_delay_regex=payload.get("retry_delay_regex"),
-            retry_delay_unit=payload.get("retry_delay_unit", "minutes"),
-            buffer_seconds=payload.get("buffer_seconds", 30.0),
-            default_delay_seconds=payload.get("default_delay_seconds", 150.0),
-            max_delay_seconds=payload.get("max_delay_seconds", 600.0),
-            allow_unsafe_nested=payload.get("allow_unsafe_nested", False),
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            "-S",
+            str(_SANDBOX_WORKER_PATH),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-        result_queue.put({"ok": True, "delay_seconds": delay_secs, "parsed_value": parsed_val})
-    except Exception as exc:
-        result_queue.put({"ok": False, "error": str(exc)})
+    except OSError as exc:
+        return "process_error", None, f"沙箱子进程启动失败: {exc}"
+
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        # 阶段一：等待纯标准库子进程完成解释器初始化并发送 READY 握手行
+        try:
+            ready_line = await asyncio.wait_for(
+                proc.stdout.readline(),
+                timeout=startup_timeout,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            await _terminate_and_reap_process(proc, force=False)
+            return "process_error", None, f"沙箱子进程启动超时（>{startup_timeout}s）"
+
+        if ready_line.strip() != _SUBPROCESS_READY_MARKER:
+            await _terminate_and_reap_process(proc, force=True)
+            return "process_error", None, "沙箱子进程启动握手失败"
+
+        # 阶段二：仅对正则执行阶段计超时，采用纯 ASCII JSON 通信避免编码兼容问题
+        request_bytes = json.dumps(
+            {"op": op, "payload": payload},
+            ensure_ascii=True,
+        ).encode("ascii")
+
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(input=request_bytes),
+                timeout=exec_timeout,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            await _terminate_and_reap_process(proc, force=False)
+            return "timeout", None, None
+
+        raw_out = stdout_bytes.decode("utf-8", errors="replace").strip()
+        if not raw_out:
+            err_detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+            return "process_error", None, err_detail or "沙箱子进程异常退出"
+
+        try:
+            msg = json.loads(raw_out)
+        except json.JSONDecodeError as exc:
+            return "process_error", None, f"沙箱子进程返回非法 JSON: {exc}"
+
+        if not isinstance(msg, dict):
+            return "process_error", None, "沙箱子进程返回结构异常"
+
+        if msg.get("ok"):
+            return "ok", msg, None
+        return "worker_error", None, str(msg.get("error") or "正则执行失败")
+    finally:
+        # 含 asyncio.CancelledError 在内的任何异常出口均立即强杀并回收子进程
+        if proc.returncode is None:
+            await _terminate_and_reap_process(proc, force=True)
 
 
 async def compute_retry_delay_in_subprocess(
@@ -328,7 +182,7 @@ async def compute_retry_delay_in_subprocess(
     """
     运行期有界防 ReDoS 解析占用等待秒数：
     - 未配置正则时直接返回兜底值；
-    - 配置正则时先静态校验再于独立可强杀子进程执行，超时或异常立即强杀并安全回退兜底值，绝不阻塞主事件循环。
+    - 配置正则时先静态校验再于独立可强杀纯标准库子进程执行，超时或异常立即强杀并安全回退兜底值，绝不阻塞主事件循环。
     """
     from loguru import logger
 
@@ -352,8 +206,6 @@ async def compute_retry_delay_in_subprocess(
         else get_settings().REGEX_TEST_TIMEOUT_SECONDS
     )
 
-    ctx = multiprocessing.get_context("spawn")
-    queue = ctx.Queue(maxsize=1)
     payload = {
         "reply_text": (reply_text or "")[:MAX_SAMPLE_TEXT_LENGTH],
         "retry_delay_regex": pattern,
@@ -363,55 +215,28 @@ async def compute_retry_delay_in_subprocess(
         "max_delay_seconds": eff_max,
         "allow_unsafe_nested": allow_unsafe_nested,
     }
-    proc = ctx.Process(target=_retry_delay_subprocess_worker, args=(payload, queue), daemon=True)
-    proc.start()
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(timeout, 0.05)
-
-    try:
-        while proc.is_alive():
-            if loop.time() >= deadline:
-                proc.terminate()
-                await asyncio.to_thread(proc.join, 0.5)
-                if proc.is_alive():
-                    proc.kill()
-                    await asyncio.to_thread(proc.join, 0.5)
-                logger.warning(
-                    f"retry_delay_regex 子进程匹配超时（>{timeout}s），已强杀并回退兜底时长 {fallback}s"
-                )
-                return fallback, None
-            await asyncio.sleep(0.02)
-
-        await asyncio.to_thread(proc.join, 0.2)
-        if not queue.empty():
-            msg = queue.get_nowait()
-            if msg.get("ok"):
-                return float(msg["delay_seconds"]), msg.get("parsed_value")
-            logger.warning(
-                f"retry_delay_regex 子进程执行异常，已回退兜底时长 {fallback}s: {msg.get('error')}"
-            )
-            return fallback, None
-        logger.warning(f"retry_delay_regex 子进程异常退出，已回退兜底时长 {fallback}s")
+    status, msg, err_detail = await _run_regex_sandbox_op(
+        "retry_delay",
+        payload,
+        timeout_seconds=timeout,
+    )
+    if status == "ok" and msg is not None:
+        return float(msg["delay_seconds"]), msg.get("parsed_value")
+    if status == "timeout":
+        logger.warning(
+            f"retry_delay_regex 子进程匹配超时（>{timeout}s），已强杀并回退兜底时长 {fallback}s"
+        )
         return fallback, None
-    finally:
-        if proc.is_alive():
-            proc.kill()
-            await asyncio.to_thread(proc.join, 0.2)
-        try:
-            queue.close()
-        except Exception:
-            pass
-
-
-def _match_regex_subprocess_worker(payload: dict[str, Any], result_queue: Any) -> None:
-    try:
-        pattern = payload["pattern"]
-        validate_regex_pattern(pattern, allow_unsafe_nested=payload.get("allow_unsafe_nested", False))
-        match = re.search(pattern, payload["text"])
-        result_queue.put({"ok": True, "matched": match.group(0) if match else None})
-    except Exception as exc:
-        result_queue.put({"ok": False, "error": str(exc)})
+    if status == "worker_error":
+        logger.warning(
+            f"retry_delay_regex 子进程执行异常，已回退兜底时长 {fallback}s: {err_detail}"
+        )
+        return fallback, None
+    logger.warning(
+        f"retry_delay_regex 子进程异常退出，已回退兜底时长 {fallback}s"
+        + (f": {err_detail}" if err_detail else "")
+    )
+    return fallback, None
 
 
 async def match_regex_in_subprocess(
@@ -423,7 +248,7 @@ async def match_regex_in_subprocess(
 ) -> Optional[str]:
     """
     运行期有界防 ReDoS 执行单条正则匹配（如 quota_exhausted_regex）：
-    - 先静态校验，再于独立可强杀 spawn 子进程中执行 re.search；
+    - 先静态校验，再于独立可强杀纯标准库子进程中执行 re.search；
     - 匹配命中返回子串，未命中、超时强杀或异常安全降级返回 None，绝不阻塞主事件循环。
     """
     from loguru import logger
@@ -443,83 +268,33 @@ async def match_regex_in_subprocess(
         else get_settings().REGEX_TEST_TIMEOUT_SECONDS
     )
 
-    ctx = multiprocessing.get_context("spawn")
-    queue = ctx.Queue(maxsize=1)
     payload = {
         "text": (text or "")[:MAX_SAMPLE_TEXT_LENGTH],
         "pattern": pat_str,
         "allow_unsafe_nested": allow_unsafe_nested,
     }
-    proc = ctx.Process(target=_match_regex_subprocess_worker, args=(payload, queue), daemon=True)
-    proc.start()
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(timeout, 0.05)
-
-    try:
-        while proc.is_alive():
-            if loop.time() >= deadline:
-                proc.terminate()
-                await asyncio.to_thread(proc.join, 0.5)
-                if proc.is_alive():
-                    proc.kill()
-                    await asyncio.to_thread(proc.join, 0.5)
-                logger.warning(
-                    f"quota_exhausted_regex 子进程匹配超时（>{timeout}s），已强杀并安全降级未命中"
-                )
-                return None
-            await asyncio.sleep(0.02)
-
-        await asyncio.to_thread(proc.join, 0.2)
-        if not queue.empty():
-            msg = queue.get_nowait()
-            if msg.get("ok"):
-                return msg.get("matched")
-            logger.warning(
-                f"quota_exhausted_regex 子进程执行异常，已安全降级未命中: {msg.get('error')}"
-            )
-            return None
-        logger.warning("quota_exhausted_regex 子进程异常退出，已安全降级未命中")
-        return None
-    finally:
-        if proc.is_alive():
-            proc.kill()
-            await asyncio.to_thread(proc.join, 0.2)
-        try:
-            queue.close()
-        except Exception:
-            pass
-
-
-def _finditer_named_groups_subprocess_worker(
-    payload: dict[str, Any], result_queue: Any
-) -> None:
-    try:
-        pattern = payload["pattern"]
-        required_groups = tuple(payload.get("required_groups") or ())
-        max_matches = int(payload.get("max_matches", 200))
-        validate_regex_pattern(
-            pattern, allow_unsafe_nested=payload.get("allow_unsafe_nested", False)
+    status, msg, err_detail = await _run_regex_sandbox_op(
+        "match",
+        payload,
+        timeout_seconds=timeout,
+    )
+    if status == "ok" and msg is not None:
+        return msg.get("matched")
+    if status == "timeout":
+        logger.warning(
+            f"quota_exhausted_regex 子进程匹配超时（>{timeout}s），已强杀并安全降级未命中"
         )
-        compiled = re.compile(pattern)
-        missing_groups = [g for g in required_groups if g not in compiled.groupindex]
-        if missing_groups:
-            result_queue.put(
-                {
-                    "ok": False,
-                    "error": f"正则缺少必需命名捕获组: {', '.join(missing_groups)}",
-                }
-            )
-            return
-        items: list[dict[str, str]] = []
-        for match in compiled.finditer(payload["text"]):
-            row = {g: (match.group(g) or "").strip() for g in required_groups}
-            items.append(row)
-            if len(items) >= max_matches:
-                break
-        result_queue.put({"ok": True, "items": items})
-    except Exception as exc:
-        result_queue.put({"ok": False, "error": str(exc)})
+        return None
+    if status == "worker_error":
+        logger.warning(
+            f"quota_exhausted_regex 子进程执行异常，已安全降级未命中: {err_detail}"
+        )
+        return None
+    logger.warning(
+        "quota_exhausted_regex 子进程异常退出，已安全降级未命中"
+        + (f": {err_detail}" if err_detail else "")
+    )
+    return None
 
 
 async def finditer_named_groups_in_subprocess(
@@ -534,7 +309,7 @@ async def finditer_named_groups_in_subprocess(
     """
     运行期有界防 ReDoS 执行命名捕获组全局提取（如 assign_targets）：
     - 先静态校验语法、嵌套量词及必需命名捕获组；
-    - 再于独立可强杀 spawn 子进程执行 re.finditer，超时强杀保护主事件循环。
+    - 再于独立可强杀纯标准库子进程执行 re.finditer，超时强杀保护主事件循环。
     """
     from loguru import logger
 
@@ -557,8 +332,6 @@ async def finditer_named_groups_in_subprocess(
         else get_settings().REGEX_TEST_TIMEOUT_SECONDS
     )
 
-    ctx = multiprocessing.get_context("spawn")
-    queue = ctx.Queue(maxsize=1)
     payload = {
         "text": (text or "")[:MAX_SAMPLE_TEXT_LENGTH],
         "pattern": pat_str,
@@ -566,77 +339,20 @@ async def finditer_named_groups_in_subprocess(
         "allow_unsafe_nested": allow_unsafe_nested,
         "max_matches": max(1, min(int(max_matches), 500)),
     }
-    proc = ctx.Process(
-        target=_finditer_named_groups_subprocess_worker,
-        args=(payload, queue),
-        daemon=True,
+    status, msg, err_detail = await _run_regex_sandbox_op(
+        "finditer_named_groups",
+        payload,
+        timeout_seconds=timeout,
     )
-    proc.start()
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(timeout, 0.05)
-
-    try:
-        while proc.is_alive():
-            if loop.time() >= deadline:
-                proc.terminate()
-                await asyncio.to_thread(proc.join, 0.5)
-                if proc.is_alive():
-                    proc.kill()
-                    await asyncio.to_thread(proc.join, 0.5)
-                err_msg = f"目标提取正则子进程匹配超时（>{timeout}s），已强杀保护主事件循环"
-                logger.warning(err_msg)
-                return False, [], err_msg
-            await asyncio.sleep(0.02)
-
-        await asyncio.to_thread(proc.join, 0.2)
-        if not queue.empty():
-            msg = queue.get_nowait()
-            if msg.get("ok"):
-                return True, list(msg.get("items") or []), None
-            return False, [], str(msg.get("error") or "目标提取正则执行失败")
-        return False, [], "目标提取正则子进程异常退出"
-    finally:
-        if proc.is_alive():
-            proc.kill()
-            await asyncio.to_thread(proc.join, 0.2)
-        try:
-            queue.close()
-        except Exception:
-            pass
-
-
-def _subprocess_worker(payload: dict[str, Any], result_queue: Any) -> None:
-    try:
-        res = evaluate_reply_text(
-            payload["sample_text"],
-            extract_vars=payload.get("extract_vars"),
-            required_vars=payload.get("required_vars"),
-            success_keywords=payload.get("success_keywords"),
-            failure_keywords=payload.get("failure_keywords"),
-            human_verify_keywords=payload.get("human_verify_keywords"),
-            quota_exhausted_keywords=payload.get("quota_exhausted_keywords"),
-            quota_exhausted_regex=payload.get("quota_exhausted_regex"),
-            retry_keywords=payload.get("retry_keywords"),
-            allow_unsafe_nested=payload.get("allow_unsafe_nested", False),
-        )
-        res["retry_delay_seconds"] = None
-        res["parsed_retry_delay_value"] = None
-        if res.get("matched_status") == "retry":
-            delay_secs, parsed_val = compute_retry_delay_seconds(
-                payload["sample_text"],
-                retry_delay_regex=payload.get("retry_delay_regex"),
-                retry_delay_unit=payload.get("retry_delay_unit", "minutes"),
-                buffer_seconds=payload.get("retry_delay_buffer_seconds", 30.0),
-                default_delay_seconds=payload.get("retry_default_delay_seconds", 150.0),
-                max_delay_seconds=payload.get("retry_max_delay_seconds", 600.0),
-                allow_unsafe_nested=payload.get("allow_unsafe_nested", False),
-            )
-            res["retry_delay_seconds"] = delay_secs
-            res["parsed_retry_delay_value"] = parsed_val
-        result_queue.put({"ok": True, "result": res})
-    except Exception as exc:
-        result_queue.put({"ok": False, "error": str(exc)})
+    if status == "ok" and msg is not None:
+        return True, list(msg.get("items") or []), None
+    if status == "timeout":
+        err_msg = f"目标提取正则子进程匹配超时（>{timeout}s），已强杀保护主事件循环"
+        logger.warning(err_msg)
+        return False, [], err_msg
+    if status == "worker_error":
+        return False, [], str(err_detail or "目标提取正则执行失败")
+    return False, [], err_detail or "目标提取正则子进程异常退出"
 
 
 async def test_regex_in_subprocess(
@@ -658,7 +374,7 @@ async def test_regex_in_subprocess(
     timeout_seconds: Optional[float] = None,
     allow_unsafe_nested: bool = False,
 ) -> dict[str, Any]:
-    """在独立可强杀子进程执行正则测试，防止恶意回溯阻塞主事件循环。"""
+    """在独立可强杀纯标准库子进程执行正则测试，防止恶意回溯阻塞主事件循环。"""
     timeout = (
         timeout_seconds
         if timeout_seconds is not None
@@ -706,8 +422,6 @@ async def test_regex_in_subprocess(
             "parsed_retry_delay_value": None,
         }
 
-    ctx = multiprocessing.get_context("spawn")
-    queue = ctx.Queue(maxsize=1)
     payload = {
         "sample_text": (sample_text or "")[:MAX_SAMPLE_TEXT_LENGTH],
         "extract_vars": extract_map,
@@ -725,62 +439,42 @@ async def test_regex_in_subprocess(
         "retry_max_delay_seconds": float(retry_max_delay_seconds),
         "allow_unsafe_nested": allow_unsafe_nested,
     }
-    proc = ctx.Process(target=_subprocess_worker, args=(payload, queue), daemon=True)
-    proc.start()
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(timeout, 0.05)
-
-    try:
-        while proc.is_alive():
-            if loop.time() >= deadline:
-                proc.terminate()
-                await asyncio.to_thread(proc.join, 0.5)
-                if proc.is_alive():
-                    proc.kill()
-                    await asyncio.to_thread(proc.join, 0.5)
-                return {
-                    "matched_status": "timeout",
-                    "extracted_vars": {},
-                    "missing_required_vars": [v for v in (required_vars or [])],
-                    "matched_keywords": [],
-                    "matched_quota_regex": None,
-                    "errors": [f"正则匹配超时（>{timeout}s），已强杀保护主事件循环"],
-                    "retry_delay_seconds": None,
-                    "parsed_retry_delay_value": None,
-                }
-            await asyncio.sleep(0.02)
-
-        await asyncio.to_thread(proc.join, 0.2)
-        if not queue.empty():
-            msg = queue.get_nowait()
-            if msg.get("ok"):
-                return msg["result"]
-            return {
-                "matched_status": "error",
-                "extracted_vars": {},
-                "missing_required_vars": [v for v in (required_vars or [])],
-                "matched_keywords": [],
-                "matched_quota_regex": None,
-                "errors": [msg.get("error", "正则执行失败")],
-                "retry_delay_seconds": None,
-                "parsed_retry_delay_value": None,
-            }
+    status, msg, err_detail = await _run_regex_sandbox_op(
+        "test_regex",
+        payload,
+        timeout_seconds=timeout,
+    )
+    if status == "ok" and msg is not None:
+        return msg["result"]
+    if status == "timeout":
+        return {
+            "matched_status": "timeout",
+            "extracted_vars": {},
+            "missing_required_vars": [v for v in (required_vars or [])],
+            "matched_keywords": [],
+            "matched_quota_regex": None,
+            "errors": [f"正则匹配超时（>{timeout}s），已强杀保护主事件循环"],
+            "retry_delay_seconds": None,
+            "parsed_retry_delay_value": None,
+        }
+    if status == "worker_error":
         return {
             "matched_status": "error",
             "extracted_vars": {},
             "missing_required_vars": [v for v in (required_vars or [])],
             "matched_keywords": [],
             "matched_quota_regex": None,
-            "errors": ["正则测试子进程异常退出"],
+            "errors": [err_detail or "正则执行失败"],
             "retry_delay_seconds": None,
             "parsed_retry_delay_value": None,
         }
-    finally:
-        if proc.is_alive():
-            proc.kill()
-            await asyncio.to_thread(proc.join, 0.2)
-        try:
-            queue.close()
-        except Exception:
-            pass
+    return {
+        "matched_status": "error",
+        "extracted_vars": {},
+        "missing_required_vars": [v for v in (required_vars or [])],
+        "matched_keywords": [],
+        "matched_quota_regex": None,
+        "errors": [err_detail or "正则测试子进程异常退出"],
+        "retry_delay_seconds": None,
+        "parsed_retry_delay_value": None,
+    }
