@@ -101,6 +101,9 @@ const KNOWN_WAIT_REPLY_KEYS = new Set([
   "retry_default_delay_seconds",
   "retry_max_delay_seconds",
   "max_retry_attempts",
+  "quota_exhausted_keywords",
+  "quota_exhausted_regex",
+  "quota_exhausted_scope",
 ]);
 
 const CONDITION_OP_OPTIONS: { label: string; value: ConditionOp }[] = [
@@ -1338,12 +1341,101 @@ export function PlaybookStepEditor({
                     <Collapse
                       size="small"
                       style={{ marginTop: 8 }}
-                      defaultActiveKey={
-                        (step.wait_reply.retry_keywords?.length ?? 0) > 0
+                      defaultActiveKey={[
+                        ...((step.wait_reply.retry_keywords?.length ?? 0) > 0
                           ? ["busy_retry"]
-                          : []
-                      }
+                          : []),
+                        ...((step.wait_reply.quota_exhausted_keywords?.length ?? 0) > 0 ||
+                        Boolean(step.wait_reply.quota_exhausted_regex?.trim())
+                          ? ["quota_exhausted"]
+                          : []),
+                      ]}
                       items={[
+                        {
+                          key: "quota_exhausted",
+                          label: "Bot 次数已满识别与次日零点冷却（可选）",
+                          children: (
+                            <Space direction="vertical" style={{ width: "100%" }} size="small">
+                              <Space wrap style={{ width: "100%" }}>
+                                <Select
+                                  size="small"
+                                  mode="tags"
+                                  style={{ minWidth: 260 }}
+                                  placeholder="次数已满关键词，如 已打满, 今日次数已满"
+                                  value={step.wait_reply.quota_exhausted_keywords ?? []}
+                                  onChange={(v) => {
+                                    const cleaned = v.map((s) => s.trim()).filter(Boolean);
+                                    const nextWr = { ...step.wait_reply };
+                                    if (cleaned.length > 0) {
+                                      nextWr.quota_exhausted_keywords = cleaned;
+                                    } else {
+                                      delete nextWr.quota_exhausted_keywords;
+                                    }
+                                    const hasRegex = Boolean(
+                                      nextWr.quota_exhausted_regex &&
+                                        nextWr.quota_exhausted_regex.trim()
+                                    );
+                                    if (cleaned.length === 0 && !hasRegex) {
+                                      delete nextWr.quota_exhausted_scope;
+                                    }
+                                    updateStep(idx, { wait_reply: nextWr });
+                                  }}
+                                />
+                                {((step.wait_reply.quota_exhausted_keywords?.length ?? 0) > 0 ||
+                                  Boolean(step.wait_reply.quota_exhausted_regex?.trim())) && (
+                                  <Select
+                                    size="small"
+                                    style={{ width: 220 }}
+                                    value={step.wait_reply.quota_exhausted_scope ?? "playbook"}
+                                    options={[
+                                      {
+                                        label: "冷却范围：整本冷却（默认）",
+                                        value: "playbook",
+                                      },
+                                      {
+                                        label: "冷却范围：仅触发账号（多成员补位）",
+                                        value: "account",
+                                      },
+                                    ]}
+                                    onChange={(v) =>
+                                      updateStep(idx, {
+                                        wait_reply: {
+                                          ...step.wait_reply,
+                                          quota_exhausted_scope: v as "playbook" | "account",
+                                        },
+                                      })
+                                    }
+                                  />
+                                )}
+                              </Space>
+                              <Input
+                                size="small"
+                                style={{ width: "100%", maxWidth: 520, fontFamily: "monospace" }}
+                                addonBefore="次数已满正则"
+                                placeholder="可选，如 今日[^。\\n]{0,40}已打满\\s*[（(]\\s*(\\d+)\\s*/\\s*(\\d+)\\s*局?\\s*[)）]"
+                                value={step.wait_reply.quota_exhausted_regex ?? ""}
+                                onChange={(e) => {
+                                  const rawVal = e.target.value;
+                                  const nextWr = { ...step.wait_reply };
+                                  if (rawVal.trim()) {
+                                    nextWr.quota_exhausted_regex = rawVal;
+                                  } else {
+                                    delete nextWr.quota_exhausted_regex;
+                                  }
+                                  const hasKws =
+                                    (nextWr.quota_exhausted_keywords?.length ?? 0) > 0;
+                                  if (!hasKws && !rawVal.trim()) {
+                                    delete nextWr.quota_exhausted_scope;
+                                  }
+                                  updateStep(idx, { wait_reply: nextWr });
+                                }}
+                              />
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                优先级：反挂机验证 &gt; 次数已满 &gt; 占用重试 &gt; 失败 &gt; 成功；命中后写入冷却至系统时区次日 00:00。整本冷却或因账号冷却导致步骤可用人数不足时，将无条件硬停手动循环批次；若账号级冷却后余下成员仍达标则自动补位继续。
+                              </Typography.Text>
+                            </Space>
+                          ),
+                        },
                         {
                           key: "busy_retry",
                           label: "占用/可重试延迟重试（可选，需开启账号独占锁）",

@@ -56,7 +56,13 @@ from app.services.playbook_output_template_service import (
     expand_playbook_with_output_templates,
     parse_playbook_mounts,
 )
-from app.services.playbook_quota import get_playbook_quota_status
+from app.services.playbook_quota import (
+    compute_cooldown_until,
+    get_active_cooldown_account_ids,
+    get_playbook_quota_status,
+    replay_frozen_roles,
+    upsert_playbook_quota_cooldown,
+)
 from app.services.regex_matcher import compute_retry_delay_in_subprocess
 from app.services.system_setting_service import SystemSettingService
 from app.services.task_queue_service import TaskQueueService
@@ -118,18 +124,31 @@ class PlaybookAlreadyRunningError(ValueError):
 
 
 class PlaybookQuotaExceededError(ValueError):
-    """周期执行次数配额已用尽（R01 / R02 / R03）。"""
+    """周期执行次数配额已用尽或处于外部次数已满冷却期（R01 / R02 / R03 / R06）。"""
 
     def __init__(self, quota_status: PlaybookQuotaStatus, message: Optional[str] = None):
-        period_label = (
-            "今日"
-            if quota_status.quota_period == "daily"
-            else ("本周" if quota_status.quota_period == "weekly" else "本周期")
-        )
-        default_msg = (
-            f"该剧本{period_label}已执行 {quota_status.used_count}/{quota_status.quota_max_runs} 次，"
-            f"已达周期配额上限"
-        )
+        if quota_status.external_cooldown_active:
+            until_str = (
+                quota_status.cooldown_until.strftime("%Y-%m-%d %H:%M")
+                if quota_status.cooldown_until is not None
+                else "次日零点"
+            )
+            reason_suffix = (
+                f"：{quota_status.cooldown_reason}" if quota_status.cooldown_reason else ""
+            )
+            default_msg = (
+                f"该剧本处于次数已满冷却期，预计 {until_str} 自动重置{reason_suffix}"
+            )
+        else:
+            period_label = (
+                "今日"
+                if quota_status.quota_period == "daily"
+                else ("本周" if quota_status.quota_period == "weekly" else "本周期")
+            )
+            default_msg = (
+                f"该剧本{period_label}已执行 {quota_status.used_count}/{quota_status.quota_max_runs} 次，"
+                f"已达周期配额上限"
+            )
         super().__init__(message or default_msg)
         self.quota_status = quota_status
 
@@ -1328,6 +1347,27 @@ class PlaybookExecutor:
                     )
                     return
 
+                # 1b. Bot 次数已满无条件零等待硬停（无视 continue_on_error 与 ignore_quota_check）
+                if run_status == PlaybookRunStatus.QUOTA_EXHAUSTED.value:
+                    await self._conditional_update_batch(
+                        db_factory,
+                        batch_id=batch_id,
+                        execution_token=execution_token,
+                        values={
+                            "status": PlaybookManualBatchStatus.QUOTA_STOPPED,
+                            "completed_rounds": completed_rounds,
+                            "failed_rounds": failed_rounds,
+                            "next_round_at": None,
+                            "completed_at": now,
+                            "heartbeat_at": now,
+                            "stop_reason": (
+                                f"第 {cur_round}/{total_rounds} 轮识别到 Bot 次数已满，已硬性停止后续轮次："
+                                f"{(run_error or '当日次数已满')[:400]}"
+                            ),
+                        },
+                    )
+                    return
+
                 # 2. 单轮被取消 / 管理员停止批次 / 服务关停
                 if (
                     run_status == PlaybookRunStatus.CANCELLED.value
@@ -2291,6 +2331,7 @@ class PlaybookExecutor:
                 owner_user_id = run.owner_user_id
                 run_manual_batch_id = run.manual_batch_id
                 snapshot = parse_json_dict(run.snapshot_json)
+                run_playbook_id = snapshot.get("playbook_id") or run.playbook_id
                 group_id = snapshot.get("group_id")
                 group = await db.get(Group, group_id) if group_id else None
                 if not group or group.owner_user_id != owner_user_id:
@@ -2306,36 +2347,114 @@ class PlaybookExecutor:
                     )
                     return
 
-                # CR-C05：按 roles 顺序解析，自动去重，并要求在线已登录账号（require_logged_in=True）
+                # CR-C05 / CR-02：按 roles 顺序解析，自动去重，并要求在线已登录账号（require_logged_in=True）；
+                # 未强推时排除处于有效账号级冷却的账号，不足时复用同序全角色完整重放区分冷却 vs 非冷却错误。
                 roles_cfg: dict[str, Any] = snapshot.get("roles") or {}
                 resolved_roles: dict[str, list[int]] = {}
                 selected_ids: set[int] = set()
                 role_error: Optional[str] = None
+                is_cooldown_role_shortfall = False
                 rl_overrides: dict[str, Any] = {}
-                for role_name, role_def in roles_cfg.items():
-                    selector = role_def.get("selector") or {}
-                    min_count = int(role_def.get("min_count", 1) or 1)
-                    try:
-                        accounts = await AccountSelectorService.resolve(
-                            db,
-                            owner_user_id,
-                            selector,
-                            exclude_account_ids=selected_ids,
-                            enforce_active=True,
-                            require_logged_in=True,
-                            allow_task_set=True,
+                cooled_account_map: dict[int, datetime] = {}
+                if (
+                    not bool(snapshot.get("ignore_quota_check", False))
+                    and run_playbook_id is not None
+                ):
+                    cooled_account_map = await get_active_cooldown_account_ids(
+                        db,
+                        int(run_playbook_id),
+                        owner_user_id=owner_user_id,
+                        now=self._now_wall(),
+                    )
+                cooled_ids_set = set(cooled_account_map.keys())
+
+                if not cooled_ids_set:
+                    for role_name, role_def in roles_cfg.items():
+                        selector = role_def.get("selector") or {}
+                        min_count = int(role_def.get("min_count", 1) or 1)
+                        try:
+                            accounts = await AccountSelectorService.resolve(
+                                db,
+                                owner_user_id,
+                                selector,
+                                exclude_account_ids=selected_ids,
+                                enforce_active=True,
+                                require_logged_in=True,
+                                allow_task_set=True,
+                            )
+                        except TaskSetSelectorError as exc:
+                            role_error = f"角色 '{role_name}' 账号来源失效：{exc}"
+                            break
+                        if len(accounts) < min_count:
+                            role_error = (
+                                f"角色 '{role_name}' 可用在线账号不足：需要 {min_count} 个，实际仅 {len(accounts)} 个"
+                            )
+                            break
+                        role_ids = [acc.id for acc in accounts]
+                        resolved_roles[role_name] = role_ids
+                        selected_ids.update(role_ids)
+                else:
+                    frozen_runtime_roles: list[
+                        tuple[str, list[int], Optional[int], int]
+                    ] = []
+                    for role_name, role_def in roles_cfg.items():
+                        selector = dict(role_def.get("selector") or {})
+                        min_count = int(role_def.get("min_count", 1) or 1)
+                        limit_val = selector.get("limit")
+                        limit = int(limit_val) if limit_val is not None else None
+                        selector_no_limit = dict(selector)
+                        selector_no_limit["limit"] = None
+                        try:
+                            full_candidates = await AccountSelectorService.resolve(
+                                db,
+                                owner_user_id,
+                                selector_no_limit,
+                                exclude_account_ids=None,
+                                enforce_active=True,
+                                require_logged_in=True,
+                                allow_task_set=True,
+                            )
+                        except TaskSetSelectorError as exc:
+                            role_error = f"角色 '{role_name}' 账号来源失效：{exc}"
+                            break
+                        frozen_runtime_roles.append(
+                            (str(role_name), [acc.id for acc in full_candidates], limit, min_count)
                         )
-                    except TaskSetSelectorError as exc:
-                        role_error = f"角色 '{role_name}' 账号来源失效：{exc}"
-                        break
-                    if len(accounts) < min_count:
-                        role_error = (
-                            f"角色 '{role_name}' 可用在线账号不足：需要 {min_count} 个，实际仅 {len(accounts)} 个"
-                        )
-                        break
-                    role_ids = [acc.id for acc in accounts]
-                    resolved_roles[role_name] = role_ids
-                    selected_ids.update(role_ids)
+
+                    if not role_error:
+                        # Pass 1：按同一冻结顺序排除冷却账号分配全角色
+                        pass1_selected: set[int] = set()
+                        pass1_fail: Optional[tuple[str, int, int]] = None
+                        for r_name, cands, r_limit, r_min in frozen_runtime_roles:
+                            picked = [
+                                aid
+                                for aid in cands
+                                if aid not in pass1_selected and aid not in cooled_ids_set
+                            ]
+                            if r_limit is not None and r_limit >= 0:
+                                picked = picked[:r_limit]
+                            if len(picked) < r_min:
+                                pass1_fail = (r_name, len(picked), r_min)
+                                break
+                            resolved_roles[r_name] = picked
+                            pass1_selected.update(picked)
+
+                        if pass1_fail is None:
+                            selected_ids = pass1_selected
+                        else:
+                            fail_role, avail_cnt, min_cnt = pass1_fail
+                            # Pass 2：清空已选，基于同一冻结顺序不排除冷却全角色完整重放
+                            ok_without_cd, _ = replay_frozen_roles(frozen_runtime_roles, set())
+                            if ok_without_cd:
+                                is_cooldown_role_shortfall = True
+                                role_error = (
+                                    f"账号级次数已满冷却导致角色 '{fail_role}' 可用在线账号不足："
+                                    f"需要 {min_cnt} 个，冷却排除后实际仅 {avail_cnt} 个"
+                                )
+                            else:
+                                role_error = (
+                                    f"角色 '{fail_role}' 可用在线账号不足：需要 {min_cnt} 个，实际仅 {avail_cnt} 个"
+                                )
                 if not role_error:
                     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
 
@@ -2378,7 +2497,11 @@ class PlaybookExecutor:
                     run_id=run_id,
                     execution_token=execution_token,
                     values={
-                        "status": PlaybookRunStatus.FAILED,
+                        "status": (
+                            PlaybookRunStatus.QUOTA_EXHAUSTED
+                            if is_cooldown_role_shortfall
+                            else PlaybookRunStatus.FAILED
+                        ),
                         "completed_at": datetime.now(timezone.utc),
                         "error_message": role_error,
                     },
@@ -2558,8 +2681,10 @@ class PlaybookExecutor:
                             own_account_names[int(aid)] = str(aname)
 
             run_state: dict[str, Any] = {
+                "playbook_id": run_playbook_id,
                 "cursor_msg_id": None,
                 "p1_cursor_msg_id": None,
+                "p1_recheck_msg_ids": set(),
                 "consumed_bot_msg_ids": set(),
                 "own_sent_msg_ids": set(),
                 "business_sent_msg_ids": set(),
@@ -2645,6 +2770,9 @@ class PlaybookExecutor:
                     elif cleanup_res["status"] == "cancelled":
                         outcome_status = "cancelled"
                         outcome_error = cleanup_res.get("error") or outcome_error
+                    elif cleanup_res["status"] == "quota_exhausted":
+                        outcome_status = "quota_exhausted"
+                        outcome_error = cleanup_res.get("error") or outcome_error
 
             # 6. 收敛最终运行状态
             final_db_status = {
@@ -2653,6 +2781,7 @@ class PlaybookExecutor:
                 "lock_lost": PlaybookRunStatus.FAILED,
                 "cancelled": PlaybookRunStatus.CANCELLED,
                 "human_paused": PlaybookRunStatus.HUMAN_PAUSED,
+                "quota_exhausted": PlaybookRunStatus.QUOTA_EXHAUSTED,
             }.get(outcome_status, PlaybookRunStatus.FAILED)
 
             final_values: dict[str, Any] = {
@@ -2927,8 +3056,8 @@ class PlaybookExecutor:
             else:
                 res = {"status": "failed", "error": f"不支持的步骤类型: {step_type}"}
 
-            # CR-C01：反挂机/取消/失锁严禁被 on_error="continue" 跳过
-            if res["status"] in ("human_paused", "cancelled", "lock_lost"):
+            # CR-C01 / R02：反挂机/取消/失锁/次数已满严禁被 on_error="continue" 跳过
+            if res["status"] in ("human_paused", "cancelled", "lock_lost", "quota_exhausted"):
                 return res
             if abort_event.is_set():
                 return {"status": "lock_lost", "error": res.get("error") or "运行互斥锁或租约已失效"}
@@ -3067,6 +3196,9 @@ class PlaybookExecutor:
         on_deadline_exceeded = str(step.get("on_deadline_exceeded") or "fail")
 
         succeeded_account_ids: list[int] = []
+        quota_exhausted_account_ids: list[int] = []
+        last_quota_error: Optional[str] = None
+        member_quota_exhausted_abort = False
         last_error: Optional[str] = None
         deadline_breached = False
         deadline_error: Optional[str] = None
@@ -3165,6 +3297,34 @@ class PlaybookExecutor:
             if wait_reply and wait_reply.get("retry_max_delay_seconds") is not None
             else DEFAULT_RETRY_MAX_DELAY_SECONDS
         )
+        raw_quota_kws = (
+            [
+                str(k).strip()
+                for k in (wait_reply.get("quota_exhausted_keywords") or [])
+                if str(k).strip()
+            ]
+            if wait_reply
+            else []
+        )
+        raw_quota_regex = (
+            str(wait_reply["quota_exhausted_regex"])
+            if wait_reply and wait_reply.get("quota_exhausted_regex")
+            else None
+        )
+        quota_exhausted_scope = (
+            "account"
+            if wait_reply and wait_reply.get("quota_exhausted_scope") == "account"
+            else "playbook"
+        )
+        quota_regex_timeout_seconds: Optional[float] = None
+        if raw_quota_regex:
+            pb_cfg_for_quota = await self._resolve_playbook_engine_config(db_factory)
+            quota_regex_timeout_seconds = float(
+                pb_cfg_for_quota.get(
+                    "regex_test_timeout_seconds",
+                    settings.REGEX_TEST_TIMEOUT_SECONDS,
+                )
+            )
 
         merged_hv = list(hv_keywords)
         if wait_reply:
@@ -3840,6 +4000,10 @@ class PlaybookExecutor:
                                     duration_seconds=pre_send_delay_seconds,
                                     poll_interval_seconds=min(0.5, pre_send_delay_seconds),
                                     after_message_id=run_state.get("p1_cursor_msg_id"),
+                                    recheck_message_ids=(
+                                        set(retry_recheck_ids)
+                                        | set(run_state.get("p1_recheck_msg_ids") or set())
+                                    ),
                                     own_sent_msg_ids=set(run_state.get("own_sent_msg_ids") or set()),
                                     own_sent_msg_accounts=dict(
                                         run_state.get("own_sent_msg_accounts") or {}
@@ -4093,6 +4257,7 @@ class PlaybookExecutor:
                     is_success = False
                     is_human_verify = False
                     is_retry_hit = False
+                    is_quota_exhausted = False
                     hv_trigger_account_id: int = account.id
                     final_step_status = PlaybookStepStatus.FAILED
                     err_msg: Optional[str] = None
@@ -4125,10 +4290,20 @@ class PlaybookExecutor:
                                     )
                                 if raw_retry_kws:
                                     wr_extra_kwargs["retry_keywords"] = list(raw_retry_kws)
+                                if raw_quota_kws:
+                                    wr_extra_kwargs["quota_exhausted_keywords"] = list(raw_quota_kws)
+                                if raw_quota_regex:
+                                    wr_extra_kwargs["quota_exhausted_regex"] = raw_quota_regex
+                                    wr_extra_kwargs["regex_timeout_seconds"] = (
+                                        quota_regex_timeout_seconds
+                                    )
                                 if max_retry_attempts > 0:
                                     wr_extra_kwargs["max_retries"] = 0
-                                if retry_recheck_ids:
-                                    wr_extra_kwargs["recheck_message_ids"] = set(retry_recheck_ids)
+                                combined_recheck_ids = set(retry_recheck_ids) | set(
+                                    run_state.get("p1_recheck_msg_ids") or set()
+                                )
+                                if combined_recheck_ids:
+                                    wr_extra_kwargs["recheck_message_ids"] = combined_recheck_ids
                                 if run_state.get("p1_cursor_msg_id") is not None:
                                     wr_extra_kwargs["p1_after_message_id"] = run_state[
                                         "p1_cursor_msg_id"
@@ -4206,6 +4381,7 @@ class PlaybookExecutor:
                                     "success": PlaybookStepStatus.SUCCESS,
                                     "timeout": PlaybookStepStatus.TIMEOUT,
                                     "human_verify": PlaybookStepStatus.HUMAN_PAUSED,
+                                    "quota_exhausted": PlaybookStepStatus.QUOTA_EXHAUSTED,
                                     "failure": PlaybookStepStatus.FAILED,
                                     "retry": PlaybookStepStatus.FAILED,
                                     "extract_failed": PlaybookStepStatus.FAILED,
@@ -4223,6 +4399,7 @@ class PlaybookExecutor:
                                 is_success = inter_res.success
                                 is_human_verify = inter_res.status == "human_verify"
                                 is_retry_hit = inter_res.status == "retry"
+                                is_quota_exhausted = inter_res.status == "quota_exhausted"
                                 hv_trigger_account_id = (
                                     getattr(inter_res, "human_verify_account_id", None)
                                     or account.id
@@ -4317,7 +4494,7 @@ class PlaybookExecutor:
                     if isinstance(sent_msg_id, int) and not isinstance(sent_msg_id, bool) and sent_msg_id > 0:
                         run_state["own_sent_msg_ids"].add(sent_msg_id)
                         run_state.setdefault("own_sent_msg_accounts", {})[sent_msg_id] = account.id
-                        if not is_retry_hit:
+                        if not is_retry_hit and not is_quota_exhausted:
                             run_state.setdefault("business_sent_msg_ids", set()).add(sent_msg_id)
                             if run_state["cursor_msg_id"] is None:
                                 run_state["cursor_msg_id"] = sent_msg_id
@@ -4334,6 +4511,10 @@ class PlaybookExecutor:
                         if is_retry_hit:
                             run_state["consumed_bot_msg_ids"].add(reply_msg_id)
                             retry_recheck_ids.add(reply_msg_id)
+                        elif is_quota_exhausted:
+                            # CR-04：保留原发送账号归因与业务消费隔离，并写入运行级 p1_recheck_msg_ids 透传至后续成员/步骤
+                            run_state["consumed_bot_msg_ids"].add(reply_msg_id)
+                            run_state.setdefault("p1_recheck_msg_ids", set()).add(reply_msg_id)
                         else:
                             if not keep_for_wait:
                                 run_state["consumed_bot_msg_ids"].add(reply_msg_id)
@@ -4357,9 +4538,9 @@ class PlaybookExecutor:
                     if p1_candidates:
                         run_state["p1_cursor_msg_id"] = max(p1_candidates)
 
-                    # CR-C03 / CR-PLAN-02：仅成功时发布变量；retry 严禁发布提取变量
+                    # CR-C03 / CR-PLAN-02：仅成功时发布变量；retry 与 quota_exhausted 严禁发布提取变量
                     published_vars: dict[str, Any] = {}
-                    if is_success and not is_retry_hit and extracted:
+                    if is_success and not is_retry_hit and not is_quota_exhausted and extracted:
                         context_vars.update(extracted)
                         published_vars = dict(extracted)
 
@@ -4472,6 +4653,32 @@ class PlaybookExecutor:
                             extracted_vars=published_vars or None,
                         )
 
+                        if is_quota_exhausted:
+                            pb_id_for_cd = run_state.get("playbook_id")
+                            if pb_id_for_cd is not None:
+                                now_cd = self._now_wall()
+                                cd_until = compute_cooldown_until(now=now_cd)
+                                cd_reason_parts = [err_msg] if err_msg else []
+                                if reply_text:
+                                    cd_reason_parts.append(reply_text[:200])
+                                cd_reason = " | ".join(cd_reason_parts)[:500] or "命中次数已满规则"
+                                await upsert_playbook_quota_cooldown(
+                                    db,
+                                    owner_user_id=owner_user_id,
+                                    playbook_id=int(pb_id_for_cd),
+                                    scope_type=quota_exhausted_scope,
+                                    account_id=(
+                                        account.id
+                                        if quota_exhausted_scope == "account"
+                                        else None
+                                    ),
+                                    triggered_account_id=account.id,
+                                    triggered_step_id=db_step_id,
+                                    triggered_run_id=run_id,
+                                    cooldown_until=cd_until,
+                                    reason=cd_reason,
+                                )
+
                         if published_vars:
                             await db.execute(
                                 update(PlaybookRun)
@@ -4486,6 +4693,27 @@ class PlaybookExecutor:
                                 )
                             )
                         await db.commit()
+
+                    if is_quota_exhausted:
+                        if quota_exhausted_scope == "playbook":
+                            return {
+                                "status": "quota_exhausted",
+                                "error": (
+                                    err_msg
+                                    or f"步骤 {step_id} 识别到 Bot 当日次数已满，已冷却至次日零点"
+                                ),
+                            }
+                        quota_exhausted_account_ids.append(account_id)
+                        last_quota_error = (
+                            err_msg or f"账号 {account_id} 当日次数已满，已写入账号级冷却"
+                        )
+                        last_error = last_quota_error
+                        member_finished = True
+                        if (
+                            len(account_ids) - len(quota_exhausted_account_ids)
+                        ) < required_success:
+                            member_quota_exhausted_abort = True
+                        break
 
                     if (
                         abort_kind_holder["kind"] == "cancelled"
@@ -4541,7 +4769,10 @@ class PlaybookExecutor:
                             duration_seconds=pending_retry_wait_secs,
                             poll_interval_seconds=watch_poll_interval,
                             after_message_id=run_state.get("p1_cursor_msg_id"),
-                            recheck_message_ids=set(retry_recheck_ids),
+                            recheck_message_ids=(
+                                set(retry_recheck_ids)
+                                | set(run_state.get("p1_recheck_msg_ids") or set())
+                            ),
                             own_sent_msg_ids=set(run_state.get("own_sent_msg_ids") or set()),
                             own_sent_msg_accounts=dict(
                                 run_state.get("own_sent_msg_accounts") or {}
@@ -4582,7 +4813,7 @@ class PlaybookExecutor:
                     retry_attempts_used += 1
                     continue
 
-            if member_deadline_stop:
+            if member_deadline_stop or member_quota_exhausted_abort:
                 break
 
         if deadline_breached and on_deadline_exceeded == "fail":
@@ -4636,6 +4867,18 @@ class PlaybookExecutor:
                     )
 
             return {"status": "completed", "error": None}
+        if (
+            quota_exhausted_account_ids
+            and (len(account_ids) - len(quota_exhausted_account_ids)) < required_success
+        ):
+            return {
+                "status": "quota_exhausted",
+                "error": (
+                    f"步骤 {step_id} 因 {len(quota_exhausted_account_ids)} 个账号当日次数已满导致可用人数不足"
+                    f"（成功 {success_count}/{required_success}，总候选 {len(account_ids)}）："
+                    f"{last_quota_error or last_error or '当日次数已满'}"
+                ),
+            }
         return {
             "status": "failed",
             "error": (
@@ -4848,7 +5091,10 @@ class PlaybookExecutor:
                         poll_interval_seconds=poll_interval,
                         stop_event=linked_stop,
                         after_message_id=effective_after_id,
-                        exclude_message_ids=set(run_state.get("consumed_bot_msg_ids") or set()),
+                        exclude_message_ids=(
+                            set(run_state.get("consumed_bot_msg_ids") or set())
+                            | set(run_state.get("p1_recheck_msg_ids") or set())
+                        ),
                         own_sent_msg_ids=set(run_state.get("own_sent_msg_ids") or set()),
                         own_sent_msg_accounts=dict(run_state.get("own_sent_msg_accounts") or {}),
                         own_account_names=dict(run_state.get("own_account_names") or {}),
@@ -5272,7 +5518,13 @@ class PlaybookExecutor:
                 loop_break_when=break_when,
             )
 
-            if sub_res["status"] in ("human_paused", "cancelled", "lock_lost", "failed"):
+            if sub_res["status"] in (
+                "human_paused",
+                "cancelled",
+                "lock_lost",
+                "quota_exhausted",
+                "failed",
+            ):
                 return sub_res
 
             # 若轮内子步骤触发 break_when（被提前截断或本轮结束已满足 break_when），产出明确 __break__ 轨迹并跳出

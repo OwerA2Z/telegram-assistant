@@ -60,6 +60,7 @@ import { extractApiErrorMessage, type ApiBusinessError } from "../api/client";
 import {
   cancelManualBatch,
   cancelPlaybookRun,
+  clearPlaybookQuotaCooldown,
   createPlaybook,
   deletePlaybook,
   fetchManualBatches,
@@ -169,6 +170,7 @@ const runStatusColor: Record<string, string> = {
   failed: "red",
   cancelled: "volcano",
   human_paused: "magenta",
+  quota_exhausted: "orange",
 };
 
 const runStatusLabel: Record<string, string> = {
@@ -181,6 +183,7 @@ const runStatusLabel: Record<string, string> = {
   failed: "失败",
   cancelled: "已中止",
   human_paused: "人工暂停",
+  quota_exhausted: "次数已满",
 };
 
 const stepStatusColor: Record<string, string> = {
@@ -189,6 +192,7 @@ const stepStatusColor: Record<string, string> = {
   failed: "red",
   timeout: "orange",
   human_paused: "magenta",
+  quota_exhausted: "orange",
   skipped: "default",
 };
 
@@ -198,6 +202,7 @@ const stepStatusLabel: Record<string, string> = {
   failed: "失败",
   timeout: "超时",
   human_paused: "人工暂停",
+  quota_exhausted: "次数已满",
   skipped: "已跳过",
 };
 
@@ -508,10 +513,16 @@ export function Playbooks() {
   const [runsDrawerOpen, setRunsDrawerOpen] = useState(false);
   const [filterPlaybookId, setFilterPlaybookId] = useState<number | undefined>(undefined);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+  const [clearCooldownConfirmId, setClearCooldownConfirmId] = useState<number | null>(null);
 
-  // CR-C05：包含 importOpen 在内的全部编辑/导入/执行/模板弹窗打开期间均暂停后台轮询
+  // CR-C05：包含 importOpen、regexOpen 与清除冷却确认气泡在内的全部交互期间均暂停后台轮询
   const anyModalOpen =
-    editOpen || Boolean(runModalRecord) || tplModalOpen || importOpen;
+    editOpen ||
+    Boolean(runModalRecord) ||
+    tplModalOpen ||
+    importOpen ||
+    regexOpen ||
+    clearCooldownConfirmId !== null;
 
   const { data: playbooksData, isLoading } = useQuery({
     queryKey: ["playbooks"],
@@ -741,6 +752,41 @@ export function Playbooks() {
   const resumeMut = useMutation({
     mutationFn: (id: number) => resumePlaybook(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["playbooks"] }),
+  });
+
+  const clearCooldownMut = useMutation({
+    mutationFn: ({ id, accountId }: { id: number; accountId?: number }) =>
+      clearPlaybookQuotaCooldown(id, accountId),
+    onSuccess: (res, variables) => {
+      message.success(res.message || "已清除次数已满冷却");
+      qc.invalidateQueries({ queryKey: ["playbooks"] });
+      if (runModalRecord && runModalRecord.id === variables.id) {
+        const updatedPb = res.data?.playbook;
+        const nextQs = updatedPb?.quota_status ?? null;
+        setRunModalRecord(updatedPb ?? runModalRecord);
+        setRunModalQuotaStatus(nextQs);
+        if (nextQs?.is_exhausted) {
+          if (nextQs.external_cooldown_active) {
+            const tz = nextQs.timezone || defaultAppTimezone;
+            const untilTxt = nextQs.cooldown_until
+              ? formatIsoInTimeZone(nextQs.cooldown_until, tz, "MM-DD HH:mm")
+              : "次日零点";
+            setRunModalQuotaMsg(
+              `该剧本当前处于 Bot 次数已满冷却期（预计 ${untilTxt} 重置）${nextQs.cooldown_reason ? `：${nextQs.cooldown_reason}` : ""}`
+            );
+          } else {
+            const periodText = nextQs.quota_period === "daily" ? "今日" : "本周";
+            setRunModalQuotaMsg(
+              `该剧本${periodText}已执行 ${nextQs.used_count}/${nextQs.quota_max_runs} 次，已达到周期配额上限。`
+            );
+          }
+        } else {
+          setRunModalQuotaMsg(null);
+          setForceIgnoreQuota(false);
+        }
+      }
+    },
+    onError: (err: Error) => message.error(err.message || "清除冷却失败"),
   });
 
   const cancelRunMut = useMutation({
@@ -1234,10 +1280,20 @@ export function Playbooks() {
     setRunModalQuotaStatus(record.quota_status ?? null);
     if (quotaExhausted && record.quota_status) {
       const qs = record.quota_status;
-      const periodText = qs.quota_period === "daily" ? "今日" : "本周";
-      setRunModalQuotaMsg(
-        `该剧本${periodText}已执行 ${qs.used_count}/${qs.quota_max_runs} 次，已达到周期配额上限。`
-      );
+      if (qs.external_cooldown_active) {
+        const pbTz = qs.timezone || record.app_timezone || defaultAppTimezone;
+        const untilTxt = qs.cooldown_until
+          ? formatIsoInTimeZone(qs.cooldown_until, pbTz, "MM-DD HH:mm")
+          : "次日零点";
+        setRunModalQuotaMsg(
+          `该剧本当前处于 Bot 次数已满冷却期，预计 ${untilTxt}（${pbTz}）自动重置${qs.cooldown_reason ? `：${qs.cooldown_reason}` : ""}`
+        );
+      } else {
+        const periodText = qs.quota_period === "daily" ? "今日" : "本周";
+        setRunModalQuotaMsg(
+          `该剧本${periodText}已执行 ${qs.used_count}/${qs.quota_max_runs} 次，已达到周期配额上限。`
+        );
+      }
     } else {
       setRunModalQuotaMsg(null);
     }
@@ -1376,6 +1432,9 @@ export function Playbooks() {
       const extractVars = vals.extract_vars_json
         ? JSON.parse(String(vals.extract_vars_json))
         : {};
+      const quotaExhaustedRegexRaw = vals.quota_exhausted_regex
+        ? String(vals.quota_exhausted_regex).trim()
+        : "";
       const retryDelayRegexRaw = vals.retry_delay_regex
         ? String(vals.retry_delay_regex).trim()
         : "";
@@ -1390,6 +1449,8 @@ export function Playbooks() {
           "验证码",
           "举报机器人",
         ],
+        quota_exhausted_keywords: (vals.quota_exhausted_keywords as string[]) ?? [],
+        quota_exhausted_regex: quotaExhaustedRegexRaw || undefined,
         retry_keywords: (vals.retry_keywords as string[]) ?? [],
         retry_delay_regex: retryDelayRegexRaw || undefined,
         retry_delay_unit: (vals.retry_delay_unit as "minutes" | "seconds") ?? "minutes",
@@ -1654,67 +1715,148 @@ export function Playbooks() {
     },
     {
       title: "周期配额",
-      width: 140,
+      width: 175,
       render: (_: unknown, record: Playbook) => {
         const qs = record.quota_status;
         const pbTz = qs?.timezone || record.app_timezone || defaultAppTimezone;
-        if (!record.quota_period || record.quota_period === "none" || !record.quota_max_runs) {
+        const hasLocalQuota = Boolean(
+          record.quota_period && record.quota_period !== "none" && record.quota_max_runs
+        );
+        const extCooldown = Boolean(qs?.external_cooldown_active);
+        const cooledCount = qs?.cooled_account_count ?? 0;
+        const hasAnyCooldown = extCooldown || cooledCount > 0;
+
+        if (!hasLocalQuota && !hasAnyCooldown) {
           return <Typography.Text type="secondary">不限</Typography.Text>;
         }
+
         const used = qs?.used_count ?? 0;
-        const max = qs?.quota_max_runs ?? record.quota_max_runs;
+        const max = qs?.quota_max_runs ?? record.quota_max_runs ?? 1;
         const pct = Math.min(100, Math.round((used / Math.max(1, max)) * 100));
-        const exhausted = Boolean(qs?.is_exhausted);
+        const localExhausted = hasLocalQuota && used >= max;
         const periodLabel = record.quota_period === "daily" ? "今日" : "本周";
-        const ruleDesc = formatQuotaRuleSummary(
-          record.quota_period,
-          record.quota_max_runs,
-          record.quota_reset_time,
-          record.quota_week_start_day
-        );
+        const ruleDesc = hasLocalQuota
+          ? formatQuotaRuleSummary(
+              record.quota_period,
+              record.quota_max_runs,
+              record.quota_reset_time,
+              record.quota_week_start_day
+            )
+          : "本地周期配额：不限";
+        const cooldownUntilLabel = qs?.cooldown_until
+          ? formatIsoInTimeZone(qs.cooldown_until, pbTz, "MM-DD HH:mm")
+          : null;
+
         return (
-          <Tooltip
-            title={
-              <div>
-                <div>{ruleDesc}</div>
-                <div>
-                  已完成 {qs?.completed_count ?? 0} 次，在途 {qs?.active_count ?? 0} 次，剩余{" "}
-                  {qs?.remaining_count ?? Math.max(0, max - used)} 次
-                </div>
-                {qs?.next_reset_at && (
+          <Space direction="vertical" size={4} style={{ minWidth: 150 }}>
+            {hasLocalQuota && (
+              <Tooltip
+                title={
                   <div>
-                    下次重置：{formatIsoInTimeZone(qs.next_reset_at, pbTz, "MM-DD HH:mm")}（{pbTz}）
+                    <div>{ruleDesc}</div>
+                    <div>
+                      已完成 {qs?.completed_count ?? 0} 次，在途 {qs?.active_count ?? 0} 次，剩余{" "}
+                      {qs?.remaining_count ?? Math.max(0, max - used)} 次
+                    </div>
+                    {qs?.next_reset_at && (
+                      <div>
+                        下次重置：{formatIsoInTimeZone(qs.next_reset_at, pbTz, "MM-DD HH:mm")}（{pbTz}）
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-            }
-          >
-            <div style={{ minWidth: 130 }}>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  fontSize: 12,
-                  marginBottom: 2,
-                }}
+                }
               >
-                <span style={{ color: exhausted ? "#d97706" : "#334155", fontWeight: 500 }}>
-                  {periodLabel} {used}/{max}
-                </span>
-                {exhausted && (
-                  <Tag color="warning" style={{ marginInlineEnd: 0, lineHeight: "16px", fontSize: 11 }}>
-                    已满
+                <div>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      fontSize: 12,
+                      marginBottom: 2,
+                    }}
+                  >
+                    <span style={{ color: localExhausted ? "#d97706" : "#334155", fontWeight: 500 }}>
+                      {periodLabel} {used}/{max}
+                    </span>
+                    {localExhausted && (
+                      <Tag
+                        color="warning"
+                        style={{ marginInlineEnd: 0, lineHeight: "16px", fontSize: 11 }}
+                      >
+                        已满
+                      </Tag>
+                    )}
+                  </div>
+                  <Progress
+                    percent={pct}
+                    size="small"
+                    showInfo={false}
+                    strokeColor={localExhausted ? "#f59e0b" : "#2563eb"}
+                  />
+                </div>
+              </Tooltip>
+            )}
+            {hasAnyCooldown && (
+              <Space direction="vertical" size={2} style={{ width: "100%" }}>
+                <Tooltip
+                  title={
+                    <div>
+                      <div>
+                        {extCooldown
+                          ? "已触发 Bot 次数已满冷却（定时与默认手动执行将跳过）"
+                          : `已有 ${cooledCount} 个账号处于账号级次数已满冷却（其余账号仍可补位）`}
+                      </div>
+                      {cooldownUntilLabel && (
+                        <div>
+                          冷却截止：{cooldownUntilLabel}（{pbTz}）
+                        </div>
+                      )}
+                      {qs?.cooldown_reason && <div>原因：{qs.cooldown_reason}</div>}
+                      {(qs?.cooled_account_ids?.length ?? 0) > 0 && (
+                        <div>冷却账号 ID：{qs?.cooled_account_ids?.join(", ")}</div>
+                      )}
+                    </div>
+                  }
+                >
+                  <Tag
+                    color={extCooldown ? "orange" : "gold"}
+                    style={{ marginInlineEnd: 0, cursor: "help" }}
+                  >
+                    {extCooldown
+                      ? cooldownUntilLabel
+                        ? `次数已满至 ${cooldownUntilLabel}`
+                        : "次数已满冷却中"
+                      : `${cooledCount} 号冷却${cooldownUntilLabel ? `至 ${cooldownUntilLabel}` : ""}`}
                   </Tag>
-                )}
-              </div>
-              <Progress
-                percent={pct}
-                size="small"
-                showInfo={false}
-                strokeColor={exhausted ? "#f59e0b" : "#2563eb"}
-              />
-            </div>
-          </Tooltip>
+                </Tooltip>
+                <Popconfirm
+                  title="确认清除该剧本的次数已满冷却？"
+                  description="清除外部次数已满冷却记录；若本地周期配额未满，定时调度与手动执行将立即恢复。"
+                  okText="确认清除"
+                  cancelText="取消"
+                  onOpenChange={(open) =>
+                    setClearCooldownConfirmId(open ? record.id : null)
+                  }
+                  onConfirm={() => {
+                    setClearCooldownConfirmId(null);
+                    clearCooldownMut.mutate({ id: record.id });
+                  }}
+                >
+                  <Button
+                    type="link"
+                    size="small"
+                    loading={
+                      clearCooldownMut.isPending &&
+                      clearCooldownMut.variables?.id === record.id
+                    }
+                    style={{ padding: 0, height: "auto", fontSize: 12 }}
+                  >
+                    清除冷却
+                  </Button>
+                </Popconfirm>
+              </Space>
+            )}
+          </Space>
         );
       },
     },
@@ -1890,6 +2032,11 @@ export function Playbooks() {
         !isStaticUnknownOnlyTaskSet(runModalRecord, runModalCapacity))
   );
   const needForceQuota = Boolean(runModalQuotaMsg || runModalQuotaStatus?.is_exhausted);
+  const hasPartialAccountCooldownInModal = Boolean(
+    !needForceQuota &&
+      runModalQuotaStatus &&
+      (runModalQuotaStatus.cooled_account_count ?? 0) > 0
+  );
   const needAnyForceConfirm = needForceRateLimit || needForceQuota;
   const canConfirmRun =
     (!needForceRateLimit || forceIgnoreRateLimit) &&
@@ -1924,6 +2071,9 @@ export function Playbooks() {
           success_keywords: [],
           failure_keywords: ["冷却", "不足"],
           human_verify_keywords: ["自证", "验证码", "举报机器人"],
+          quota_exhausted_keywords: ["已打满", "今日次数已满"],
+          quota_exhausted_regex:
+            "今日[^。\\n]{0,40}已打满\\s*[（(]\\s*(\\d+)\\s*/\\s*(\\d+)\\s*局?\\s*[)）]",
           retry_keywords: [],
           retry_delay_regex: "",
           retry_delay_unit: "minutes",
@@ -2840,25 +2990,121 @@ export function Playbooks() {
             type="warning"
             showIcon
             style={{ marginBottom: 14 }}
-            message="周期执行配额已满提醒"
+            message={
+              runModalQuotaStatus?.external_cooldown_active
+                ? "Bot 次数已满冷却提醒"
+                : "周期执行配额已满提醒"
+            }
             description={
               <div>
-                <div>{runModalQuotaMsg || "该剧本已达到本周期执行上限。"}</div>
+                <div>{runModalQuotaMsg || "该剧本当前已达到执行次数上限或处于冷却期。"}</div>
                 {runModalQuotaStatus && (
                   <div style={{ marginTop: 6, fontSize: 12 }}>
-                    当前进度：已完成 {runModalQuotaStatus.completed_count} 次，在途{" "}
-                    {runModalQuotaStatus.active_count} 次（上限 {runModalQuotaStatus.quota_max_runs} 次）
-                    {runModalQuotaStatus.next_reset_at && (
-                      <>
-                        {" ｜ "}下次重置：
-                        {formatIsoInTimeZone(
-                          runModalQuotaStatus.next_reset_at,
-                          runModalQuotaStatus.timezone || defaultAppTimezone,
-                          "MM-DD HH:mm"
-                        )}
-                        （{runModalQuotaStatus.timezone || defaultAppTimezone}）
-                      </>
+                    {runModalQuotaStatus.quota_period !== "none" &&
+                      runModalQuotaStatus.quota_max_runs != null && (
+                        <span>
+                          本地配额进度：已完成 {runModalQuotaStatus.completed_count} 次，在途{" "}
+                          {runModalQuotaStatus.active_count} 次（上限{" "}
+                          {runModalQuotaStatus.quota_max_runs} 次）
+                        </span>
+                      )}
+                    {runModalQuotaStatus.external_cooldown_active &&
+                      runModalQuotaStatus.cooldown_until && (
+                        <span>
+                          {runModalQuotaStatus.quota_period !== "none" &&
+                          runModalQuotaStatus.quota_max_runs != null
+                            ? " ｜ "
+                            : ""}
+                          冷却截止：
+                          {formatIsoInTimeZone(
+                            runModalQuotaStatus.cooldown_until,
+                            runModalQuotaStatus.timezone || defaultAppTimezone,
+                            "MM-DD HH:mm"
+                          )}
+                          （{runModalQuotaStatus.timezone || defaultAppTimezone}）
+                        </span>
+                      )}
+                    {runModalQuotaStatus.next_reset_at &&
+                      !runModalQuotaStatus.external_cooldown_active && (
+                        <span>
+                          {" ｜ "}下次重置：
+                          {formatIsoInTimeZone(
+                            runModalQuotaStatus.next_reset_at,
+                            runModalQuotaStatus.timezone || defaultAppTimezone,
+                            "MM-DD HH:mm"
+                          )}
+                          （{runModalQuotaStatus.timezone || defaultAppTimezone}）
+                        </span>
+                      )}
+                    {(runModalQuotaStatus.cooled_account_count ?? 0) > 0 && (
+                      <div style={{ marginTop: 4 }}>
+                        已冷却账号数：{runModalQuotaStatus.cooled_account_count}（ID:{" "}
+                        {runModalQuotaStatus.cooled_account_ids?.join(", ")}）
+                      </div>
                     )}
+                    {runModalRecord &&
+                      (runModalQuotaStatus.external_cooldown_active ||
+                        (runModalQuotaStatus.cooled_account_count ?? 0) > 0) && (
+                        <div style={{ marginTop: 8 }}>
+                          <Button
+                            size="small"
+                            loading={
+                              clearCooldownMut.isPending &&
+                              clearCooldownMut.variables?.id === runModalRecord.id
+                            }
+                            onClick={() => clearCooldownMut.mutate({ id: runModalRecord.id })}
+                          >
+                            立即清除次数已满冷却
+                          </Button>
+                        </div>
+                      )}
+                  </div>
+                )}
+              </div>
+            }
+          />
+        )}
+
+        {hasPartialAccountCooldownInModal && runModalQuotaStatus && (
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 14 }}
+            message="部分账号处于次数已满冷却（可直接执行，运行期将自动排除冷却账号）"
+            description={
+              <div style={{ fontSize: 12 }}>
+                <div>
+                  已冷却账号数：{runModalQuotaStatus.cooled_account_count}（ID:{" "}
+                  {runModalQuotaStatus.cooled_account_ids?.join(", ")}）
+                  {runModalQuotaStatus.cooldown_until && (
+                    <>
+                      {" ｜ "}冷却截止：
+                      {formatIsoInTimeZone(
+                        runModalQuotaStatus.cooldown_until,
+                        runModalQuotaStatus.timezone || defaultAppTimezone,
+                        "MM-DD HH:mm"
+                      )}
+                      （{runModalQuotaStatus.timezone || defaultAppTimezone}）
+                    </>
+                  )}
+                </div>
+                {runModalQuotaStatus.cooldown_reason && (
+                  <div style={{ marginTop: 4 }}>
+                    原因：{runModalQuotaStatus.cooldown_reason}
+                  </div>
+                )}
+                {runModalRecord && (
+                  <div style={{ marginTop: 8 }}>
+                    <Button
+                      size="small"
+                      loading={
+                        clearCooldownMut.isPending &&
+                        clearCooldownMut.variables?.id === runModalRecord.id
+                      }
+                      onClick={() => clearCooldownMut.mutate({ id: runModalRecord.id })}
+                    >
+                      立即清除次数已满冷却
+                    </Button>
                   </div>
                 )}
               </div>
@@ -3144,6 +3390,25 @@ export function Playbooks() {
             </Form.Item>
           </Space>
           <Space style={{ width: "100%" }} size="middle" align="start">
+            <Form.Item
+              name="quota_exhausted_keywords"
+              label="次数已满关键词（可选）"
+              style={{ flex: 1 }}
+            >
+              <Select mode="tags" placeholder="如 已打满, 今日次数已满" />
+            </Form.Item>
+            <Form.Item
+              name="quota_exhausted_regex"
+              label="次数已满正则（可选）"
+              style={{ flex: 1 }}
+            >
+              <Input
+                placeholder="如 今日[^。\n]{0,40}已打满\s*[（(]\s*(\d+)\s*/\s*(\d+)\s*局?\s*[)）]"
+                style={{ fontFamily: "monospace" }}
+              />
+            </Form.Item>
+          </Space>
+          <Space style={{ width: "100%" }} size="middle" align="start">
             <Form.Item name="retry_keywords" label="占用/重试关键词（可选）" style={{ flex: 1 }}>
               <Select mode="tags" placeholder="如 正在占用, 稍后重试" />
             </Form.Item>
@@ -3180,14 +3445,22 @@ export function Playbooks() {
                   color={
                     regexResult.matched_status === "success"
                       ? "green"
-                      : regexResult.matched_status === "retry"
+                      : regexResult.matched_status === "retry" ||
+                        regexResult.matched_status === "quota_exhausted"
                       ? "orange"
                       : "red"
                   }
                 >
-                  {regexResult.matched_status}
+                  {regexResult.matched_status === "quota_exhausted"
+                    ? "quota_exhausted（次数已满）"
+                    : regexResult.matched_status}
                 </Tag>
               </Descriptions.Item>
+              {regexResult.matched_quota_regex && (
+                <Descriptions.Item label="命中次数已满正则">
+                  <code>{regexResult.matched_quota_regex}</code>
+                </Descriptions.Item>
+              )}
               {regexResult.matched_status === "retry" &&
                 regexResult.retry_delay_seconds !== null &&
                 regexResult.retry_delay_seconds !== undefined && (

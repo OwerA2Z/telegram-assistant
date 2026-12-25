@@ -15,6 +15,7 @@ from app.models.playbook_output_template import (
     PlaybookOutputTemplateMountPoint,
     PlaybookOutputTemplateType,
 )
+from app.models.playbook_quota_cooldown import PlaybookQuotaCooldown
 from app.models.playbook_run import ACTIVE_PLAYBOOK_RUN_STATUSES, PlaybookRun, PlaybookRunStatus
 from app.models.playbook_run_step import PlaybookRunStep, PlaybookStepStatus
 from app.models.system_setting import SystemSetting
@@ -53,6 +54,7 @@ __all__ = [
     "PlaybookOutputTemplate",
     "PlaybookOutputTemplateType",
     "PlaybookOutputTemplateMountPoint",
+    "PlaybookQuotaCooldown",
     "PlaybookManualBatch",
     "PlaybookManualBatchStatus",
     "ACTIVE_MANUAL_BATCH_STATUSES",

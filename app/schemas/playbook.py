@@ -24,6 +24,13 @@ STEP_TOP_LEVEL_MISPLACED_RETRY_KEYS = frozenset(
         "max_retry_attempts",
     }
 )
+STEP_TOP_LEVEL_MISPLACED_QUOTA_KEYS = frozenset(
+    {
+        "quota_exhausted_keywords",
+        "quota_exhausted_regex",
+        "quota_exhausted_scope",
+    }
+)
 WAIT_REPLY_MISPLACED_PRE_SEND_KEYS = frozenset(
     {"pre_send_command", "pre_send_delay_seconds"}
 )
@@ -192,6 +199,10 @@ class WaitReplyConfig(BaseModel):
     retry_default_delay_seconds: Optional[float] = None
     retry_max_delay_seconds: Optional[float] = None
     max_retry_attempts: Optional[int] = None
+    # 可选 Bot 次数已满识别与次日零点冷却配置（默认关闭，保持旧剧本 100% 兼容）
+    quota_exhausted_keywords: list[str] = Field(default_factory=list)
+    quota_exhausted_regex: Optional[str] = None
+    quota_exhausted_scope: Optional[Literal["playbook", "account"]] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -203,6 +214,29 @@ class WaitReplyConfig(BaseModel):
                     f"wait_reply 中禁止配置步骤级前置唤醒字段 {', '.join(bad)}，请移至 send_command 步骤顶层"
                 )
         return data
+
+    @field_validator("quota_exhausted_keywords", mode="before")
+    @classmethod
+    def validate_quota_exhausted_keywords_raw(cls, v: Any) -> list[str]:
+        return _validate_strict_str_list(v, field_name="quota_exhausted_keywords")
+
+    @field_validator("quota_exhausted_regex", mode="before")
+    @classmethod
+    def validate_quota_exhausted_regex_raw(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if type(v) is not str:
+            raise ValueError("quota_exhausted_regex 必须为字符串")
+        return v
+
+    @field_validator("quota_exhausted_scope", mode="before")
+    @classmethod
+    def validate_quota_exhausted_scope_raw(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if type(v) is not str or v not in ("playbook", "account"):
+            raise ValueError("quota_exhausted_scope 必须为 'playbook' 或 'account'")
+        return v
 
     @field_validator("retry_keywords", mode="before")
     @classmethod
@@ -296,6 +330,24 @@ class WaitReplyConfig(BaseModel):
                 raise ValueError(
                     f"retry_max_delay_seconds({eff_max}) 不能小于 retry_default_delay_seconds({eff_default})"
                 )
+
+        raw_q_kws = self.quota_exhausted_keywords or []
+        clean_q_kws = [k.strip() for k in raw_q_kws if k.strip()]
+        if raw_q_kws and len(clean_q_kws) != len(raw_q_kws):
+            raise ValueError("quota_exhausted_keywords 不允许包含空白字符串")
+        has_q_regex = False
+        if self.quota_exhausted_regex is not None:
+            if not self.quota_exhausted_regex.strip():
+                raise ValueError("quota_exhausted_regex 不能为空白字符串")
+            try:
+                validate_regex_pattern(self.quota_exhausted_regex)
+            except RegexValidationError as exc:
+                raise ValueError(f"quota_exhausted_regex 无效: {exc}") from exc
+            has_q_regex = True
+        if not clean_q_kws and not has_q_regex and self.quota_exhausted_scope is not None:
+            raise ValueError(
+                "未配置次数已满关键词或正则（quota_exhausted_keywords / quota_exhausted_regex）时禁止残留 quota_exhausted_scope"
+            )
         return self
 
 
@@ -369,11 +421,16 @@ class PlaybookStepSchema(BaseModel):
     @classmethod
     def reject_misplaced_top_level_retry_keys(cls, data: Any) -> Any:
         if isinstance(data, dict):
+            sid = str(data.get("id") or "unknown")
             bad = sorted(k for k in STEP_TOP_LEVEL_MISPLACED_RETRY_KEYS if k in data)
             if bad:
-                sid = str(data.get("id") or "unknown")
                 raise ValueError(
                     f"步骤 {sid}: 占用重试字段 {', '.join(bad)} 必须配置在 wait_reply 对象内，禁止放在步骤顶层"
+                )
+            bad_quota = sorted(k for k in STEP_TOP_LEVEL_MISPLACED_QUOTA_KEYS if k in data)
+            if bad_quota:
+                raise ValueError(
+                    f"步骤 {sid}: 次数已满识别字段 {', '.join(bad_quota)} 必须配置在 wait_reply 对象内，禁止放在步骤顶层"
                 )
         return data
 
@@ -466,6 +523,27 @@ class PlaybookQuotaStatus(BaseModel):
     window_end: Optional[datetime] = None
     next_reset_at: Optional[datetime] = None
     timezone: str = "Asia/Shanghai"
+    external_cooldown_active: bool = False
+    cooldown_until: Optional[datetime] = None
+    cooldown_reason: Optional[str] = None
+    cooldown_triggered_account_id: Optional[int] = None
+    cooled_account_count: int = 0
+    cooled_account_ids: list[int] = Field(default_factory=list)
+
+
+class ClearQuotaCooldownRequest(BaseModel):
+    account_id: Optional[StrictInt] = Field(default=None, ge=1)
+
+    @field_validator("account_id", mode="before")
+    @classmethod
+    def validate_account_id_strict_int(cls, v: Any) -> Optional[int]:
+        if v is None:
+            return None
+        if type(v) is not int:
+            raise ValueError("account_id 必须为正整数（严禁字符串、浮点数或布尔值）")
+        if v < 1:
+            raise ValueError("account_id 必须为 >= 1 的正整数")
+        return v
 
 
 def _reject_bool_int(v: Any, field_label: str) -> Any:
@@ -779,12 +857,33 @@ class TestRegexRequest(BaseModel):
     success_keywords: list[str] = Field(default_factory=list)
     failure_keywords: list[str] = Field(default_factory=list)
     human_verify_keywords: list[str] = Field(default_factory=lambda: ["自证", "验证码", "举报机器人"])
+    quota_exhausted_keywords: list[str] = Field(default_factory=list)
+    quota_exhausted_regex: Optional[str] = None
     retry_keywords: list[str] = Field(default_factory=list)
     retry_delay_regex: Optional[str] = None
     retry_delay_unit: Literal["minutes", "seconds"] = DEFAULT_RETRY_DELAY_UNIT
     retry_delay_buffer_seconds: float = DEFAULT_RETRY_DELAY_BUFFER_SECONDS
     retry_default_delay_seconds: float = DEFAULT_RETRY_DEFAULT_DELAY_SECONDS
     retry_max_delay_seconds: float = DEFAULT_RETRY_MAX_DELAY_SECONDS
+
+    @field_validator("quota_exhausted_keywords", mode="before")
+    @classmethod
+    def validate_test_quota_keywords(cls, v: Any) -> list[str]:
+        raw = _validate_strict_str_list(v, field_name="quota_exhausted_keywords")
+        if any(not item.strip() for item in raw):
+            raise ValueError("quota_exhausted_keywords 不允许包含空白字符串")
+        return raw
+
+    @field_validator("quota_exhausted_regex", mode="before")
+    @classmethod
+    def validate_test_quota_regex(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if type(v) is not str:
+            raise ValueError("quota_exhausted_regex 必须为字符串")
+        if not v.strip():
+            raise ValueError("quota_exhausted_regex 不能为空白字符串")
+        return v
 
     @field_validator("retry_keywords", mode="before")
     @classmethod
@@ -838,6 +937,7 @@ class TestRegexResponse(BaseModel):
     extracted_vars: dict[str, str] = Field(default_factory=dict)
     missing_required_vars: list[str] = Field(default_factory=list)
     matched_keywords: list[str] = Field(default_factory=list)
+    matched_quota_regex: Optional[str] = None
     errors: list[str] = Field(default_factory=list)
     retry_delay_seconds: Optional[float] = None
     parsed_retry_delay_value: Optional[int] = None

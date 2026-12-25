@@ -48,19 +48,23 @@ def evaluate_reply_text(
     success_keywords: Optional[list[str]] = None,
     failure_keywords: Optional[list[str]] = None,
     human_verify_keywords: Optional[list[str]] = None,
+    quota_exhausted_keywords: Optional[list[str]] = None,
+    quota_exhausted_regex: Optional[str] = None,
     retry_keywords: Optional[list[str]] = None,
     allow_unsafe_nested: bool = False,
 ) -> dict[str, Any]:
     """
     按既定优先级判定 Bot 回复：
     1. human_verify_keywords -> human_verify（绝对最高优先级）
-    2. retry_keywords -> retry（不提取变量，防上下文污染）
-    3. failure_keywords -> failure
-    4. extract_vars + required_vars -> extract_failed（缺必填变量）
-    5. success_keywords -> success / no_match（未配置则视为 success）
+    2. quota_exhausted_keywords / quota_exhausted_regex -> quota_exhausted（不提取变量，防上下文污染）
+    3. retry_keywords -> retry（不提取变量，防上下文污染）
+    4. failure_keywords -> failure
+    5. extract_vars + required_vars -> extract_failed（缺必填变量）
+    6. success_keywords -> success / no_match（未配置则视为 success）
     """
     text = (sample_text or "")[:MAX_SAMPLE_TEXT_LENGTH]
     hv_kws = _normalize_keywords(human_verify_keywords)
+    quota_kws = _normalize_keywords(quota_exhausted_keywords)
     retry_kws = _normalize_keywords(retry_keywords)
     fail_kws = _normalize_keywords(failure_keywords)
     succ_kws = _normalize_keywords(success_keywords)
@@ -81,10 +85,57 @@ def evaluate_reply_text(
             "extracted_vars": {},
             "missing_required_vars": [],
             "matched_keywords": matched_keywords,
+            "matched_quota_regex": None,
             "errors": [],
         }
 
-    # 2. 占用/可重试提示关键词（次于 P1 反挂机，高于宽泛失败词；严禁发布提取变量）
+    # 2. Bot 当日/周期次数已满判定（次于 P1 反挂机，高于 retry / failure / success；严禁发布提取变量）
+    for kw in quota_kws:
+        if kw in text:
+            matched_keywords.append(kw)
+    if matched_keywords:
+        return {
+            "matched_status": "quota_exhausted",
+            "extracted_vars": {},
+            "missing_required_vars": [],
+            "matched_keywords": matched_keywords,
+            "matched_quota_regex": None,
+            "errors": [],
+        }
+    if quota_exhausted_regex is not None:
+        q_pat = str(quota_exhausted_regex)
+        if not q_pat.strip():
+            return {
+                "matched_status": "error",
+                "extracted_vars": {},
+                "missing_required_vars": [v for v in req_vars],
+                "matched_keywords": [],
+                "matched_quota_regex": None,
+                "errors": ["quota_exhausted_regex: 正则表达式不能为空白字符串"],
+            }
+        try:
+            validate_regex_pattern(q_pat, allow_unsafe_nested=allow_unsafe_nested)
+        except RegexValidationError as exc:
+            return {
+                "matched_status": "error",
+                "extracted_vars": {},
+                "missing_required_vars": [v for v in req_vars],
+                "matched_keywords": [],
+                "matched_quota_regex": None,
+                "errors": [f"quota_exhausted_regex: {exc}"],
+            }
+        q_match = re.search(q_pat, text)
+        if q_match:
+            return {
+                "matched_status": "quota_exhausted",
+                "extracted_vars": {},
+                "missing_required_vars": [],
+                "matched_keywords": [],
+                "matched_quota_regex": q_match.group(0),
+                "errors": [],
+            }
+
+    # 3. 占用/可重试提示关键词（次于次数已满，高于宽泛失败词；严禁发布提取变量）
     for kw in retry_kws:
         if kw in text:
             matched_keywords.append(kw)
@@ -94,10 +145,11 @@ def evaluate_reply_text(
             "extracted_vars": {},
             "missing_required_vars": [],
             "matched_keywords": matched_keywords,
+            "matched_quota_regex": None,
             "errors": [],
         }
 
-    # 3. 失败关键词
+    # 4. 失败关键词
     for kw in fail_kws:
         if kw in text:
             matched_keywords.append(kw)
@@ -107,10 +159,11 @@ def evaluate_reply_text(
             "extracted_vars": {},
             "missing_required_vars": [],
             "matched_keywords": matched_keywords,
+            "matched_quota_regex": None,
             "errors": [],
         }
 
-    # 3. 正则提取变量
+    # 5. 正则提取变量
     for var_name, pattern in extract_map.items():
         try:
             validate_regex_pattern(pattern, allow_unsafe_nested=allow_unsafe_nested)
@@ -133,6 +186,7 @@ def evaluate_reply_text(
             "extracted_vars": extracted,
             "missing_required_vars": [v for v in req_vars if v not in extracted],
             "matched_keywords": [],
+            "matched_quota_regex": None,
             "errors": errors,
         }
 
@@ -143,10 +197,11 @@ def evaluate_reply_text(
             "extracted_vars": extracted,
             "missing_required_vars": missing_required,
             "matched_keywords": [],
+            "matched_quota_regex": None,
             "errors": [],
         }
 
-    # 4. 成功关键词
+    # 6. 成功关键词
     if succ_kws:
         for kw in succ_kws:
             if kw in text:
@@ -157,6 +212,7 @@ def evaluate_reply_text(
                 "extracted_vars": extracted,
                 "missing_required_vars": [],
                 "matched_keywords": matched_keywords,
+                "matched_quota_regex": None,
                 "errors": [],
             }
         return {
@@ -164,6 +220,7 @@ def evaluate_reply_text(
             "extracted_vars": extracted,
             "missing_required_vars": [],
             "matched_keywords": [],
+            "matched_quota_regex": None,
             "errors": [],
         }
 
@@ -172,6 +229,7 @@ def evaluate_reply_text(
         "extracted_vars": extracted,
         "missing_required_vars": [],
         "matched_keywords": [],
+        "matched_quota_regex": None,
         "errors": [],
     }
 
@@ -346,6 +404,93 @@ async def compute_retry_delay_in_subprocess(
             pass
 
 
+def _match_regex_subprocess_worker(payload: dict[str, Any], result_queue: Any) -> None:
+    try:
+        pattern = payload["pattern"]
+        validate_regex_pattern(pattern, allow_unsafe_nested=payload.get("allow_unsafe_nested", False))
+        match = re.search(pattern, payload["text"])
+        result_queue.put({"ok": True, "matched": match.group(0) if match else None})
+    except Exception as exc:
+        result_queue.put({"ok": False, "error": str(exc)})
+
+
+async def match_regex_in_subprocess(
+    text: str,
+    pattern: Optional[str],
+    *,
+    timeout_seconds: Optional[float] = None,
+    allow_unsafe_nested: bool = False,
+) -> Optional[str]:
+    """
+    运行期有界防 ReDoS 执行单条正则匹配（如 quota_exhausted_regex）：
+    - 先静态校验，再于独立可强杀 spawn 子进程中执行 re.search；
+    - 匹配命中返回子串，未命中、超时强杀或异常安全降级返回 None，绝不阻塞主事件循环。
+    """
+    from loguru import logger
+
+    if not pattern or not str(pattern).strip():
+        return None
+    pat_str = str(pattern)
+    try:
+        validate_regex_pattern(pat_str, allow_unsafe_nested=allow_unsafe_nested)
+    except RegexValidationError as exc:
+        logger.warning(f"quota_exhausted_regex 静态预检失败，已安全降级未命中: {exc}")
+        return None
+
+    timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else get_settings().REGEX_TEST_TIMEOUT_SECONDS
+    )
+
+    ctx = multiprocessing.get_context("spawn")
+    queue = ctx.Queue(maxsize=1)
+    payload = {
+        "text": (text or "")[:MAX_SAMPLE_TEXT_LENGTH],
+        "pattern": pat_str,
+        "allow_unsafe_nested": allow_unsafe_nested,
+    }
+    proc = ctx.Process(target=_match_regex_subprocess_worker, args=(payload, queue), daemon=True)
+    proc.start()
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(timeout, 0.05)
+
+    try:
+        while proc.is_alive():
+            if loop.time() >= deadline:
+                proc.terminate()
+                await asyncio.to_thread(proc.join, 0.5)
+                if proc.is_alive():
+                    proc.kill()
+                    await asyncio.to_thread(proc.join, 0.5)
+                logger.warning(
+                    f"quota_exhausted_regex 子进程匹配超时（>{timeout}s），已强杀并安全降级未命中"
+                )
+                return None
+            await asyncio.sleep(0.02)
+
+        await asyncio.to_thread(proc.join, 0.2)
+        if not queue.empty():
+            msg = queue.get_nowait()
+            if msg.get("ok"):
+                return msg.get("matched")
+            logger.warning(
+                f"quota_exhausted_regex 子进程执行异常，已安全降级未命中: {msg.get('error')}"
+            )
+            return None
+        logger.warning("quota_exhausted_regex 子进程异常退出，已安全降级未命中")
+        return None
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            await asyncio.to_thread(proc.join, 0.2)
+        try:
+            queue.close()
+        except Exception:
+            pass
+
+
 def _subprocess_worker(payload: dict[str, Any], result_queue: Any) -> None:
     try:
         res = evaluate_reply_text(
@@ -355,6 +500,8 @@ def _subprocess_worker(payload: dict[str, Any], result_queue: Any) -> None:
             success_keywords=payload.get("success_keywords"),
             failure_keywords=payload.get("failure_keywords"),
             human_verify_keywords=payload.get("human_verify_keywords"),
+            quota_exhausted_keywords=payload.get("quota_exhausted_keywords"),
+            quota_exhausted_regex=payload.get("quota_exhausted_regex"),
             retry_keywords=payload.get("retry_keywords"),
             allow_unsafe_nested=payload.get("allow_unsafe_nested", False),
         )
@@ -385,6 +532,8 @@ async def test_regex_in_subprocess(
     success_keywords: Optional[list[str]] = None,
     failure_keywords: Optional[list[str]] = None,
     human_verify_keywords: Optional[list[str]] = None,
+    quota_exhausted_keywords: Optional[list[str]] = None,
+    quota_exhausted_regex: Optional[str] = None,
     retry_keywords: Optional[list[str]] = None,
     retry_delay_regex: Optional[str] = None,
     retry_delay_unit: str = "minutes",
@@ -408,6 +557,21 @@ async def test_regex_in_subprocess(
             validate_regex_pattern(pattern, allow_unsafe_nested=allow_unsafe_nested)
         except RegexValidationError as exc:
             pre_errors.append(f"{var_name}: {exc}")
+    if quota_exhausted_keywords:
+        for item in quota_exhausted_keywords:
+            if type(item) is not str or not item.strip():
+                pre_errors.append("quota_exhausted_keywords: 不允许包含非字符串或空白字符串")
+                break
+    if quota_exhausted_regex is not None:
+        if type(quota_exhausted_regex) is not str or not quota_exhausted_regex.strip():
+            pre_errors.append("quota_exhausted_regex: 正则表达式不能为空白字符串")
+        else:
+            try:
+                validate_regex_pattern(
+                    quota_exhausted_regex, allow_unsafe_nested=allow_unsafe_nested
+                )
+            except RegexValidationError as exc:
+                pre_errors.append(f"quota_exhausted_regex: {exc}")
     if retry_delay_regex is not None and str(retry_delay_regex).strip():
         try:
             validate_regex_pattern(
@@ -421,6 +585,7 @@ async def test_regex_in_subprocess(
             "extracted_vars": {},
             "missing_required_vars": [v for v in (required_vars or [])],
             "matched_keywords": [],
+            "matched_quota_regex": None,
             "errors": pre_errors,
             "retry_delay_seconds": None,
             "parsed_retry_delay_value": None,
@@ -435,6 +600,8 @@ async def test_regex_in_subprocess(
         "success_keywords": list(success_keywords or []),
         "failure_keywords": list(failure_keywords or []),
         "human_verify_keywords": list(human_verify_keywords or []),
+        "quota_exhausted_keywords": list(quota_exhausted_keywords or []),
+        "quota_exhausted_regex": quota_exhausted_regex,
         "retry_keywords": list(retry_keywords or []),
         "retry_delay_regex": retry_delay_regex,
         "retry_delay_unit": retry_delay_unit,
@@ -462,6 +629,7 @@ async def test_regex_in_subprocess(
                     "extracted_vars": {},
                     "missing_required_vars": [v for v in (required_vars or [])],
                     "matched_keywords": [],
+                    "matched_quota_regex": None,
                     "errors": [f"正则匹配超时（>{timeout}s），已强杀保护主事件循环"],
                     "retry_delay_seconds": None,
                     "parsed_retry_delay_value": None,
@@ -478,6 +646,7 @@ async def test_regex_in_subprocess(
                 "extracted_vars": {},
                 "missing_required_vars": [v for v in (required_vars or [])],
                 "matched_keywords": [],
+                "matched_quota_regex": None,
                 "errors": [msg.get("error", "正则执行失败")],
                 "retry_delay_seconds": None,
                 "parsed_retry_delay_value": None,
@@ -487,6 +656,7 @@ async def test_regex_in_subprocess(
             "extracted_vars": {},
             "missing_required_vars": [v for v in (required_vars or [])],
             "matched_keywords": [],
+            "matched_quota_regex": None,
             "errors": ["正则测试子进程异常退出"],
             "retry_delay_seconds": None,
             "parsed_retry_delay_value": None,

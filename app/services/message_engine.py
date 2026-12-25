@@ -22,7 +22,7 @@ from telethon.errors import (
 from app.core.config import get_settings
 from app.models.account import Account, AccountType
 from app.models.group import Group
-from app.services.regex_matcher import evaluate_reply_text
+from app.services.regex_matcher import evaluate_reply_text, match_regex_in_subprocess
 from app.services.system_setting_service import SystemSettingService
 from app.services.telethon_client import telethon_manager
 from app.services.template_renderer import TemplateRenderError, render_template
@@ -1718,6 +1718,9 @@ class MessageEngine:
         success_keywords: Optional[list[str]] = None,
         failure_keywords: Optional[list[str]] = None,
         human_verify_keywords: Optional[list[str]] = None,
+        quota_exhausted_keywords: Optional[list[str]] = None,
+        quota_exhausted_regex: Optional[str] = None,
+        regex_timeout_seconds: Optional[float] = None,
         retry_keywords: Optional[list[str]] = None,
         p1_after_message_id: Optional[int] = None,
         recheck_message_ids: Optional[set[int]] = None,
@@ -2496,6 +2499,60 @@ class MessageEngine:
 
                     # CR-CODE-01：所有合格 P1 消息已在阶段 1C/2 经统一身份裁决检出；此处严禁重判 human_verify 以防已拒绝外部身份泄漏触发误停
                     seen_msg_texts[msg_id] = text
+
+                    # P2 次数已满判定（次于 P1 反挂机，高于 retry/failure/extract/success；先关键词零子进程开销，再子进程防 ReDoS 正则）
+                    # CR-C01：在 direct_or_mention / direct_only 模式下，严禁无归属的放行广播（cand_kind="broadcast" 等）触发次数已满冷却
+                    quota_owned = (
+                        True
+                        if effective_reply_mode == "any"
+                        else (cand_kind in ("direct", "mention", "owned_broadcast"))
+                    )
+                    if quota_owned:
+                        q_kws = [
+                            str(k).strip()
+                            for k in (quota_exhausted_keywords or [])
+                            if str(k).strip()
+                        ]
+                        matched_q_kws = [kw for kw in q_kws if kw in text]
+                        if matched_q_kws:
+                            return InteractiveResult(
+                                success=False,
+                                status="quota_exhausted",
+                                sent_message_id=sent_msg_id,
+                                bot_reply_text=stored_text,
+                                bot_reply_msg_id=msg_id,
+                                bot_reply_date=msg_date,
+                                matched_keywords=matched_q_kws,
+                                error=f"命中次数已满关键词: {', '.join(matched_q_kws)}",
+                                execution_time_ms=(time_module.time() - start) * 1000,
+                                max_seen_msg_id=max_seen_msg_id,
+                            )
+                        if quota_exhausted_regex and str(quota_exhausted_regex).strip():
+                            cfg_regex_timeout = (
+                                float(regex_timeout_seconds)
+                                if regex_timeout_seconds is not None
+                                else float(get_settings().REGEX_TEST_TIMEOUT_SECONDS)
+                            )
+                            rem_for_regex = max(0.05, deadline - now_fn())
+                            matched_q_re = await match_regex_in_subprocess(
+                                text,
+                                str(quota_exhausted_regex),
+                                timeout_seconds=min(cfg_regex_timeout, rem_for_regex),
+                            )
+                            if matched_q_re is not None:
+                                return InteractiveResult(
+                                    success=False,
+                                    status="quota_exhausted",
+                                    sent_message_id=sent_msg_id,
+                                    bot_reply_text=stored_text,
+                                    bot_reply_msg_id=msg_id,
+                                    bot_reply_date=msg_date,
+                                    matched_keywords=[matched_q_re],
+                                    error=f"命中次数已满正则: {matched_q_re}",
+                                    execution_time_ms=(time_module.time() - start) * 1000,
+                                    max_seen_msg_id=max_seen_msg_id,
+                                )
+
                     eval_res = evaluate_reply_text(
                         text,
                         extract_vars=extract_vars,

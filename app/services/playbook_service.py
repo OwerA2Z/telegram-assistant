@@ -4,7 +4,7 @@ import re
 from typing import Any, Optional
 
 from loguru import logger
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -13,6 +13,7 @@ from app.models.account import Account
 from app.models.playbook import Playbook, PlaybookQuotaPeriod, PlaybookTriggerType
 from app.models.playbook_manual_batch import PlaybookManualBatch
 from app.models.playbook_output_template import PlaybookOutputTemplate
+from app.models.playbook_quota_cooldown import PlaybookQuotaCooldown
 from app.models.playbook_run import (
     ACTIVE_PLAYBOOK_RUN_STATUSES,
     PlaybookRun,
@@ -26,6 +27,7 @@ from app.schemas.playbook import (
     DEFAULT_RETRY_DELAY_BUFFER_SECONDS,
     DEFAULT_RETRY_DELAY_UNIT,
     DEFAULT_RETRY_MAX_DELAY_SECONDS,
+    STEP_TOP_LEVEL_MISPLACED_QUOTA_KEYS,
     STEP_TOP_LEVEL_MISPLACED_RETRY_KEYS,
     WAIT_REPLY_MISPLACED_PRE_SEND_KEYS,
     PlaybookCapacityCheck,
@@ -214,6 +216,17 @@ def _clean_wait_reply_dict(wr: Any) -> Optional[dict[str, Any]]:
             float(max_val) if max_val is not None else DEFAULT_RETRY_MAX_DELAY_SECONDS
         )
         out["max_retry_attempts"] = max_retry
+    # 仅在启用 Bot 次数已满规则时持久化新键，确保未启用旧剧本序列化 100% 字节一致
+    q_kws = [str(k).strip() for k in (d.get("quota_exhausted_keywords") or []) if str(k).strip()]
+    raw_q_regex = d.get("quota_exhausted_regex")
+    has_q_regex = raw_q_regex is not None and bool(str(raw_q_regex).strip())
+    if q_kws or has_q_regex:
+        if q_kws:
+            out["quota_exhausted_keywords"] = q_kws
+        if has_q_regex:
+            out["quota_exhausted_regex"] = str(raw_q_regex)
+        if d.get("quota_exhausted_scope"):
+            out["quota_exhausted_scope"] = str(d["quota_exhausted_scope"])
     return out
 
 
@@ -709,6 +722,14 @@ class PlaybookService:
                         raise ValueError(
                             f"步骤 {step_path} wait_reply.retry_delay_regex 正则无效: {exc}"
                         ) from exc
+                quota_pat = wait_reply.get("quota_exhausted_regex")
+                if quota_pat is not None and str(quota_pat).strip():
+                    try:
+                        validate_regex_pattern(str(quota_pat))
+                    except RegexValidationError as exc:
+                        raise ValueError(
+                            f"步骤 {step_path} wait_reply.quota_exhausted_regex 正则无效: {exc}"
+                        ) from exc
 
             if step_dict.get("type") == "wait":
                 for var_name, pattern in (step_dict.get("extract_vars") or {}).items():
@@ -863,6 +884,13 @@ class PlaybookService:
                 if misplaced_top:
                     raise ValueError(
                         f"步骤 {step_path}: 占用重试字段 {', '.join(misplaced_top)} 必须配置在 wait_reply 对象内，禁止放在步骤顶层"
+                    )
+                misplaced_quota = sorted(
+                    k for k in STEP_TOP_LEVEL_MISPLACED_QUOTA_KEYS if k in s_dict
+                )
+                if misplaced_quota:
+                    raise ValueError(
+                        f"步骤 {step_path}: 次数已满识别字段 {', '.join(misplaced_quota)} 必须配置在 wait_reply 对象内，禁止放在步骤顶层"
                     )
 
                 if s_type != "send_command":
@@ -1126,6 +1154,47 @@ class PlaybookService:
                             if eff_max < eff_def:
                                 raise ValueError(
                                     f"步骤 {step_path}: retry_max_delay_seconds({eff_max}) 不能小于 retry_default_delay_seconds({eff_def})"
+                                )
+
+                        raw_q_kws = _validate_strict_str_list(
+                            wr_dict.get("quota_exhausted_keywords"),
+                            field_name=f"步骤 {step_path} wait_reply.quota_exhausted_keywords",
+                        )
+                        clean_q_kws = [k.strip() for k in raw_q_kws if k.strip()]
+                        if raw_q_kws and len(clean_q_kws) != len(raw_q_kws):
+                            raise ValueError(
+                                f"步骤 {step_path}: wait_reply.quota_exhausted_keywords 不允许包含空白字符串"
+                            )
+                        raw_q_regex = wr_dict.get("quota_exhausted_regex")
+                        has_q_regex = False
+                        if raw_q_regex is not None:
+                            if type(raw_q_regex) is not str:
+                                raise ValueError(
+                                    f"步骤 {step_path}: wait_reply.quota_exhausted_regex 必须为字符串"
+                                )
+                            if not raw_q_regex.strip():
+                                raise ValueError(
+                                    f"步骤 {step_path}: wait_reply.quota_exhausted_regex 不能为空白字符串"
+                                )
+                            try:
+                                validate_regex_pattern(raw_q_regex)
+                            except RegexValidationError as exc:
+                                raise ValueError(
+                                    f"步骤 {step_path}: wait_reply.quota_exhausted_regex 无效: {exc}"
+                                ) from exc
+                            has_q_regex = True
+                        raw_q_scope = wr_dict.get("quota_exhausted_scope")
+                        if raw_q_scope is not None:
+                            if type(raw_q_scope) is not str or raw_q_scope not in (
+                                "playbook",
+                                "account",
+                            ):
+                                raise ValueError(
+                                    f"步骤 {step_path}: wait_reply.quota_exhausted_scope 必须为 'playbook' 或 'account'"
+                                )
+                            if not clean_q_kws and not has_q_regex:
+                                raise ValueError(
+                                    f"步骤 {step_path}: 未配置次数已满关键词或正则时禁止残留 quota_exhausted_scope"
                                 )
 
                 elif s_type == "wait":
@@ -2679,6 +2748,10 @@ class PlaybookService:
         if not pb:
             return False
         await remove_playbook_job(pb.id)
+        # CR-C03：显式同事务清理关联冷却记录，防止 SQLite 未开启外键级联时删除重建复用 ID 继承旧冷却
+        await db.execute(
+            delete(PlaybookQuotaCooldown).where(PlaybookQuotaCooldown.playbook_id == pb.id)
+        )
         await db.delete(pb)
         await db.flush()
         return True

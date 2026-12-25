@@ -913,6 +913,16 @@ def test_alembic_upgrade_downgrade_upgrade_roundtrip(tmp_path: Path):
     finally:
         init_eng.dispose()
 
+    heads_res = _run("heads")
+    assert heads_res.returncode == 0, f"alembic heads failed:\n{heads_res.stdout}\n{heads_res.stderr}"
+    head_ids = [
+        line.split()[0].strip()
+        for line in heads_res.stdout.splitlines()
+        if line.strip()
+    ]
+    assert len(head_ids) == 1, f"Alembic 必须保持唯一 head，实际: {head_ids}"
+    expected_head = head_ids[0]
+
     up1 = _run("upgrade", "head")
     assert up1.returncode == 0, f"upgrade 1 failed:\n{up1.stdout}\n{up1.stderr}"
 
@@ -920,7 +930,7 @@ def test_alembic_upgrade_downgrade_upgrade_roundtrip(tmp_path: Path):
     try:
         with eng.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-            assert rev == "20261224_tpl_manual_batch"
+            assert rev == expected_head
             # CR-C01：强制校验 revision <= 32 字符（满足 Alembic 1.14.0 默认 PostgreSQL VARCHAR(32)）
             assert isinstance(rev, str) and len(rev) <= 32
             insp = inspect(conn)

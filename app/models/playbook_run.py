@@ -18,6 +18,7 @@ class PlaybookRunStatus(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     HUMAN_PAUSED = "human_paused"
+    QUOTA_EXHAUSTED = "quota_exhausted"
 
 
 class PlaybookRunTriggerSource(StrEnum):

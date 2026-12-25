@@ -15,6 +15,7 @@ class PlaybookStepStatus(StrEnum):
     TIMEOUT = "timeout"
     HUMAN_PAUSED = "human_paused"
     SKIPPED = "skipped"
+    QUOTA_EXHAUSTED = "quota_exhausted"
 
 
 class PlaybookRunStep(Base, TimestampMixin):

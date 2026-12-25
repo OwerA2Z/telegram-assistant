@@ -67,6 +67,9 @@ export interface WaitReplyConfig {
   retry_default_delay_seconds?: number;
   retry_max_delay_seconds?: number;
   max_retry_attempts?: number;
+  quota_exhausted_keywords?: string[];
+  quota_exhausted_regex?: string | null;
+  quota_exhausted_scope?: "playbook" | "account";
 }
 
 export interface PlaybookStep {
@@ -166,6 +169,12 @@ export interface PlaybookQuotaStatus {
   window_end?: string | null;
   next_reset_at?: string | null;
   timezone: string;
+  external_cooldown_active?: boolean;
+  cooldown_until?: string | null;
+  cooldown_reason?: string | null;
+  cooldown_triggered_account_id?: number | null;
+  cooled_account_count?: number;
+  cooled_account_ids?: number[];
 }
 
 export interface PlaybookManualBatchSummary {
@@ -310,6 +319,8 @@ export interface TestRegexPayload {
   success_keywords?: string[];
   failure_keywords?: string[];
   human_verify_keywords?: string[];
+  quota_exhausted_keywords?: string[];
+  quota_exhausted_regex?: string | null;
   retry_keywords?: string[];
   retry_delay_regex?: string | null;
   retry_delay_unit?: "minutes" | "seconds";
@@ -323,6 +334,7 @@ export interface TestRegexResult {
   extracted_vars: Record<string, string>;
   missing_required_vars: string[];
   matched_keywords: string[];
+  matched_quota_regex?: string | null;
   errors: string[];
   retry_delay_seconds?: number | null;
   parsed_retry_delay_value?: number | null;
@@ -423,6 +435,16 @@ export async function pausePlaybook(id: number) {
 export async function resumePlaybook(id: number) {
   const res = await api.post(`/api/playbooks/${id}/resume`);
   return res.data.data as Playbook;
+}
+
+export async function clearPlaybookQuotaCooldown(id: number, accountId?: number) {
+  const payload = accountId !== undefined ? { account_id: accountId } : {};
+  const res = await api.post(`/api/playbooks/${id}/clear-quota-cooldown`, payload);
+  return res.data as {
+    success: boolean;
+    message: string;
+    data: { cleared_count: number; playbook: Playbook };
+  };
 }
 
 export async function testPlaybookRegex(payload: TestRegexPayload) {

@@ -1,12 +1,15 @@
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_current_admin_user
 from app.db.session import async_session_factory, get_db, make_session_factory
 from app.models.admin_user import AdminUser
+from app.models.playbook import Playbook
 from app.services.account_selector_service import TaskSetSelectorError
 from app.services.maintenance_state import MaintenanceBlockedError
 from app.schemas.playbook import (
+    ClearQuotaCooldownRequest,
     PlaybookCreate,
     PlaybookListResponse,
     PlaybookManualBatchListResponse,
@@ -19,11 +22,15 @@ from app.schemas.playbook import (
 from app.services.group_service import GroupService
 from app.services.owner_lock import owner_write_guard
 from app.services.playbook_output_template_service import PlaybookOutputTemplateService
-from app.services.playbook_quota import batch_get_playbook_runtime_meta
+from app.services.playbook_quota import (
+    batch_get_playbook_runtime_meta,
+    clear_playbook_quota_cooldowns,
+)
 from app.services.playbook_service import PlaybookService
 from app.services.regex_matcher import test_regex_in_subprocess
 from app.services.system_setting_service import SystemSettingService
 from app.services.template_renderer import get_app_timezone
+from app.utils.logger import log_security_audit
 from app.utils.response import error_response, success_response
 from app.workers.playbook_executor import (
     PlaybookAlreadyRunningError,
@@ -144,6 +151,8 @@ async def test_playbook_regex(
         success_keywords=body.success_keywords,
         failure_keywords=body.failure_keywords,
         human_verify_keywords=body.human_verify_keywords,
+        quota_exhausted_keywords=body.quota_exhausted_keywords,
+        quota_exhausted_regex=body.quota_exhausted_regex,
         retry_keywords=body.retry_keywords,
         retry_delay_regex=body.retry_delay_regex,
         retry_delay_unit=body.retry_delay_unit,
@@ -458,6 +467,66 @@ async def run_playbook_now(
     return success_response(
         {"run_id": run.id, "status": run.status},
         message="协同剧本已开始执行",
+    )
+
+
+@router.post("/{playbook_id}/clear-quota-cooldown")
+async def clear_playbook_quota_cooldown(
+    playbook_id: int,
+    body: ClearQuotaCooldownRequest | None = None,
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    pb = await PlaybookService.get_by_id(db, playbook_id, current_user.id)
+    if not pb:
+        return error_response("Playbook not found")
+
+    target_account_id = body.account_id if body else None
+    async with playbook_executor._get_playbook_trigger_lock(pb.id):
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name != "sqlite":
+            await db.execute(
+                select(Playbook.id).where(Playbook.id == pb.id).with_for_update()
+            )
+        cleared_count = await clear_playbook_quota_cooldowns(
+            db,
+            owner_user_id=current_user.id,
+            playbook_id=pb.id,
+            account_id=target_account_id,
+        )
+        await db.commit()
+
+    scope_desc = (
+        f"account_id={target_account_id}" if target_account_id is not None else "all"
+    )
+    log_security_audit(
+        f"admin_user_id={current_user.id} cleared playbook quota cooldown: "
+        f"playbook_id={pb.id} scope={scope_desc} cleared_count={cleared_count}"
+    )
+
+    fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
+    target_pb = fresh or pb
+    rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
+    tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
+        db, current_user.id, [target_pb]
+    )
+    msg = (
+        f"已清除 {cleared_count} 条次数已满冷却记录"
+        if cleared_count > 0
+        else "当前无需要清除的次数已满冷却记录"
+    )
+    return success_response(
+        {
+            "cleared_count": cleared_count,
+            "playbook": PlaybookService.build_playbook_out(
+                target_pb,
+                rate_limit_overrides=rl_overrides,
+                runtime_meta=runtime_meta_map.get(target_pb.id),
+                output_templates_map=tpl_map,
+            ).model_dump(),
+        },
+        message=msg,
     )
 
 

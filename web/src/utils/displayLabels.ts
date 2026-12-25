@@ -61,6 +61,7 @@ export const PLAYBOOK_RUN_STATUS_LABELS: Record<string, LabelMeta> = {
   failed: { label: "执行失败", color: "error" },
   cancelled: { label: "已中止", color: "default" },
   human_paused: { label: "触发验证已暂停", color: "magenta" },
+  quota_exhausted: { label: "次数已满", color: "orange" },
 };
 
 export const MANUAL_BATCH_STATUS_LABELS: Record<string, LabelMeta> = {
@@ -88,6 +89,7 @@ export const PLAYBOOK_STEP_STATUS_LABELS: Record<string, LabelMeta> = {
   skipped: { label: "已跳过", color: "default" },
   timeout: { label: "已超时", color: "warning" },
   human_paused: { label: "触发验证已暂停", color: "magenta" },
+  quota_exhausted: { label: "次数已满", color: "orange" },
 };
 
 export const OUTPUT_TEMPLATE_TYPE_LABELS: Record<string, LabelMeta> = {

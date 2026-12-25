@@ -7,6 +7,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account, AccountStatus, AccountType
+from app.models.playbook_quota_cooldown import PlaybookQuotaCooldown
 from app.models.task import Task, TaskStatus, TriggerType
 from app.models.task_queue_item import TaskQueueItem, TaskQueueStatus
 from app.models.task_set import TaskSet
@@ -561,6 +562,18 @@ class AccountService:
         )
         await db.execute(
             delete(TaskSetAccount).where(TaskSetAccount.account_id == account.id)
+        )
+        # CR-C03：显式清理该账号关联的账号级冷却并置空触发账号引用，防 SQLite 外键关闭下删号复用 ID 继承旧冷却
+        await db.execute(
+            delete(PlaybookQuotaCooldown).where(
+                PlaybookQuotaCooldown.scope_type == "account",
+                PlaybookQuotaCooldown.account_id == account.id,
+            )
+        )
+        await db.execute(
+            update(PlaybookQuotaCooldown)
+            .where(PlaybookQuotaCooldown.triggered_account_id == account.id)
+            .values(triggered_account_id=None)
         )
         for mt in managed_tasks:
             await db.delete(mt)
