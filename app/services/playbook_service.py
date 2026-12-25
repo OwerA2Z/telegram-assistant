@@ -22,11 +22,14 @@ from app.models.playbook_run import (
 from app.models.playbook_run_step import PlaybookRunStep
 from app.models.task_set import TaskSet
 from app.schemas.playbook import (
+    ASSIGN_OUTPUT_VAR_RE,
+    ASSIGN_TARGETS_EXCLUSIVE_KEYS,
     DEFAULT_PRE_SEND_DELAY_SECONDS,
     DEFAULT_RETRY_DEFAULT_DELAY_SECONDS,
     DEFAULT_RETRY_DELAY_BUFFER_SECONDS,
     DEFAULT_RETRY_DELAY_UNIT,
     DEFAULT_RETRY_MAX_DELAY_SECONDS,
+    MAX_COUNTER_MAP_ENTRIES,
     STEP_TOP_LEVEL_MISPLACED_QUOTA_KEYS,
     STEP_TOP_LEVEL_MISPLACED_RETRY_KEYS,
     WAIT_REPLY_MISPLACED_PRE_SEND_KEYS,
@@ -343,6 +346,28 @@ def _clean_step_dict(step: Any) -> dict[str, Any]:
         if s.get("default_value") is not None:
             out["default_value"] = s["default_value"]
         out["on_unmatched"] = s.get("on_unmatched") or "use_default"
+        return out
+
+    if s_type == "assign_targets":
+        for key in ("target_role", "target_roles", "target_scope", "target_group"):
+            val = s.get(key)
+            if val is not None and val != [] and val != "":
+                out[key] = val
+        out["source_var"] = str(s.get("source_var") or "").strip()
+        out["target_extract_regex"] = str(s.get("target_extract_regex") or "")
+        exp_min = s.get("expected_targets_min")
+        out["expected_targets_min"] = int(exp_min) if exp_min is not None else 1
+        out["account_attr_key"] = str(s.get("account_attr_key") or "").strip()
+        allow_multi = s.get("allow_multi_attr")
+        out["allow_multi_attr"] = True if allow_multi is None else bool(allow_multi)
+        out["unconfigured_policy"] = s.get("unconfigured_policy") or "fallback_neutral"
+        raw_cm = s.get("counter_map") or {}
+        out["counter_map"] = {
+            str(k).strip(): [str(item).strip() for item in (v or [])]
+            for k, v in raw_cm.items()
+        }
+        out["overflow_policy"] = s.get("overflow_policy") or "weakest_first"
+        out["output_var"] = str(s.get("output_var") or "").strip()
         return out
 
     if s_type == "loop":
@@ -752,6 +777,16 @@ class PlaybookService:
                                     f"步骤 {step_path} 规则 #{rule_idx + 1} 正则无效: {exc}"
                                 ) from exc
 
+            if step_dict.get("type") == "assign_targets":
+                pat = step_dict.get("target_extract_regex")
+                if pat is not None and str(pat).strip():
+                    try:
+                        validate_regex_pattern(str(pat))
+                    except RegexValidationError as exc:
+                        raise ValueError(
+                            f"步骤 {step_path} target_extract_regex 正则无效: {exc}"
+                        ) from exc
+
             if step_dict.get("when") is not None:
                 _validate_condition_dict(
                     step_dict["when"], step_path=step_path, field_name="when"
@@ -855,7 +890,66 @@ class PlaybookService:
 
         declared_groups: set[str] = set()
         declared_windows: set[str] = set()
+        declared_assignments: set[str] = set()
         total_counter = {"steps": 0}
+
+        def _validate_target_pool(s_dict: dict[str, Any], *, step_path: str, step_label: str) -> None:
+            target_role = s_dict.get("target_role")
+            target_roles = s_dict.get("target_roles")
+            target_scope = s_dict.get("target_scope")
+            target_group = s_dict.get("target_group")
+
+            has_role = isinstance(target_role, str) and bool(target_role.strip())
+            has_roles = isinstance(target_roles, list) and len(target_roles) > 0
+            has_scope = target_scope is not None
+            has_group = isinstance(target_group, str) and bool(target_group.strip())
+            selected_modes = int(has_role) + int(has_roles) + int(has_scope) + int(has_group)
+
+            if selected_modes == 0:
+                raise ValueError(
+                    f"步骤 {step_path}: {step_label} 必须指定 target_role / target_roles / target_scope / target_group 之一"
+                )
+            if selected_modes > 1:
+                raise ValueError(
+                    f"步骤 {step_path}: target_role / target_roles / target_scope / target_group 互斥，只能指定其一"
+                )
+
+            if has_role:
+                if target_role not in role_names:
+                    raise ValueError(
+                        f"步骤 {step_path} 引用了未定义的角色 '{target_role}'"
+                    )
+            elif has_roles:
+                for tr in target_roles:
+                    if not isinstance(tr, str) or not tr.strip() or tr not in role_names:
+                        raise ValueError(
+                            f"步骤 {step_path} target_roles 引用了未定义的角色 '{tr}'"
+                        )
+            elif has_scope:
+                if target_scope != "all_roles":
+                    raise ValueError(
+                        f"步骤 {step_path}: 不支持的 target_scope '{target_scope}'"
+                    )
+                if not role_names:
+                    raise ValueError(
+                        f"步骤 {step_path}: 使用 target_scope='all_roles' 时至少需定义一个角色"
+                    )
+            elif has_group:
+                if target_group not in declared_groups:
+                    raise ValueError(
+                        f"步骤 {step_path} 引用了未声明的动态名单 target_group '{target_group}'"
+                    )
+
+        def _validate_assign_refs(text: Optional[str], *, step_path: str, field_label: str) -> None:
+            if not isinstance(text, str) or "{{" not in text:
+                return
+            for ns, key in TEMPLATE_PATTERN.findall(text):
+                if ns == "assign":
+                    slot = key.split(".", 1)[0]
+                    if slot not in declared_assignments:
+                        raise ValueError(
+                            f"步骤 {step_path}: {field_label} 引用了未由前序 assign_targets 声明的分配变量 'assign.{slot}'"
+                        )
 
         def _validate_step_list(
             step_list: list[Any],
@@ -872,6 +966,23 @@ class PlaybookService:
                 s_id = str(s_dict.get("id") or "unknown").strip() or "unknown"
                 step_path = f"{path_prefix}/{s_id}" if path_prefix else s_id
                 s_type = s_dict.get("type")
+
+                if s_type != "assign_targets":
+                    if isinstance(raw_step, dict):
+                        bad_assign = sorted(
+                            k for k in ASSIGN_TARGETS_EXCLUSIVE_KEYS if k in raw_step
+                        )
+                    else:
+                        fields_set = getattr(raw_step, "model_fields_set", set())
+                        bad_assign = sorted(
+                            k
+                            for k in ASSIGN_TARGETS_EXCLUSIVE_KEYS
+                            if getattr(raw_step, k, None) is not None or k in fields_set
+                        )
+                    if bad_assign:
+                        raise ValueError(
+                            f"步骤 {step_path}: 非 assign_targets 步骤不允许配置 {', '.join(bad_assign)}"
+                        )
 
                 if s_dict.get("when") is not None:
                     _validate_condition_dict(
@@ -913,55 +1024,12 @@ class PlaybookService:
                             f"步骤 {step_path}: 静态预估总执行步数超过上限（最大 {MAX_TOTAL_EXECUTED_STEPS} 步）"
                         )
 
-                    target_role = s_dict.get("target_role")
-                    target_roles = s_dict.get("target_roles")
-                    target_scope = s_dict.get("target_scope")
-                    target_group = s_dict.get("target_group")
-
-                    has_role = isinstance(target_role, str) and bool(target_role.strip())
-                    has_roles = isinstance(target_roles, list) and len(target_roles) > 0
-                    has_scope = target_scope is not None
-                    has_group = isinstance(target_group, str) and bool(target_group.strip())
-                    selected_modes = int(has_role) + int(has_roles) + int(has_scope) + int(has_group)
-
-                    if selected_modes == 0:
-                        raise ValueError(
-                            f"步骤 {step_path}: send_command 必须指定 target_role / target_roles / target_scope / target_group 之一"
-                        )
-                    if selected_modes > 1:
-                        raise ValueError(
-                            f"步骤 {step_path}: target_role / target_roles / target_scope / target_group 互斥，只能指定其一"
-                        )
-
-                    if has_role:
-                        if target_role not in role_names:
-                            raise ValueError(
-                                f"步骤 {step_path} 引用了未定义的角色 '{target_role}'"
-                            )
-                    elif has_roles:
-                        for tr in target_roles:
-                            if not isinstance(tr, str) or not tr.strip() or tr not in role_names:
-                                raise ValueError(
-                                    f"步骤 {step_path} target_roles 引用了未定义的角色 '{tr}'"
-                                )
-                    elif has_scope:
-                        if target_scope != "all_roles":
-                            raise ValueError(
-                                f"步骤 {step_path}: 不支持的 target_scope '{target_scope}'"
-                            )
-                        if not role_names:
-                            raise ValueError(
-                                f"步骤 {step_path}: 使用 target_scope='all_roles' 时至少需定义一个角色"
-                            )
-                    elif has_group:
-                        if target_group not in declared_groups:
-                            raise ValueError(
-                                f"步骤 {step_path} 引用了未声明的动态名单 target_group '{target_group}'"
-                            )
+                    _validate_target_pool(s_dict, step_path=step_path, step_label="send_command")
 
                     cmd = s_dict.get("command")
                     if not isinstance(cmd, str) or not cmd.strip():
                         raise ValueError(f"步骤 {step_path}: send_command 必须指定非空 command")
+                    _validate_assign_refs(cmd, step_path=step_path, field_label="command")
 
                     raw_pre_cmd = s_dict.get("pre_send_command")
                     raw_pre_delay = s_dict.get("pre_send_delay_seconds")
@@ -974,6 +1042,9 @@ class PlaybookService:
                             raise ValueError(
                                 f"步骤 {step_path}: pre_send_command 长度不能超过 200 字符"
                             )
+                        _validate_assign_refs(
+                            raw_pre_cmd, step_path=step_path, field_label="pre_send_command"
+                        )
                     if raw_pre_delay is not None:
                         _validate_strict_finite_number(
                             raw_pre_delay,
@@ -1052,6 +1123,16 @@ class PlaybookService:
                     wr = s_dict.get("wait_reply")
                     if wr is not None:
                         wr_dict = _as_dict(wr)
+                        _validate_assign_refs(
+                            wr_dict.get("match_contains"),
+                            step_path=step_path,
+                            field_label="wait_reply.match_contains",
+                        )
+                        _validate_assign_refs(
+                            wr_dict.get("ownership_match"),
+                            step_path=step_path,
+                            field_label="wait_reply.ownership_match",
+                        )
                         bad_wr = sorted(
                             k for k in WAIT_REPLY_MISPLACED_PRE_SEND_KEYS if k in wr_dict
                         )
@@ -1257,6 +1338,111 @@ class PlaybookService:
                         raise ValueError(
                             f"步骤 {step_path}: on_unmatched='use_default' 时必须配置 default_value"
                         )
+
+                elif s_type == "assign_targets":
+                    if is_cleanup:
+                        raise ValueError(
+                            f"步骤 {step_path}: on_failure_steps 清理步骤中禁止包含 assign_targets"
+                        )
+                    total_counter["steps"] += multiplier
+                    if total_counter["steps"] > MAX_TOTAL_EXECUTED_STEPS:
+                        raise ValueError(
+                            f"步骤 {step_path}: 静态预估总执行步数超过上限（最大 {MAX_TOTAL_EXECUTED_STEPS} 步）"
+                        )
+                    if s_dict.get("command") is not None:
+                        raise ValueError(f"步骤 {step_path}: assign_targets 不允许配置 command")
+                    if s_dict.get("rules"):
+                        raise ValueError(f"步骤 {step_path}: assign_targets 不允许配置 rules")
+
+                    _validate_target_pool(
+                        s_dict, step_path=step_path, step_label="assign_targets"
+                    )
+
+                    src_var = s_dict.get("source_var")
+                    if type(src_var) is not str or not src_var.strip():
+                        raise ValueError(f"步骤 {step_path}: assign_targets 必须指定非空 source_var")
+
+                    attr_key = s_dict.get("account_attr_key")
+                    if type(attr_key) is not str or not attr_key.strip() or len(attr_key.strip()) > 60:
+                        raise ValueError(
+                            f"步骤 {step_path}: assign_targets account_attr_key 必须为 1..60 字符的非空字符串"
+                        )
+
+                    out_var = s_dict.get("output_var")
+                    if type(out_var) is not str or not ASSIGN_OUTPUT_VAR_RE.match(out_var.strip()):
+                        raise ValueError(
+                            f"步骤 {step_path}: assign_targets output_var 必须匹配 [A-Za-z_][A-Za-z0-9_]{{0,59}}"
+                        )
+
+                    pat = s_dict.get("target_extract_regex")
+                    if type(pat) is not str or not pat.strip():
+                        raise ValueError(
+                            f"步骤 {step_path}: assign_targets 必须指定非空 target_extract_regex"
+                        )
+                    try:
+                        validate_regex_pattern(pat)
+                        compiled_pat = re.compile(pat)
+                    except (RegexValidationError, re.error) as exc:
+                        raise ValueError(
+                            f"步骤 {step_path}: target_extract_regex 无效: {exc}"
+                        ) from exc
+                    if "target" not in compiled_pat.groupindex or "attr" not in compiled_pat.groupindex:
+                        raise ValueError(
+                            f"步骤 {step_path}: target_extract_regex 必须同时包含命名捕获组 (?P<target>...) 与 (?P<attr>...)"
+                        )
+
+                    exp_min = s_dict.get("expected_targets_min")
+                    if exp_min is not None:
+                        _validate_strict_int(
+                            exp_min,
+                            field_name=f"步骤 {step_path} expected_targets_min",
+                            min_val=1,
+                            max_val=50,
+                        )
+
+                    allow_multi = s_dict.get("allow_multi_attr")
+                    if allow_multi is not None and type(allow_multi) is not bool:
+                        raise ValueError(
+                            f"步骤 {step_path}: allow_multi_attr 必须为布尔值"
+                        )
+
+                    uncfg_policy = s_dict.get("unconfigured_policy")
+                    if uncfg_policy is not None and uncfg_policy not in ("fallback_neutral", "fail"):
+                        raise ValueError(
+                            f"步骤 {step_path}: 不支持的 unconfigured_policy '{uncfg_policy}'"
+                        )
+
+                    ovf_policy = s_dict.get("overflow_policy")
+                    if ovf_policy is not None and ovf_policy not in (
+                        "weakest_first",
+                        "round_robin",
+                        "fixed_first",
+                    ):
+                        raise ValueError(
+                            f"步骤 {step_path}: 不支持的 overflow_policy '{ovf_policy}'"
+                        )
+
+                    cm = s_dict.get("counter_map")
+                    if not isinstance(cm, dict) or len(cm) == 0 or len(cm) > MAX_COUNTER_MAP_ENTRIES:
+                        raise ValueError(
+                            f"步骤 {step_path}: counter_map 必须为键数量 1..{MAX_COUNTER_MAP_ENTRIES} 的非空字典"
+                        )
+                    for cm_k, cm_vals in cm.items():
+                        if type(cm_k) is not str or not cm_k.strip():
+                            raise ValueError(
+                                f"步骤 {step_path}: counter_map 的键必须为非空字符串"
+                            )
+                        if not isinstance(cm_vals, list) or len(cm_vals) > MAX_COUNTER_MAP_ENTRIES:
+                            raise ValueError(
+                                f"步骤 {step_path}: counter_map['{cm_k}'] 必须为长度 <= {MAX_COUNTER_MAP_ENTRIES} 的字符串列表"
+                            )
+                        for cm_v in cm_vals:
+                            if type(cm_v) is not str or not cm_v.strip():
+                                raise ValueError(
+                                    f"步骤 {step_path}: counter_map['{cm_k}'] 的元素必须为非空字符串"
+                                )
+
+                    declared_assignments.add(out_var.strip())
 
                 elif s_type == "loop":
                     if is_cleanup:
@@ -1986,6 +2172,10 @@ class PlaybookService:
                         )
                     ]
                 # bot_keyword_or_timeout 按保守 0s 下界计，不虚构 Bot 延迟
+                return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)]
+
+            if s_type == "assign_targets":
+                # 纯内存计算（0 消息、0s），原样透传当前前沿状态
                 return [(list(evs), cur_t, cur_groups, pk_g, pk_a, unk, must_w, may_w)]
 
             if s_type == "loop":

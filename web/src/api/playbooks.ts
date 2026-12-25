@@ -74,7 +74,7 @@ export interface WaitReplyConfig {
 
 export interface PlaybookStep {
   id: string;
-  type: "send_command" | "wait" | "map_var" | "loop";
+  type: "send_command" | "wait" | "map_var" | "loop" | "assign_targets";
   when?: StepCondition | null;
   on_error?: "abort" | "continue";
 
@@ -121,12 +121,22 @@ export interface PlaybookStep {
   early_exit_var?: string | null;
   on_timeout?: "continue" | "fail";
 
-  // map_var
+  // map_var / assign_targets 共享 source_var
   source_var?: string;
   target_var?: string;
   rules?: MapVarRule[];
   default_value?: string | null;
   on_unmatched?: "use_default" | "fail" | "skip";
+
+  // assign_targets（与 send_command 共享目标池四选一字段，与 map_var 共享 source_var）
+  target_extract_regex?: string | null;
+  expected_targets_min?: number | null;
+  account_attr_key?: string | null;
+  allow_multi_attr?: boolean | null;
+  unconfigured_policy?: "fallback_neutral" | "fail" | null;
+  counter_map?: Record<string, string[]> | null;
+  overflow_policy?: "weakest_first" | "round_robin" | "fixed_first" | null;
+  output_var?: string | null;
 
   // loop
   max_iterations?: number;

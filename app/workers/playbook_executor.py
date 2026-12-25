@@ -49,6 +49,8 @@ from app.services.account_service import AccountService
 from app.services.maintenance_state import AdmissionHandle, MaintenanceBlockedError, maintenance_gate
 from app.services.message_engine import (
     InteractiveResult,
+    MessageEngine,
+    TelethonSendSession,
     bind_message_engine_db_factory,
     message_engine,
 )
@@ -64,8 +66,12 @@ from app.services.playbook_quota import (
     replay_frozen_roles,
     upsert_playbook_quota_cooldown,
 )
-from app.services.regex_matcher import compute_retry_delay_in_subprocess
+from app.services.regex_matcher import (
+    compute_retry_delay_in_subprocess,
+    finditer_named_groups_in_subprocess,
+)
 from app.services.system_setting_service import SystemSettingService
+from app.services.target_assigner import assign_targets_optimal, parse_account_attrs
 from app.services.task_queue_service import TaskQueueService
 from app.services.telethon_client import bind_telethon_db_factory
 from app.services.template_renderer import (
@@ -2678,20 +2684,73 @@ class PlaybookExecutor:
             if not still_active:
                 return
 
-            # 4. 初始化内存运行态（零跨 I/O DB Session）并预加载己方参与账号名（供 CR-CODE-02 广播自证归属）
+            # 4. 初始化内存运行态（零跨 I/O DB Session）并预加载己方参与账号身份白名单（供 CR-CODE-02 / CR-01 同昵称严格隔离）
             own_account_names: dict[int, str] = {}
+            own_account_identities: dict[int, dict[str, Any]] = {}
+            prewarm_accounts: list[Account] = []
             if all_account_ids:
                 async with db_factory() as db:
-                    acc_rows = (
-                        await db.execute(
-                            select(Account.id, Account.name).where(
-                                Account.id.in_(all_account_ids)
+                    acc_objs = list(
+                        (
+                            await db.execute(
+                                select(Account).where(Account.id.in_(all_account_ids))
                             )
                         )
-                    ).all()
-                    for aid, aname in acc_rows:
-                        if aid is not None and aname:
-                            own_account_names[int(aid)] = str(aname)
+                        .scalars()
+                        .all()
+                    )
+                acc_by_id = {int(a.id): a for a in acc_objs if a.id is not None}
+                for raw_aid in all_account_ids:
+                    acc_obj = acc_by_id.get(int(raw_aid))
+                    if acc_obj is None:
+                        continue
+                    aid_int = int(acc_obj.id)
+                    aname = str(acc_obj.name or "").strip()
+                    if aname:
+                        own_account_names[aid_int] = aname
+                    custom_vars = parse_json_dict(getattr(acc_obj, "custom_vars_json", None))
+                    lower_cv = {str(k).lower(): v for k, v in custom_vars.items()}
+                    uid_val: Optional[int] = None
+                    for uid_key in ("tg_user_id", "user_id"):
+                        raw_uid = custom_vars.get(uid_key)
+                        if raw_uid is None:
+                            raw_uid = lower_cv.get(uid_key)
+                        if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) and raw_uid > 0:
+                            uid_val = raw_uid
+                            break
+                        if isinstance(raw_uid, str) and raw_uid.strip().isdigit():
+                            parsed_uid = int(raw_uid.strip())
+                            if parsed_uid > 0:
+                                uid_val = parsed_uid
+                                break
+                    usernames_set = set(MessageEngine._extract_account_usernames(acc_obj))
+                    extra_handles_set = {
+                        h.strip().lstrip("@").lower()
+                        for h in MessageEngine._extract_account_identity_handles(acc_obj)
+                        if isinstance(h, str) and h.strip()
+                    }
+                    display_names_set: set[str] = set()
+                    if aname:
+                        display_names_set.add(aname)
+                    for h in MessageEngine._extract_account_identity_handles(acc_obj):
+                        if isinstance(h, str) and h.strip():
+                            h_norm = h.strip().lstrip("@").lower()
+                            if h_norm not in usernames_set:
+                                display_names_set.add(h.strip())
+                    own_account_identities[aid_int] = {
+                        "name": aname,
+                        "usernames": usernames_set,
+                        "user_id": uid_val,
+                        "extra_handles": extra_handles_set,
+                        "display_names": display_names_set,
+                    }
+                    if (
+                        len(all_account_ids) > 1
+                        and (uid_val is None or not usernames_set or not display_names_set)
+                        and getattr(acc_obj, "is_active", True)
+                        and getattr(acc_obj, "session_data", None)
+                    ):
+                        prewarm_accounts.append(acc_obj)
 
             run_state: dict[str, Any] = {
                 "playbook_id": run_playbook_id,
@@ -2703,7 +2762,9 @@ class PlaybookExecutor:
                 "business_sent_msg_ids": set(),
                 "own_sent_msg_accounts": {},
                 "own_account_names": own_account_names,
+                "own_account_identities": own_account_identities,
                 "account_groups": {},
+                "account_assignments": {},
                 "window_deadlines": {},
                 "executed_steps_count": 0,
                 "output_template_warmup": snapshot.get("output_template_warmup"),
@@ -2711,6 +2772,14 @@ class PlaybookExecutor:
             }
             main_steps: list[dict[str, Any]] = list(snapshot.get("steps") or [])
             with bind_message_engine_db_factory(db_factory), bind_telethon_db_factory(db_factory):
+                if prewarm_accounts:
+                    await self._prewarm_account_identities(
+                        run_id=run_id,
+                        accounts=prewarm_accounts,
+                        own_account_identities=own_account_identities,
+                        cancel_event=cancel_event,
+                        abort_event=abort_event,
+                    )
                 main_result = await self._run_step_list(
                     steps=main_steps,
                     phase="main",
@@ -3042,6 +3111,20 @@ class PlaybookExecutor:
                     playbook_vars=playbook_vars,
                     db_factory=db_factory,
                 )
+            elif step_type == "assign_targets":
+                res = await self._execute_assign_targets_step(
+                    step=step,
+                    step_index=step_index,
+                    step_path=step_path,
+                    phase=phase,
+                    run_id=run_id,
+                    execution_token=execution_token,
+                    resolved_roles=resolved_roles,
+                    context_vars=context_vars,
+                    playbook_vars=playbook_vars,
+                    run_state=run_state,
+                    db_factory=db_factory,
+                )
             elif step_type == "loop":
                 res = await self._execute_loop_step(
                     step=step,
@@ -3347,7 +3430,7 @@ class PlaybookExecutor:
 
         async def _commit_human_verify_pause(
             *,
-            trigger_account_id: int,
+            trigger_account_id: Optional[int],
             sender_account_id: int,
             hv_err_msg: str,
             step_row_id: Optional[int] = None,
@@ -3358,8 +3441,86 @@ class PlaybookExecutor:
             published_vars: Optional[dict[str, Any]] = None,
             duration_ms: float = 0.0,
             rendered_cmd_text: Optional[str] = None,
+            ambiguous: bool = False,
+            candidate_account_ids: Optional[list[int]] = None,
         ) -> dict[str, Any]:
-            """CR-PLAN-01：统一按实际触发账号走三层锁序停号、记录 HUMAN_PAUSED 并同步调度器。"""
+            """CR-PLAN-01 / CR-01：精准归因时按实际触发账号停号；同昵称碰撞未归因时仅暂停本局严禁停用观察者。"""
+            if ambiguous:
+                cands = sorted(set(int(x) for x in (candidate_account_ids or [])))
+                base_err = hv_err_msg or "命中反挂机验证关键词"
+                effective_hv_err = (
+                    f"{base_err}（同昵称碰撞触发安全停机，未自动停用观察者，"
+                    f"候选账号 IDs={cands}，请人工核查）"
+                )
+                async with db_factory() as db:
+                    now_hv = self._now_wall()
+                    if step_row_id is not None:
+                        s_row = await db.get(PlaybookRunStep, step_row_id)
+                        if s_row:
+                            s_row.status = PlaybookStepStatus.HUMAN_PAUSED
+                            s_row.telegram_message_id = sent_msg_id
+                            s_row.bot_reply_text = reply_text
+                            s_row.bot_reply_msg_id = reply_msg_id
+                            s_row.extracted_vars_json = (
+                                json.dumps(published_vars, ensure_ascii=False)
+                                if published_vars
+                                else None
+                            )
+                            s_row.error_message = effective_hv_err
+                            s_row.duration_ms = duration_ms
+                            s_row.completed_at = now_hv
+                    else:
+                        db.add(
+                            PlaybookRunStep(
+                                run_id=run_id,
+                                step_index=step_index,
+                                step_id=db_step_id,
+                                step_type="send_command",
+                                phase=phase,
+                                role_name=db_role_name,
+                                account_id=sender_account_id,
+                                rendered_command=rendered_cmd_text,
+                                telegram_message_id=sent_msg_id,
+                                bot_reply_text=reply_text,
+                                bot_reply_msg_id=reply_msg_id,
+                                status=PlaybookStepStatus.HUMAN_PAUSED,
+                                error_message=effective_hv_err,
+                                duration_ms=duration_ms,
+                                started_at=now_hv,
+                                completed_at=now_hv,
+                            )
+                        )
+                    if log_row_id is not None:
+                        await MessageLogService.update_result(
+                            db,
+                            log_row_id,
+                            LogStatus.FAILED,
+                            error_message=effective_hv_err,
+                            execution_time_ms=duration_ms,
+                            telegram_message_id=sent_msg_id,
+                            bot_reply_text=reply_text,
+                            bot_reply_msg_id=reply_msg_id,
+                            extracted_vars=published_vars or None,
+                        )
+                    await db.execute(
+                        update(PlaybookRun)
+                        .where(
+                            PlaybookRun.id == run_id,
+                            PlaybookRun.execution_token == execution_token,
+                        )
+                        .values(
+                            status=PlaybookRunStatus.HUMAN_PAUSED,
+                            completed_at=now_hv,
+                            error_message=effective_hv_err[:4000],
+                        )
+                    )
+                    await db.commit()
+                return {
+                    "status": "human_paused",
+                    "error": effective_hv_err,
+                }
+
+            assert trigger_account_id is not None
             effective_hv_err = hv_err_msg or "命中反挂机验证关键词，已停用账号并中止剧本"
             if trigger_account_id != sender_account_id:
                 effective_hv_err = f"{effective_hv_err}（已停用触发账号 ID={trigger_account_id}）"
@@ -3771,12 +3932,20 @@ class PlaybookExecutor:
                             break
 
                         try:
+                            pre_assign_map = {
+                                slot: slot_map[account.id]
+                                for slot, slot_map in (
+                                    run_state.get("account_assignments") or {}
+                                ).items()
+                                if isinstance(slot_map, dict) and account.id in slot_map
+                            }
                             rendered_pre_cmd = render_template(
                                 str(pre_send_cmd_tpl),
                                 ctx=context_vars,
                                 account=account,
                                 vars_map=playbook_vars,
                                 normalize_dot_prefix=normalize_dot_prefix,
+                                assignments=pre_assign_map,
                             )
                         except TemplateRenderError as exc:
                             last_error = f"前置唤醒命令模板渲染失败: {exc}"
@@ -4024,11 +4193,36 @@ class PlaybookExecutor:
                                     own_account_names=dict(
                                         run_state.get("own_account_names") or {}
                                     ),
+                                    own_account_identities=run_state.get(
+                                        "own_account_identities"
+                                    ),
                                     stop_event=pre_wait_stop,
                                     absolute_deadline=effective_deadline,
                                     clock=self._now_mono,
                                 )
                             if pre_watch.status == "human_verify":
+                                if getattr(pre_watch, "human_verify_ambiguous", False):
+                                    return await _commit_human_verify_pause(
+                                        trigger_account_id=None,
+                                        sender_account_id=account.id,
+                                        hv_err_msg=pre_watch.error
+                                        or "前置唤醒等待期间命中反挂机验证关键词",
+                                        sent_msg_id=pre_sent_msg_id,
+                                        reply_text=pre_watch.bot_reply_text,
+                                        reply_msg_id=pre_watch.bot_reply_msg_id,
+                                        duration_ms=pre_watch.execution_time_ms
+                                        or (time.time() - attempt_start_ts) * 1000,
+                                        rendered_cmd_text=rendered_pre_cmd,
+                                        ambiguous=True,
+                                        candidate_account_ids=list(
+                                            getattr(
+                                                pre_watch,
+                                                "human_verify_candidate_account_ids",
+                                                [],
+                                            )
+                                            or []
+                                        ),
+                                    )
                                 hv_acc_id = pre_watch.human_verify_account_id or account.id
                                 return await _commit_human_verify_pause(
                                     trigger_account_id=hv_acc_id,
@@ -4115,9 +4309,16 @@ class PlaybookExecutor:
                             retry_account_snapshot = account
 
                     # ==================== B. 正式命令发信与等待回复 ====================
-                    # 渲染命令模板与可选 wait_reply.match_contains / ownership_match 模板
+                    # 渲染命令模板与可选 wait_reply.match_contains / ownership_match 模板（透传本账号 assign_targets 槽位）
                     rendered_match_contains: Optional[str] = None
                     rendered_wr_ownership: Optional[str] = None
+                    account_assign_map = {
+                        slot: slot_map[account.id]
+                        for slot, slot_map in (
+                            run_state.get("account_assignments") or {}
+                        ).items()
+                        if isinstance(slot_map, dict) and account.id in slot_map
+                    }
                     try:
                         rendered_cmd = render_template(
                             str(step.get("command") or ""),
@@ -4125,6 +4326,7 @@ class PlaybookExecutor:
                             account=account,
                             vars_map=playbook_vars,
                             normalize_dot_prefix=normalize_dot_prefix,
+                            assignments=account_assign_map,
                         )
                         if wait_reply and wait_reply.get("match_contains"):
                             rendered_match_contains = render_template(
@@ -4133,6 +4335,7 @@ class PlaybookExecutor:
                                 account=account,
                                 vars_map=playbook_vars,
                                 normalize_dot_prefix=False,
+                                assignments=account_assign_map,
                             )
                         if wait_reply and wait_reply.get("ownership_match"):
                             raw_wr_own = render_template(
@@ -4141,6 +4344,7 @@ class PlaybookExecutor:
                                 account=account,
                                 vars_map=playbook_vars,
                                 normalize_dot_prefix=False,
+                                assignments=account_assign_map,
                             )
                             if raw_wr_own.strip():
                                 rendered_wr_ownership = raw_wr_own.strip()
@@ -4271,7 +4475,9 @@ class PlaybookExecutor:
                     is_human_verify = False
                     is_retry_hit = False
                     is_quota_exhausted = False
-                    hv_trigger_account_id: int = account.id
+                    hv_trigger_account_id: Optional[int] = account.id
+                    hv_ambiguous = False
+                    hv_candidate_account_ids: list[int] = []
                     final_step_status = PlaybookStepStatus.FAILED
                     err_msg: Optional[str] = None
                     sent_msg_id: Optional[int] = None
@@ -4333,6 +4539,10 @@ class PlaybookExecutor:
                                     wr_extra_kwargs["own_account_names"] = dict(
                                         run_state["own_account_names"]
                                     )
+                                if run_state.get("own_account_identities"):
+                                    wr_extra_kwargs["own_account_identities"] = run_state[
+                                        "own_account_identities"
+                                    ]
 
                                 if effective_deadline is not None:
                                     rem_wr = effective_deadline - self._now_mono()
@@ -4413,9 +4623,24 @@ class PlaybookExecutor:
                                 is_human_verify = inter_res.status == "human_verify"
                                 is_retry_hit = inter_res.status == "retry"
                                 is_quota_exhausted = inter_res.status == "quota_exhausted"
+                                hv_ambiguous = bool(
+                                    getattr(inter_res, "human_verify_ambiguous", False)
+                                )
+                                hv_candidate_account_ids = list(
+                                    getattr(
+                                        inter_res,
+                                        "human_verify_candidate_account_ids",
+                                        [],
+                                    )
+                                    or []
+                                )
                                 hv_trigger_account_id = (
-                                    getattr(inter_res, "human_verify_account_id", None)
-                                    or account.id
+                                    None
+                                    if hv_ambiguous
+                                    else (
+                                        getattr(inter_res, "human_verify_account_id", None)
+                                        or account.id
+                                    )
                                 )
                                 err_msg = inter_res.error
                                 sent_msg_id = inter_res.sent_message_id
@@ -4623,10 +4848,10 @@ class PlaybookExecutor:
                                 f"PlaybookRun {run_id} step={step_id} account={account.id}: {err_msg}"
                             )
 
-                    # 短事务落盘步骤结果、日志、上下文；命中反挂机词走统一归因停号
+                    # 短事务落盘步骤结果、日志、上下文；命中反挂机词走统一归因停号（碰撞未归因仅暂停本局）
                     if is_human_verify:
                         return await _commit_human_verify_pause(
-                            trigger_account_id=hv_trigger_account_id,
+                            trigger_account_id=None if hv_ambiguous else hv_trigger_account_id,
                             sender_account_id=account.id,
                             hv_err_msg=err_msg or "命中反挂机验证关键词，已停用账号并中止剧本",
                             step_row_id=step_row_id,
@@ -4636,6 +4861,8 @@ class PlaybookExecutor:
                             reply_msg_id=reply_msg_id,
                             published_vars=published_vars,
                             duration_ms=duration_ms,
+                            ambiguous=hv_ambiguous,
+                            candidate_account_ids=hv_candidate_account_ids,
                         )
 
                     async with db_factory() as db:
@@ -4791,11 +5018,30 @@ class PlaybookExecutor:
                                 run_state.get("own_sent_msg_accounts") or {}
                             ),
                             own_account_names=dict(run_state.get("own_account_names") or {}),
+                            own_account_identities=run_state.get("own_account_identities"),
                             stop_event=wait_stop,
                             absolute_deadline=effective_deadline,
                             clock=self._now_mono,
                         )
                     if retry_watch.status == "human_verify":
+                        if getattr(retry_watch, "human_verify_ambiguous", False):
+                            return await _commit_human_verify_pause(
+                                trigger_account_id=None,
+                                sender_account_id=account_id,
+                                hv_err_msg=retry_watch.error or "占用等待期间命中反挂机验证关键词",
+                                reply_text=retry_watch.bot_reply_text,
+                                reply_msg_id=retry_watch.bot_reply_msg_id,
+                                duration_ms=retry_watch.execution_time_ms or 0.0,
+                                ambiguous=True,
+                                candidate_account_ids=list(
+                                    getattr(
+                                        retry_watch,
+                                        "human_verify_candidate_account_ids",
+                                        [],
+                                    )
+                                    or []
+                                ),
+                            )
                         hv_acc_id = retry_watch.human_verify_account_id or account_id
                         return await _commit_human_verify_pause(
                             trigger_account_id=hv_acc_id,
@@ -5111,6 +5357,7 @@ class PlaybookExecutor:
                         own_sent_msg_ids=set(run_state.get("own_sent_msg_ids") or set()),
                         own_sent_msg_accounts=dict(run_state.get("own_sent_msg_accounts") or {}),
                         own_account_names=dict(run_state.get("own_account_names") or {}),
+                        own_account_identities=run_state.get("own_account_identities"),
                         ignore_replies_to_others=ignore_replies_to_others,
                         ownership_match=rendered_ownership,
                         early_exit_require_ownership=early_exit_require_ownership,
@@ -5164,53 +5411,36 @@ class PlaybookExecutor:
                     published_vars = {early_var: early_val}
 
             paused_task_ids: list[int] = []
+            wait_hv_err_msg: Optional[str] = None
             if is_human_verify:
-                # CR-CODE-02：精确停用实际触发反挂机的己方账号（而非一律停观察者账号）
-                hv_account_id = getattr(wait_res, "human_verify_account_id", None) or account.id
-                hv_err_msg = wait_res.error or "剧本等待观察期间命中反挂机验证关键词"
-                if hv_account_id != account.id:
-                    hv_err_msg = f"{hv_err_msg}（已停用触发账号 ID={hv_account_id}）"
-                async with db_factory() as peek_db:
-                    pb_set_ids = list(
-                        (
-                            await peek_db.execute(
-                                select(TaskSetAccount.task_set_id).where(
-                                    TaskSetAccount.account_id == hv_account_id
-                                )
-                            )
-                        ).scalars().all()
+                wait_hv_ambiguous = bool(getattr(wait_res, "human_verify_ambiguous", False))
+                wait_hv_cands = sorted(
+                    set(
+                        int(x)
+                        for x in (
+                            getattr(wait_res, "human_verify_candidate_account_ids", []) or []
+                        )
                     )
-                    pb_single_ids = list(
-                        (
-                            await peek_db.execute(
-                                select(Task.id).where(
-                                    Task.account_id == hv_account_id,
-                                    Task.account_selector_json.is_(None),
-                                )
-                            )
-                        ).scalars().all()
+                )
+                if wait_hv_ambiguous:
+                    # CR-01：同昵称碰撞未归因时仅暂停本局 HUMAN_PAUSED，严禁停用观察者账号
+                    base_wait_err = wait_res.error or "剧本等待观察期间命中反挂机验证关键词"
+                    wait_hv_err_msg = (
+                        f"{base_wait_err}（同昵称碰撞触发安全停机，未自动停用观察者，"
+                        f"候选账号 IDs={wait_hv_cands}，请人工核查）"
                     )
-                async with three_level_serial_guard(
-                    account_ids=[hv_account_id],
-                    task_set_ids=pb_set_ids,
-                    task_ids=pb_single_ids,
-                ):
                     async with db_factory() as db:
+                        now_hv_wait = self._now_wall()
                         row = await db.get(PlaybookRunStep, step_row_id)
                         if row:
                             row.status = PlaybookStepStatus.HUMAN_PAUSED
-                            row.account_id = hv_account_id
-                            row.error_message = hv_err_msg
+                            row.error_message = wait_hv_err_msg
                             row.bot_reply_text = wait_res.bot_reply_text
                             row.bot_reply_msg_id = wait_res.bot_reply_msg_id
-                            row.duration_ms = wait_res.execution_time_ms or (time.time() - start_ts) * 1000
-                            row.completed_at = self._now_wall()
-                        paused_task_ids = await AccountService.deactivate_for_human_verify(
-                            db,
-                            hv_account_id,
-                            reason=hv_err_msg,
-                            _locks_already_held=True,
-                        )
+                            row.duration_ms = (
+                                wait_res.execution_time_ms or (time.time() - start_ts) * 1000
+                            )
+                            row.completed_at = now_hv_wait
                         await db.execute(
                             update(PlaybookRun)
                             .where(
@@ -5219,11 +5449,72 @@ class PlaybookExecutor:
                             )
                             .values(
                                 status=PlaybookRunStatus.HUMAN_PAUSED,
-                                completed_at=self._now_wall(),
-                                error_message=hv_err_msg[:4000],
+                                completed_at=now_hv_wait,
+                                error_message=wait_hv_err_msg[:4000],
                             )
                         )
                         await db.commit()
+                else:
+                    # CR-CODE-02：精确停用实际触发反挂机的己方账号（而非一律停观察者账号）
+                    hv_account_id = getattr(wait_res, "human_verify_account_id", None) or account.id
+                    hv_err_msg = wait_res.error or "剧本等待观察期间命中反挂机验证关键词"
+                    if hv_account_id != account.id:
+                        hv_err_msg = f"{hv_err_msg}（已停用触发账号 ID={hv_account_id}）"
+                    wait_hv_err_msg = hv_err_msg
+                    async with db_factory() as peek_db:
+                        pb_set_ids = list(
+                            (
+                                await peek_db.execute(
+                                    select(TaskSetAccount.task_set_id).where(
+                                        TaskSetAccount.account_id == hv_account_id
+                                    )
+                                )
+                            ).scalars().all()
+                        )
+                        pb_single_ids = list(
+                            (
+                                await peek_db.execute(
+                                    select(Task.id).where(
+                                        Task.account_id == hv_account_id,
+                                        Task.account_selector_json.is_(None),
+                                    )
+                                )
+                            ).scalars().all()
+                        )
+                    async with three_level_serial_guard(
+                        account_ids=[hv_account_id],
+                        task_set_ids=pb_set_ids,
+                        task_ids=pb_single_ids,
+                    ):
+                        async with db_factory() as db:
+                            row = await db.get(PlaybookRunStep, step_row_id)
+                            if row:
+                                row.status = PlaybookStepStatus.HUMAN_PAUSED
+                                row.account_id = hv_account_id
+                                row.error_message = hv_err_msg
+                                row.bot_reply_text = wait_res.bot_reply_text
+                                row.bot_reply_msg_id = wait_res.bot_reply_msg_id
+                                row.duration_ms = wait_res.execution_time_ms or (time.time() - start_ts) * 1000
+                                row.completed_at = self._now_wall()
+                            paused_task_ids = await AccountService.deactivate_for_human_verify(
+                                db,
+                                hv_account_id,
+                                reason=hv_err_msg,
+                                _locks_already_held=True,
+                            )
+                            await db.execute(
+                                update(PlaybookRun)
+                                .where(
+                                    PlaybookRun.id == run_id,
+                                    PlaybookRun.execution_token == execution_token,
+                                )
+                                .values(
+                                    status=PlaybookRunStatus.HUMAN_PAUSED,
+                                    completed_at=self._now_wall(),
+                                    error_message=hv_err_msg[:4000],
+                                )
+                            )
+                            await db.commit()
             else:
                 async with db_factory() as db:
                     row = await db.get(PlaybookRunStep, step_row_id)
@@ -5270,7 +5561,7 @@ class PlaybookExecutor:
             if is_human_verify:
                 return {
                     "status": "human_paused",
-                    "error": wait_res.error or "等待观察期间命中反挂机验证关键词",
+                    "error": wait_hv_err_msg or wait_res.error or "等待观察期间命中反挂机验证关键词",
                 }
             if cancel_event.is_set() or self._stop_event.is_set():
                 return {"status": "cancelled", "error": "等待步骤被取消"}
@@ -5282,6 +5573,274 @@ class PlaybookExecutor:
             if wait_res.status == "timeout" and (on_timeout == "fail" or not wait_res.success):
                 return {"status": "failed", "error": wait_res.error or f"等待步骤 {step_id} 超时"}
             return {"status": "completed", "error": None}
+
+    async def _prewarm_account_identities(
+        self,
+        *,
+        run_id: int,
+        accounts: list[Account],
+        own_account_identities: dict[int, dict[str, Any]],
+        cancel_event: asyncio.Event,
+        abort_event: asyncio.Event,
+        per_account_timeout: float = 5.0,
+    ) -> None:
+        """
+        CR-01 / CR-C02 主步前无 DB Session 轻量身份预热：
+        - 在多账号且存在缺失 user_id 或 username 的参战账号时只读调用 get_me()（零发信），立即关闭连接；
+        - 兼容无 Telegram username 账号（仅获取 user_id 时正常回填不报错）；
+        - 显式检查 ensure_self_user_id 返回值：若返回 None 或异常则记录 WARNING，保留未知外部身份排除语义，
+          不阻断启动，等待后续该账号连接发信时动态回填。
+        """
+        for acc in accounts:
+            if (
+                cancel_event.is_set()
+                or abort_event.is_set()
+                or self._stop_event.is_set()
+            ):
+                return
+            sess = TelethonSendSession(account=acc)
+            try:
+                client = await asyncio.wait_for(
+                    sess.ensure_client(),
+                    timeout=per_account_timeout,
+                )
+                if client is None:
+                    logger.warning(
+                        f"PlaybookRun {run_id}: 账号 {acc.id} ({acc.name}) 开局前身份预热客户端不可用，"
+                        "将保留未知外部 UID 排除语义并待后续动态回填"
+                    )
+                    continue
+                uid = await asyncio.wait_for(
+                    sess.ensure_self_user_id(client),
+                    timeout=per_account_timeout,
+                )
+                MessageEngine._backfill_account_identity(
+                    own_account_identities, acc.id, sess
+                )
+                if uid is None:
+                    logger.warning(
+                        f"PlaybookRun {run_id}: 账号 {acc.id} ({acc.name}) 开局前身份预热未获取到 user_id（返回 None），"
+                        "将保留未知外部 UID 排除语义并待后续动态回填"
+                    )
+            except Exception as exc:
+                logger.warning(
+                    f"PlaybookRun {run_id}: 账号 {acc.id} ({acc.name}) 开局前身份预热失败（{exc}），"
+                    "将保留未知外部 UID 排除语义并待后续动态回填"
+                )
+            finally:
+                try:
+                    await asyncio.wait_for(
+                        sess.close(),
+                        timeout=message_engine.WATCH_CLOSE_TIMEOUT_SECONDS,
+                    )
+                except (asyncio.TimeoutError, Exception):
+                    sess.client = None
+
+    async def _execute_assign_targets_step(
+        self,
+        *,
+        step: dict[str, Any],
+        step_index: int,
+        step_path: str,
+        phase: str,
+        run_id: int,
+        execution_token: str,
+        resolved_roles: dict[str, list[int]],
+        context_vars: dict[str, Any],
+        playbook_vars: dict[str, Any],
+        run_state: dict[str, Any],
+        db_factory,
+    ) -> dict[str, Any]:
+        """通用数据驱动动态分兵原语：子进程安全提取目标 -> 短事务读账号属性 -> 确定性最优分配 -> 写 run_state。"""
+        step_id = str(step_path or step.get("id") or f"assign_{step_index}")
+        db_step_id = _format_step_id(step_id)
+        start_ts = time.time()
+
+        target_role = step.get("target_role")
+        target_roles = step.get("target_roles")
+        target_scope = step.get("target_scope")
+        target_group = step.get("target_group")
+
+        account_ids: list[int] = []
+        display_role: Optional[str] = None
+        if isinstance(target_role, str) and target_role.strip():
+            display_role = target_role
+            account_ids = list(resolved_roles.get(target_role) or [])
+        elif isinstance(target_roles, list) and target_roles:
+            display_role = ",".join(str(r) for r in target_roles)
+            seen_aids: set[int] = set()
+            for r_name in target_roles:
+                for aid in resolved_roles.get(r_name) or []:
+                    if aid not in seen_aids:
+                        seen_aids.add(aid)
+                        account_ids.append(aid)
+        elif target_scope == "all_roles":
+            display_role = "all_roles"
+            seen_aids = set()
+            for r_ids in resolved_roles.values():
+                for aid in r_ids or []:
+                    if aid not in seen_aids:
+                        seen_aids.add(aid)
+                        account_ids.append(aid)
+        elif isinstance(target_group, str) and target_group.strip():
+            display_role = f"group:{target_group}"
+            account_ids = list((run_state.get("account_groups") or {}).get(target_group) or [])
+
+        db_role_name = _format_role_name(display_role)
+
+        async def _fail_assign(err_txt: str, src_preview: Optional[str] = None) -> dict[str, Any]:
+            now_f = self._now_wall()
+            async with db_factory() as db:
+                db.add(
+                    PlaybookRunStep(
+                        run_id=run_id,
+                        step_index=step_index,
+                        step_id=db_step_id,
+                        step_type="assign_targets",
+                        phase=phase,
+                        role_name=db_role_name,
+                        bot_reply_text=src_preview[:2000] if src_preview else None,
+                        status=PlaybookStepStatus.FAILED,
+                        error_message=err_txt,
+                        duration_ms=(time.time() - start_ts) * 1000,
+                        started_at=now_f,
+                        completed_at=now_f,
+                    )
+                )
+                await db.commit()
+            return {"status": "failed", "error": err_txt}
+
+        if not account_ids:
+            return await _fail_assign(f"步骤 {step_id}: 目标 '{display_role}' 无可用账号")
+
+        source_var = str(step.get("source_var") or "").strip()
+        found, raw_val = _resolve_var_ref(
+            source_var, context_vars=context_vars, playbook_vars=playbook_vars
+        )
+        src_text = "" if (not found or raw_val is None) else str(raw_val)
+        if not src_text.strip():
+            return await _fail_assign(f"步骤 {step_id}: 源变量 '{source_var}' 为空或不存在")
+
+        pattern = str(step.get("target_extract_regex") or "")
+        expected_min = int(step.get("expected_targets_min") or 1)
+        attr_key = str(step.get("account_attr_key") or "").strip()
+        allow_multi = True if step.get("allow_multi_attr") is None else bool(step.get("allow_multi_attr"))
+        unconfigured_policy = str(step.get("unconfigured_policy") or "fallback_neutral")
+        overflow_policy = str(step.get("overflow_policy") or "weakest_first")
+        counter_map = dict(step.get("counter_map") or {})
+        output_var = str(step.get("output_var") or "").strip()
+
+        pb_cfg = await self._resolve_playbook_engine_config(db_factory)
+        regex_timeout = float(
+            pb_cfg.get("regex_test_timeout_seconds", settings.REGEX_TEST_TIMEOUT_SECONDS)
+        )
+        ok_re, raw_matches, re_err = await finditer_named_groups_in_subprocess(
+            src_text,
+            pattern,
+            required_groups=("target", "attr"),
+            timeout_seconds=regex_timeout,
+        )
+        if not ok_re:
+            return await _fail_assign(
+                f"步骤 {step_id}: 提取目标失败: {re_err}", src_preview=src_text
+            )
+
+        dedup_targets: list[tuple[str, str]] = []
+        seen_t: set[str] = set()
+        for item in raw_matches:
+            t_name = str(item.get("target") or "").strip()
+            t_attr = str(item.get("attr") or "").strip()
+            if t_name and t_attr and t_name not in seen_t:
+                seen_t.add(t_name)
+                dedup_targets.append((t_name, t_attr))
+
+        if len(dedup_targets) < expected_min:
+            return await _fail_assign(
+                f"步骤 {step_id}: 提取到的有效目标数量不足（实际 {len(dedup_targets)}，至少需要 {expected_min}）",
+                src_preview=src_text,
+            )
+
+        # 短事务读取参战账号属性配置并立即释放 DB Session
+        account_attrs: dict[int, list[str]] = {}
+        account_labels: dict[int, str] = {}
+        async with db_factory() as db:
+            rows = (
+                await db.execute(
+                    select(Account.id, Account.name, Account.custom_vars_json).where(
+                        Account.id.in_(account_ids)
+                    )
+                )
+            ).all()
+        for aid, aname, cv_json in rows:
+            if aid is None:
+                continue
+            aid_int = int(aid)
+            cv_dict = parse_json_dict(cv_json)
+            account_attrs[aid_int] = parse_account_attrs(
+                cv_dict.get(attr_key), allow_multi_attr=allow_multi
+            )
+            if aname:
+                account_labels[aid_int] = str(aname)
+
+        try:
+            assign_result = assign_targets_optimal(
+                account_ids=account_ids,
+                account_attrs=account_attrs,
+                targets=dedup_targets,
+                counter_map=counter_map,
+                overflow_policy=overflow_policy,  # type: ignore[arg-type]
+                unconfigured_policy=unconfigured_policy,  # type: ignore[arg-type]
+                account_labels=account_labels,
+            )
+        except ValueError as exc:
+            return await _fail_assign(f"步骤 {step_id}: {exc}", src_preview=src_text)
+
+        run_state.setdefault("account_assignments", {})[output_var] = assign_result["assignments"]
+        summary_key = f"{output_var}_summary"
+        summary_text = str(assign_result["summary"])
+        context_vars[summary_key] = summary_text
+
+        extracted_payload = {
+            summary_key: summary_text,
+            output_var: {str(aid): info for aid, info in assign_result["assignments"].items()},
+            "targets": assign_result["targets"],
+            "countered_targets": assign_result["countered_targets"],
+            "total_targets": assign_result["total_targets"],
+        }
+
+        now = self._now_wall()
+        async with db_factory() as db:
+            db.add(
+                PlaybookRunStep(
+                    run_id=run_id,
+                    step_index=step_index,
+                    step_id=db_step_id,
+                    step_type="assign_targets",
+                    phase=phase,
+                    role_name=db_role_name,
+                    rendered_command=summary_text[:500],
+                    bot_reply_text=src_text[:2000],
+                    extracted_vars_json=json.dumps(extracted_payload, ensure_ascii=False),
+                    status=PlaybookStepStatus.SUCCESS,
+                    duration_ms=(time.time() - start_ts) * 1000,
+                    started_at=now,
+                    completed_at=now,
+                )
+            )
+            await db.execute(
+                update(PlaybookRun)
+                .where(
+                    PlaybookRun.id == run_id,
+                    PlaybookRun.execution_token == execution_token,
+                    PlaybookRun.status.in_(ACTIVE_PLAYBOOK_RUN_STATUSES),
+                )
+                .values(
+                    context_vars_json=json.dumps(context_vars, ensure_ascii=False),
+                    heartbeat_at=now,
+                )
+            )
+            await db.commit()
+        return {"status": "completed", "error": None}
 
     async def _execute_map_var_step(
         self,

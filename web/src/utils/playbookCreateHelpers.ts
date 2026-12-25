@@ -153,6 +153,14 @@ const KNOWN_STEP_KEYS = new Set([
   "rules",
   "default_value",
   "on_unmatched",
+  "target_extract_regex",
+  "expected_targets_min",
+  "account_attr_key",
+  "allow_multi_attr",
+  "unconfigured_policy",
+  "counter_map",
+  "overflow_policy",
+  "output_var",
   "max_iterations",
   "iterations_var",
   "index_var",
@@ -237,6 +245,12 @@ export function checkStepsLossless(
     const step = raw as Record<string, unknown>;
     const sid = String(step.id ?? "unknown");
     const stype = String(step.type ?? "");
+    if (stype === "assign_targets") {
+      return {
+        ok: false,
+        reason: `步骤 '${sid}' 为动态分兵步骤 (assign_targets)，已锁定高级 JSON 模式以防字段丢失`,
+      };
+    }
     if (!["send_command", "wait", "map_var", "loop"].includes(stype)) {
       return {
         ok: false,
@@ -1145,6 +1159,102 @@ export function validateStepsAgainstRoles(
             message: `${stepLabel}的观察角色 "${obs}" 未定义或已被删除${hiddenHint}`,
           });
         }
+      } else if (st.type === "assign_targets") {
+        if (tabKey === "cleanup") {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}失败清理步骤中禁止包含动态分兵 (assign_targets)${hiddenHint}`,
+          });
+        }
+        if (st.target_group) {
+          // 动态名单在运行期解析
+        } else if (st.target_scope === "all_roles") {
+          // 全角色模式
+        } else if (Array.isArray(st.target_roles) && st.target_roles.length > 0) {
+          for (const tr of st.target_roles) {
+            if (!definedRoleNames.has(tr)) {
+              issues.push({
+                step: hiddenInWizard ? 1 : 2,
+                tabKey,
+                field: tabKey,
+                stepIndex: effectiveTopIdx,
+                message: `${stepLabel}引用了未定义或已删除的角色 "${tr}"${hiddenHint}`,
+              });
+            }
+          }
+        } else {
+          const tr = (st.target_role ?? "").trim();
+          if (!tr) {
+            issues.push({
+              step: hiddenInWizard ? 1 : 2,
+              tabKey,
+              field: tabKey,
+              stepIndex: effectiveTopIdx,
+              message: `${stepLabel}未指定目标池（target_role / target_roles / target_scope / target_group）${hiddenHint}`,
+            });
+          } else if (!definedRoleNames.has(tr)) {
+            issues.push({
+              step: hiddenInWizard ? 1 : 2,
+              tabKey,
+              field: tabKey,
+              stepIndex: effectiveTopIdx,
+              message: `${stepLabel}引用了未定义或已删除的角色 "${tr}"${hiddenHint}`,
+            });
+          }
+        }
+        if (!(st.source_var ?? "").trim()) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}缺少 source_var${hiddenHint}`,
+          });
+        }
+        if (!(st.target_extract_regex ?? "").trim()) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}缺少 target_extract_regex${hiddenHint}`,
+          });
+        }
+        if (!(st.account_attr_key ?? "").trim()) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}缺少 account_attr_key${hiddenHint}`,
+          });
+        }
+        if (!(st.output_var ?? "").trim()) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}缺少 output_var${hiddenHint}`,
+          });
+        }
+        if (
+          !st.counter_map ||
+          typeof st.counter_map !== "object" ||
+          Array.isArray(st.counter_map) ||
+          Object.keys(st.counter_map).length === 0
+        ) {
+          issues.push({
+            step: hiddenInWizard ? 1 : 2,
+            tabKey,
+            field: tabKey,
+            stepIndex: effectiveTopIdx,
+            message: `${stepLabel}缺少有效的 counter_map 匹配规则${hiddenHint}`,
+          });
+        }
       } else if (st.type === "loop") {
         if (Array.isArray(st.steps)) {
           walk(st.steps, effectiveTopIdx);
@@ -1367,6 +1477,10 @@ export function collectStepVarHints(
     }
     if (st.type === "map_var" && st.target_var?.trim()) {
       addHint(`ctx.${st.target_var.trim()}`);
+    }
+    if (st.type === "assign_targets" && st.output_var?.trim()) {
+      addHint(`assign.${st.output_var.trim()}`);
+      addHint(`ctx.${st.output_var.trim()}_summary`);
     }
     if (st.type === "wait" && st.early_exit_var?.trim()) {
       addHint(`ctx.${st.early_exit_var.trim()}`);

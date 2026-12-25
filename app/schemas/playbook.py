@@ -1,8 +1,9 @@
 from datetime import datetime
 import math
+import re
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator, model_serializer, model_validator
 
 from app.schemas.task import _validate_hhmm
 from app.services.regex_matcher import RegexValidationError, validate_regex_pattern
@@ -34,6 +35,20 @@ STEP_TOP_LEVEL_MISPLACED_QUOTA_KEYS = frozenset(
 WAIT_REPLY_MISPLACED_PRE_SEND_KEYS = frozenset(
     {"pre_send_command", "pre_send_delay_seconds"}
 )
+ASSIGN_TARGETS_EXCLUSIVE_KEYS = frozenset(
+    {
+        "target_extract_regex",
+        "expected_targets_min",
+        "account_attr_key",
+        "allow_multi_attr",
+        "unconfigured_policy",
+        "counter_map",
+        "overflow_policy",
+        "output_var",
+    }
+)
+ASSIGN_OUTPUT_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$")
+MAX_COUNTER_MAP_ENTRIES = 50
 
 
 def _validate_strict_int(
@@ -353,11 +368,11 @@ class WaitReplyConfig(BaseModel):
 
 class PlaybookStepSchema(BaseModel):
     id: str = Field(min_length=1, max_length=100)
-    type: Literal["send_command", "wait", "map_var", "loop"]
+    type: Literal["send_command", "wait", "map_var", "loop", "assign_targets"]
     when: Optional[StepConditionSchema] = None
     on_error: Literal["abort", "continue"] = "abort"
 
-    # send_command fields（CR-01/04/05：目标四选一互斥，取消 "all" 保留字）
+    # send_command / assign_targets 共享目标池字段（四选一互斥，取消 "all" 保留字）
     target_role: Optional[str] = None
     target_roles: Optional[list[str]] = None
     target_scope: Optional[Literal["all_roles"]] = None
@@ -400,12 +415,22 @@ class PlaybookStepSchema(BaseModel):
     early_exit_var: Optional[str] = None
     on_timeout: Literal["continue", "fail"] = "continue"
 
-    # map_var fields
+    # map_var / assign_targets 共享输入变量字段（source_var 跨原语复用，保持 map_var 100% 兼容）
     source_var: Optional[str] = None
     target_var: Optional[str] = None
     rules: list[MapVarRuleSchema] = Field(default_factory=list)
     default_value: Optional[str] = None
     on_unmatched: Literal["use_default", "fail", "skip"] = "use_default"
+
+    # assign_targets 8 个专用字段（默认全部为 None，避免 model_dump 污染旧步骤）
+    target_extract_regex: Optional[str] = None
+    expected_targets_min: Optional[int] = None
+    account_attr_key: Optional[str] = None
+    allow_multi_attr: Optional[bool] = None
+    unconfigured_policy: Optional[Literal["fallback_neutral", "fail"]] = None
+    counter_map: Optional[dict[str, list[str]]] = None
+    overflow_policy: Optional[Literal["weakest_first", "round_robin", "fixed_first"]] = None
+    output_var: Optional[str] = None
 
     # loop fields
     max_iterations: int = Field(default=1, ge=1)
@@ -432,7 +457,64 @@ class PlaybookStepSchema(BaseModel):
                 raise ValueError(
                     f"步骤 {sid}: 次数已满识别字段 {', '.join(bad_quota)} 必须配置在 wait_reply 对象内，禁止放在步骤顶层"
                 )
+            raw_type = data.get("type")
+            if raw_type != "assign_targets":
+                bad_assign = sorted(k for k in ASSIGN_TARGETS_EXCLUSIVE_KEYS if k in data)
+                if bad_assign:
+                    raise ValueError(
+                        f"步骤 {sid}: 非 assign_targets 步骤不允许配置 {', '.join(bad_assign)}"
+                    )
         return data
+
+    @field_validator("expected_targets_min", mode="before")
+    @classmethod
+    def validate_expected_targets_min_raw(cls, v: Any) -> Optional[int]:
+        return _validate_strict_int(
+            v, field_name="expected_targets_min", min_val=1, max_val=50
+        )
+
+    @field_validator("allow_multi_attr", mode="before")
+    @classmethod
+    def validate_allow_multi_attr_raw(cls, v: Any) -> Optional[bool]:
+        if v is None:
+            return None
+        if type(v) is not bool:
+            raise ValueError("allow_multi_attr 必须为布尔值")
+        return v
+
+    @field_validator("target_extract_regex", "account_attr_key", "output_var", mode="before")
+    @classmethod
+    def validate_assign_str_fields_raw(cls, v: Any, info: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if type(v) is not str:
+            raise ValueError(f"{info.field_name} 必须为字符串")
+        return v
+
+    @field_validator("counter_map", mode="before")
+    @classmethod
+    def validate_counter_map_raw(cls, v: Any) -> Optional[dict[str, list[str]]]:
+        if v is None:
+            return None
+        if not isinstance(v, dict):
+            raise ValueError("counter_map 必须为非空字典")
+        if len(v) == 0 or len(v) > MAX_COUNTER_MAP_ENTRIES:
+            raise ValueError(f"counter_map 键数量必须在 1..{MAX_COUNTER_MAP_ENTRIES} 之间")
+        normalized: dict[str, list[str]] = {}
+        for k, vals in v.items():
+            if type(k) is not str or not k.strip():
+                raise ValueError("counter_map 的键必须为非空字符串")
+            if not isinstance(vals, list) or len(vals) > MAX_COUNTER_MAP_ENTRIES:
+                raise ValueError(
+                    f"counter_map['{k}'] 必须为长度 <= {MAX_COUNTER_MAP_ENTRIES} 的字符串列表"
+                )
+            cleaned_vals: list[str] = []
+            for item in vals:
+                if type(item) is not str or not item.strip():
+                    raise ValueError(f"counter_map['{k}'] 中的每一项必须为非空字符串")
+                cleaned_vals.append(item.strip())
+            normalized[k.strip()] = cleaned_vals
+        return normalized
 
     @field_validator("pre_send_command", mode="before")
     @classmethod
@@ -465,6 +547,17 @@ class PlaybookStepSchema(BaseModel):
 
     @model_validator(mode="after")
     def validate_step_fields(self) -> "PlaybookStepSchema":
+        if self.type != "assign_targets":
+            bad_assign = sorted(
+                k
+                for k in ASSIGN_TARGETS_EXCLUSIVE_KEYS
+                if getattr(self, k) is not None or k in self.model_fields_set
+            )
+            if bad_assign:
+                raise ValueError(
+                    f"步骤 {self.id}: 非 assign_targets 步骤不允许配置 {', '.join(bad_assign)}"
+                )
+
         if self.type == "send_command":
             if not self.command or not self.command.strip():
                 raise ValueError(f"步骤 {self.id}: send_command 必须指定 command")
@@ -487,7 +580,46 @@ class PlaybookStepSchema(BaseModel):
             if self.type == "wait":
                 if self.mode == "bot_keyword_or_timeout" and not self.observer_role:
                     raise ValueError(f"步骤 {self.id}: bot_keyword_or_timeout 模式必须指定 observer_role")
+            elif self.type == "assign_targets":
+                if self.command is not None:
+                    raise ValueError(f"步骤 {self.id}: assign_targets 不允许配置 command")
+                if self.rules:
+                    raise ValueError(f"步骤 {self.id}: assign_targets 不允许配置 rules")
+                if not self.source_var or not self.source_var.strip():
+                    raise ValueError(f"步骤 {self.id}: assign_targets 必须指定非空 source_var")
+                if not self.account_attr_key or not self.account_attr_key.strip():
+                    raise ValueError(f"步骤 {self.id}: assign_targets 必须指定非空 account_attr_key")
+                if not self.output_var or not ASSIGN_OUTPUT_VAR_RE.match(self.output_var.strip()):
+                    raise ValueError(
+                        f"步骤 {self.id}: assign_targets output_var 必须匹配 [A-Za-z_][A-Za-z0-9_]{{0,59}}"
+                    )
+                if not self.target_extract_regex or not self.target_extract_regex.strip():
+                    raise ValueError(
+                        f"步骤 {self.id}: assign_targets 必须指定非空 target_extract_regex"
+                    )
+                try:
+                    validate_regex_pattern(self.target_extract_regex)
+                    compiled = re.compile(self.target_extract_regex)
+                except (RegexValidationError, re.error) as exc:
+                    raise ValueError(
+                        f"步骤 {self.id}: target_extract_regex 无效: {exc}"
+                    ) from exc
+                if "target" not in compiled.groupindex or "attr" not in compiled.groupindex:
+                    raise ValueError(
+                        f"步骤 {self.id}: target_extract_regex 必须同时包含命名捕获组 (?P<target>...) 与 (?P<attr>...)"
+                    )
+                if not self.counter_map:
+                    raise ValueError(f"步骤 {self.id}: assign_targets 必须指定非空 counter_map")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_step(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and self.type != "assign_targets":
+            for k in ASSIGN_TARGETS_EXCLUSIVE_KEYS:
+                if k not in self.model_fields_set and data.get(k) is None:
+                    data.pop(k, None)
+        return data
 
 
 PlaybookStepSchema.model_rebuild()

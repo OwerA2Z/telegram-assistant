@@ -78,6 +78,7 @@ export const PLAYBOOK_STEP_TYPE_LABELS: Record<string, LabelMeta> = {
   send_command: { label: "发送指令", color: "blue" },
   wait: { label: "等待", color: "cyan" },
   map_var: { label: "转换变量", color: "purple" },
+  assign_targets: { label: "动态分兵", color: "magenta" },
   loop: { label: "重复步骤", color: "geekblue" },
 };
 

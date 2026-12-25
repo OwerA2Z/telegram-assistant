@@ -25,7 +25,7 @@ from app.models.group import Group
 from app.services.regex_matcher import evaluate_reply_text, match_regex_in_subprocess
 from app.services.system_setting_service import SystemSettingService
 from app.services.telethon_client import telethon_manager
-from app.services.template_renderer import TemplateRenderError, render_template
+from app.services.template_renderer import TemplateRenderError, parse_json_dict, render_template
 
 settings = get_settings()
 _INITIAL_SETTINGS = settings
@@ -138,6 +138,8 @@ class InteractiveResult:
     human_verify_account_id: Optional[int] = None
     matched_via_broadcast: bool = False
     max_seen_msg_id: Optional[int] = field(default=None, kw_only=True)
+    human_verify_ambiguous: bool = field(default=False, kw_only=True)
+    human_verify_candidate_account_ids: list[int] = field(default_factory=list, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -244,8 +246,8 @@ class _SendReplyCandidatePool:
     direct_candidates: list[tuple[Any, str]] = field(default_factory=list)
     mention_candidates: list[tuple[Any, str]] = field(default_factory=list)
     broadcast_candidates: list[tuple[Any, str]] = field(default_factory=list)
-    hv_direct_candidates: list[tuple[Any, Optional[int]]] = field(default_factory=list)
-    hv_broadcast_candidates: list[tuple[Any, Optional[int]]] = field(default_factory=list)
+    hv_direct_candidates: list[tuple[Any, Optional[int], bool, list[int]]] = field(default_factory=list)
+    hv_broadcast_candidates: list[tuple[Any, Optional[int], bool, list[int]]] = field(default_factory=list)
 
     def remove_ids(self, msg_ids: set[int]) -> None:
         if not msg_ids:
@@ -1286,6 +1288,142 @@ class MessageEngine:
         return handles
 
     @staticmethod
+    def _extract_account_usernames(account: Any) -> list[str]:
+        """从 account.custom_vars_json 中提取显式 Telegram 用户名（username / tg_username）。"""
+        raw_vars = getattr(account, "custom_vars_json", None)
+        if not raw_vars:
+            return []
+        custom_vars = raw_vars if isinstance(raw_vars, dict) else parse_json_dict(raw_vars)
+        if not isinstance(custom_vars, dict) or not custom_vars:
+            return []
+        lower_map = {str(k).strip().lower(): v for k, v in custom_vars.items()}
+        usernames: list[str] = []
+        for key in ("username", "tg_username"):
+            val = custom_vars.get(key)
+            if val is None:
+                val = lower_map.get(key)
+            if isinstance(val, str) and val.strip():
+                cleaned = val.strip().lstrip("@").lower()
+                if cleaned and cleaned not in usernames:
+                    usernames.append(cleaned)
+        return usernames
+
+    @staticmethod
+    def _backfill_account_identity(
+        own_account_identities: Optional[dict[int, dict[str, Any]]],
+        account_id: Optional[int],
+        session: TelethonSendSession,
+    ) -> None:
+        """连接后将实采到的 self_user_id / username / 显示名动态回填至共享身份表。"""
+        if own_account_identities is None or account_id is None:
+            return
+        aid = int(account_id)
+        entry = own_account_identities.setdefault(
+            aid,
+            {
+                "name": "",
+                "usernames": set(),
+                "user_id": None,
+                "extra_handles": set(),
+                "display_names": set(),
+            },
+        )
+        if session.self_user_id is not None:
+            entry["user_id"] = int(session.self_user_id)
+        usernames = entry.setdefault("usernames", set())
+        if not isinstance(usernames, set):
+            usernames = set(usernames or ())
+            entry["usernames"] = usernames
+        if session.self_username:
+            usernames.add(session.self_username.strip().lstrip("@").lower())
+        for extra_u in session.self_extra_usernames or ():
+            if isinstance(extra_u, str) and extra_u.strip():
+                usernames.add(extra_u.strip().lstrip("@").lower())
+        display_names = entry.setdefault("display_names", set())
+        if not isinstance(display_names, set):
+            display_names = set(display_names or ())
+            entry["display_names"] = display_names
+        for disp in (session.self_first_name, session.self_full_name):
+            if isinstance(disp, str) and disp.strip():
+                display_names.add(disp.strip())
+
+    @staticmethod
+    def _build_identity_index(
+        *,
+        own_account_names: Optional[dict[int, str]] = None,
+        own_account_identities: Optional[dict[int, dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """构建参与账号多维身份索引并识别同局昵称碰撞集合。"""
+        uid_to_accs: dict[int, set[int]] = {}
+        username_to_accs: dict[str, set[int]] = {}
+        display_name_to_accs: dict[str, set[int]] = {}
+        raw_display_names_by_acc: dict[int, set[str]] = {}
+
+        def _add_display(aid: int, raw_name: Any) -> None:
+            if not isinstance(raw_name, str):
+                return
+            stripped = raw_name.strip()
+            if not stripped:
+                return
+            norm = stripped.lstrip("@").lower()
+            if not norm:
+                return
+            display_name_to_accs.setdefault(norm, set()).add(aid)
+            raw_display_names_by_acc.setdefault(aid, set()).add(stripped)
+
+        def _add_username(aid: int, raw_u: Any) -> None:
+            if not isinstance(raw_u, str):
+                return
+            norm = raw_u.strip().lstrip("@").lower()
+            if norm:
+                username_to_accs.setdefault(norm, set()).add(aid)
+
+        for aid_raw, name in (own_account_names or {}).items():
+            if aid_raw is None:
+                continue
+            _add_display(int(aid_raw), name)
+
+        for aid_raw, info in (own_account_identities or {}).items():
+            if aid_raw is None or not isinstance(info, dict):
+                continue
+            aid = int(aid_raw)
+            uid_val = info.get("user_id")
+            if isinstance(uid_val, int) and not isinstance(uid_val, bool) and uid_val > 0:
+                uid_to_accs.setdefault(uid_val, set()).add(aid)
+            elif isinstance(uid_val, str) and uid_val.strip().isdigit():
+                uid_int = int(uid_val.strip())
+                if uid_int > 0:
+                    uid_to_accs.setdefault(uid_int, set()).add(aid)
+            for u in info.get("usernames") or ():
+                _add_username(aid, u)
+            _add_display(aid, info.get("name"))
+            for dn in info.get("display_names") or ():
+                _add_display(aid, dn)
+            for eh in info.get("extra_handles") or ():
+                if isinstance(eh, str) and eh.strip():
+                    norm_eh = eh.strip().lstrip("@").lower()
+                    if norm_eh and norm_eh not in username_to_accs:
+                        _add_display(aid, eh)
+
+        collided_names: set[str] = {
+            norm for norm, accs in display_name_to_accs.items() if len(accs) >= 2
+        }
+        collided_raw_names: set[str] = {
+            raw
+            for names in raw_display_names_by_acc.values()
+            for raw in names
+            if raw.lstrip("@").lower() in collided_names
+        }
+        return {
+            "uid_to_accs": uid_to_accs,
+            "username_to_accs": username_to_accs,
+            "display_name_to_accs": display_name_to_accs,
+            "raw_display_names_by_acc": raw_display_names_by_acc,
+            "collided_names": collided_names,
+            "collided_raw_names": collided_raw_names,
+        }
+
+    @staticmethod
     def _get_message_text(msg: Any) -> str:
         text = getattr(msg, "raw_text", None)
         if text is None:
@@ -1304,18 +1442,29 @@ class MessageEngine:
         self_first_name: Optional[str] = None,
         account_name: Optional[str] = None,
         self_extra_handles: Optional[Iterable[str]] = None,
+        collided_names: Optional[set[str]] = None,
+        self_usernames: Optional[Iterable[str]] = None,
     ) -> tuple[bool, bool]:
         """
         识别非 Reply 消息中的 @mention / MentionName / TextUrl(tg://user) 归属：
         返回 (is_self_mention, mentions_other_only)。
+        同局碰撞昵称（collided_names）绝不作为本方 @mention 匹配依据，仅保留权威 UID 与唯一 @username。
         """
+        collided = collided_names or set()
         self_handles: set[str] = set()
-        raw_handles: list[Any] = [self_username, account_name, self_first_name]
+        # 权威用户名始终保留
+        for raw_u in [self_username, *(list(self_usernames) if self_usernames is not None else [])]:
+            if isinstance(raw_u, str) and raw_u.strip():
+                self_handles.add(raw_u.strip().lstrip("@").lower())
+        # 显示名/自定义别名：若命中同局碰撞昵称则剔除
+        raw_display_handles: list[Any] = [account_name, self_first_name]
         if self_extra_handles is not None:
-            raw_handles.extend(self_extra_handles)
-        for raw in raw_handles:
+            raw_display_handles.extend(self_extra_handles)
+        for raw in raw_display_handles:
             if isinstance(raw, str) and raw.strip():
-                self_handles.add(raw.strip().lstrip("@").lower())
+                norm = raw.strip().lstrip("@").lower()
+                if norm and norm not in collided:
+                    self_handles.add(norm)
 
         is_self = False
         mentions_other = False
@@ -1433,31 +1582,46 @@ class MessageEngine:
         self_extra_handles: Optional[Iterable[str]] = None,
         own_account_names: Optional[dict[int, str]] = None,
         ownership_token: Optional[str] = None,
-    ) -> tuple[bool, Optional[int]]:
+        own_account_identities: Optional[dict[int, dict[str, Any]]] = None,
+        self_usernames: Optional[Iterable[str]] = None,
+    ) -> tuple[bool, Optional[int], bool, list[int]]:
         """
-        CR-PLAN-01B / CR-CODE-01 统一广播 P1 身份裁决（正式轮询 / 跨分钟观察 / 普通 wait 共享）：
+        CR-PLAN-01B / CR-CODE-01 / CR-01 统一广播 P1 身份裁决（返回 (matched, target_acc_id, ambiguous, candidates)）：
         1. 权威 UID 实体（MessageEntityMentionName / TextUrl tg://user）最高优先，锁定对应文本跨度；
-           任一权威 UID 与当前观察账号 self_user_id 不符（或 self_user_id 未知）一律判外部身份冲突并拒绝归因，
-           绝不被文本昵称覆盖；
-        2. 其余非 UID Mention 实体与全文 @token（跳过 UID 锁定跨度与命令占位符）统一核对本方句柄与参与账号映射；
-           只要存在任何未归属己方/参与账号的外部 @token，即便同时提及观察账号也一律按身份冲突拒绝归因；
-        3. 若全部显式提及均属于己方/参与账号，精准归因唯一命中的参与账号（多参与号同时命中且含本方时归因本方）；
-        4. 纯文本无显式提及广播：先匹配唯一参与账号名称，其次沿用本方姓名 / 归属标识 / 无归属共享广播规则。
+           先匹配本方 self_user_id 与参战账号 uid_to_accs（支持首轮即精准识别队友 UID）；
+           任一未知外部 UID 一律判外部身份冲突拒绝归因，绝不被文本昵称覆盖；
+        2. 显式非 UID Mention 实体与全文 @token（跳过 UID 锁定跨度与命令占位符）按：
+           唯一 @username > 碰撞昵称歧义标记 > 非碰撞显示名 核对；
+           存在任何外部 @token 一律拒绝归因；
+           仅命中碰撞昵称且无权威 UID / 唯一 @username 区分时返回 (True, None, True, sorted_candidates)，
+           严禁回退观察者 self_acc_id；
+        3. 纯文本无显式提及广播：先匹配参战账号显示名（命中 >=2 个账号时判碰撞歧义，严禁回退观察者），
+           命中 1 个精准归因；无任何参战名命中时沿用本方非碰撞名 / 归属标识 / 无归属共享广播规则。
         """
-        self_handles: set[str] = set()
-        raw_self_handles: list[Any] = [self_username, account_name, self_first_name, self_full_name]
+        idx = MessageEngine._build_identity_index(
+            own_account_names=own_account_names,
+            own_account_identities=own_account_identities,
+        )
+        uid_to_accs: dict[int, set[int]] = idx["uid_to_accs"]
+        username_to_accs: dict[str, set[int]] = idx["username_to_accs"]
+        display_name_to_accs: dict[str, set[int]] = idx["display_name_to_accs"]
+        raw_display_names_by_acc: dict[int, set[str]] = idx["raw_display_names_by_acc"]
+        collided_names: set[str] = idx["collided_names"]
+
+        local_self_usernames: set[str] = set()
+        for raw_u in [self_username, *(list(self_usernames) if self_usernames is not None else [])]:
+            if isinstance(raw_u, str) and raw_u.strip():
+                local_self_usernames.add(raw_u.strip().lstrip("@").lower())
+
+        local_self_unique_handles: set[str] = set()
+        raw_self_handles: list[Any] = [account_name, self_first_name, self_full_name]
         if self_extra_handles is not None:
             raw_self_handles.extend(self_extra_handles)
         for raw in raw_self_handles:
             if isinstance(raw, str) and raw.strip():
-                self_handles.add(raw.strip().lstrip("@").lower())
-
-        participant_handle_map: dict[str, set[int]] = {}
-        for aid, name in (own_account_names or {}).items():
-            if isinstance(name, str) and name.strip():
-                norm = name.strip().lstrip("@").lower()
-                if norm:
-                    participant_handle_map.setdefault(norm, set()).add(int(aid))
+                norm = raw.strip().lstrip("@").lower()
+                if norm and norm not in collided_names:
+                    local_self_unique_handles.add(norm)
 
         uid_entity_spans: list[tuple[int, int]] = []
 
@@ -1466,6 +1630,7 @@ class MessageEngine:
 
         self_uid_hit = False
         external_uid_hit = False
+        uid_matched_accs: set[int] = set()
         non_uid_mention_entities: list[Any] = []
         entities = getattr(msg, "entities", None) or []
 
@@ -1480,9 +1645,17 @@ class MessageEngine:
                     py_span = MessageEngine._utf16_span_to_py_span(text, offset, length)
                     if py_span is not None:
                         uid_entity_spans.append(py_span)
-                if self_user_id is not None and int(ent_uid) == int(self_user_id):
+                ent_uid_int = int(ent_uid)
+                matched_this_uid = False
+                if self_user_id is not None and ent_uid_int == int(self_user_id):
                     self_uid_hit = True
-                else:
+                    matched_this_uid = True
+                    if self_acc_id is not None:
+                        uid_matched_accs.add(int(self_acc_id))
+                if ent_uid_int in uid_to_accs:
+                    matched_this_uid = True
+                    uid_matched_accs.update(uid_to_accs[ent_uid_int])
+                if not matched_this_uid:
                     external_uid_hit = True
                 continue
             cls_name = type(ent).__name__
@@ -1490,7 +1663,7 @@ class MessageEngine:
                 non_uid_mention_entities.append(ent)
 
         if external_uid_hit:
-            return False, None
+            return False, None, False, []
 
         explicit_tokens: set[str] = set()
         for ent in non_uid_mention_entities:
@@ -1520,56 +1693,104 @@ class MessageEngine:
             if tok:
                 explicit_tokens.add(tok)
 
-        self_at_hit = False
+        self_username_hit = False
+        self_display_hit = False
         external_at_hit = False
-        matched_acc_ids: set[int] = set()
+        collided_at_hit = False
+        collided_candidates: set[int] = set()
+        username_matched_accs: set[int] = set()
+        display_matched_accs: set[int] = set()
+
         for tok in explicit_tokens:
-            is_self_tok = tok in self_handles
-            p_ids = participant_handle_map.get(tok) or set()
-            if is_self_tok:
-                self_at_hit = True
-                if self_acc_id is not None:
-                    matched_acc_ids.add(int(self_acc_id))
-            if p_ids:
-                matched_acc_ids.update(p_ids)
-            if not is_self_tok and not p_ids:
-                external_at_hit = True
+            u_accs = username_to_accs.get(tok) or set()
+            is_self_u = tok in local_self_usernames
+            if u_accs or is_self_u:
+                if is_self_u:
+                    self_username_hit = True
+                    if self_acc_id is not None:
+                        username_matched_accs.add(int(self_acc_id))
+                if u_accs:
+                    username_matched_accs.update(u_accs)
+                continue
+
+            d_accs = display_name_to_accs.get(tok) or set()
+            if tok in collided_names:
+                collided_at_hit = True
+                collided_candidates.update(d_accs)
+                continue
+
+            is_self_d = tok in local_self_unique_handles
+            if is_self_d or d_accs:
+                if is_self_d:
+                    self_display_hit = True
+                    if self_acc_id is not None:
+                        display_matched_accs.add(int(self_acc_id))
+                if d_accs:
+                    display_matched_accs.update(d_accs)
+                continue
+
+            external_at_hit = True
 
         if external_at_hit:
-            return False, None
+            return False, None, False, []
 
-        if self_uid_hit or self_at_hit or matched_acc_ids:
-            if self_uid_hit and self_acc_id is not None:
-                matched_acc_ids.add(int(self_acc_id))
-            if len(matched_acc_ids) == 1:
-                return True, next(iter(matched_acc_ids))
-            if len(matched_acc_ids) > 1:
-                if self_acc_id is not None and int(self_acc_id) in matched_acc_ids:
-                    return True, int(self_acc_id)
-                return False, None
-            return True, self_acc_id
+        # CR-C01：保留外人冲突排除后，严格按 UID > 唯一 @username > 非碰撞显式名 分层裁决；同级不唯一仅暂停本局
+        if uid_matched_accs:
+            if len(uid_matched_accs) == 1 and not (self_uid_hit and self_acc_id is None):
+                return True, next(iter(uid_matched_accs)), False, []
+            return True, None, True, sorted(uid_matched_accs)
+        if self_uid_hit:
+            return True, self_acc_id, False, []
 
-        # 纯文本无显式提及广播：先判唯一参与账号名称，再回退本方/归属/共享广播规则
-        name_hits = [
-            int(aid)
-            for aid, name in (own_account_names or {}).items()
-            if isinstance(name, str) and name.strip() and name.strip() in text
-        ]
-        if len(name_hits) == 1:
-            return True, name_hits[0]
+        if username_matched_accs:
+            if len(username_matched_accs) == 1 and not (self_username_hit and self_acc_id is None):
+                return True, next(iter(username_matched_accs)), False, []
+            return True, None, True, sorted(username_matched_accs)
+        if self_username_hit:
+            return True, self_acc_id, False, []
 
-        mentions_self_name = (
-            (bool(account_name) and account_name in text)
-            or (bool(self_first_name) and self_first_name in text)
-            or (bool(self_full_name) and self_full_name in text)
+        if display_matched_accs or collided_at_hit:
+            all_display_at_accs = display_matched_accs | collided_candidates
+            if (
+                len(all_display_at_accs) == 1
+                and not collided_at_hit
+                and not (self_display_hit and self_acc_id is None)
+            ):
+                return True, next(iter(all_display_at_accs)), False, []
+            if all_display_at_accs:
+                return True, None, True, sorted(all_display_at_accs)
+            if self_display_hit and not collided_at_hit:
+                return True, self_acc_id, False, []
+            return True, None, True, []
+
+        # 纯文本无显式提及广播：先匹配参战账号显示名（碰撞 >=2 直接判歧义停本局，绝不回退观察者）
+        plain_hits = {
+            aid
+            for aid, names in raw_display_names_by_acc.items()
+            if any(n in text for n in names)
+        }
+        if len(plain_hits) >= 2:
+            return True, None, True, sorted(plain_hits)
+        if len(plain_hits) == 1:
+            return True, next(iter(plain_hits)), False, []
+
+        mentions_self_name = any(
+            isinstance(s, str)
+            and bool(s)
+            and s in text
+            and s.strip().lstrip("@").lower() not in collided_names
+            for s in (account_name, self_first_name, self_full_name)
+        )
+        ownership_is_collided = bool(
+            ownership_token and ownership_token.strip().lstrip("@").lower() in collided_names
         )
         if (
             mentions_self_name
-            or (ownership_token is not None and ownership_token in text)
+            or (ownership_token is not None and not ownership_is_collided and ownership_token in text)
             or ownership_token is None
         ):
-            return True, self_acc_id
-        return False, None
+            return True, self_acc_id, False, []
+        return False, None, False, []
 
     @staticmethod
     async def _await_with_stop(
@@ -1727,6 +1948,7 @@ class MessageEngine:
         own_sent_msg_ids: Optional[set[int]] = None,
         own_sent_msg_accounts: Optional[dict[int, int]] = None,
         own_account_names: Optional[dict[int, str]] = None,
+        own_account_identities: Optional[dict[int, dict[str, Any]]] = None,
         match_contains: Optional[str] = None,
         reply_match_mode: str = "any",
         ownership_match: Optional[str] = None,
@@ -1912,12 +2134,23 @@ class MessageEngine:
                     active_session.resolved_targets[group.id] = (entity, topic_id)
 
             self_user_id = await active_session.ensure_self_user_id(client)
+            self._backfill_account_identity(
+                own_account_identities, getattr(account, "id", None), active_session
+            )
             bot_filter = (
                 pre_resolved_bot_filter
                 if pre_resolved_bot_filter is not None
                 else await self._resolve_bot_filter(client, active_session, bot_identifier)
             )
             account_name = (getattr(account, "name", None) or "").strip()
+            self_usernames: list[str] = list(active_session.self_extra_usernames or ())
+            self_usernames.extend(self._extract_account_usernames(account))
+            identity_index = self._build_identity_index(
+                own_account_names=own_account_names,
+                own_account_identities=own_account_identities,
+            )
+            collided_names: set[str] = identity_index["collided_names"]
+            collided_raw_names: set[str] = identity_index["collided_raw_names"]
             # 组装扩展本方句柄：last_name / 全名（含无空格拼接） / Telegram 附加用户名 / custom_vars 身份字段
             self_extra_handles: list[str] = []
             if active_session.self_last_name:
@@ -1934,6 +2167,9 @@ class MessageEngine:
                 ownership_match.strip()
                 if isinstance(ownership_match, str) and ownership_match.strip()
                 else None
+            )
+            ownership_is_collided = bool(
+                ownership_token and ownership_token.lstrip("@").lower() in collided_names
             )
             match_token = (
                 match_contains.strip()
@@ -2051,7 +2287,7 @@ class MessageEngine:
 
                     if not is_p1_only_window and self._is_direct_reply(msg, sent_msg_id):
                         pool.direct_candidates.append((msg, "direct"))
-                        pool.hv_direct_candidates.append((msg, self_acc_id))
+                        pool.hv_direct_candidates.append((msg, self_acc_id, False, []))
                         continue
 
                     # CR-PLAN-01：识别对本方历史消息（如前置 1 或上一轮占用失败消息）的迟到直回 -> 仅入 P1 并精准归因
@@ -2066,7 +2302,7 @@ class MessageEngine:
                     )
                     if reply_msg_int is not None and reply_msg_int in own_ids_set:
                         hv_owner = own_msg_acc_map.get(reply_msg_int, self_acc_id)
-                        pool.hv_direct_candidates.append((msg, hv_owner))
+                        pool.hv_direct_candidates.append((msg, hv_owner, False, []))
                         seen_msg_texts[msg_id_int] = msg_text
                         _track_pending_recheck(msg_id_int)
                         continue
@@ -2100,12 +2336,21 @@ class MessageEngine:
                         self_first_name=active_session.self_first_name,
                         account_name=account_name,
                         self_extra_handles=self_extra_handles,
+                        collided_names=collided_names,
+                        self_usernames=self_usernames,
+                    )
+                    text_hits_collided = bool(
+                        collided_raw_names and any(cn in msg_text for cn in collided_raw_names)
                     )
 
                     if is_unknown_reply_after_send:
                         has_strong_self_evidence = not mentions_other_only and (
                             is_self_mention
-                            or (ownership_token is not None and ownership_token in msg_text)
+                            or (
+                                ownership_token is not None
+                                and not ownership_is_collided
+                                and ownership_token in msg_text
+                            )
                         )
                         if not has_strong_self_evidence:
                             diag.record(
@@ -2117,21 +2362,27 @@ class MessageEngine:
                                 collect_sample=True,
                             )
                             continue
-                        p1_ok_unk, p1_target_unk = self._resolve_p1_broadcast_target(
-                            msg,
-                            msg_text,
-                            self_acc_id=self_acc_id,
-                            self_user_id=self_user_id,
-                            self_username=active_session.self_username,
-                            self_first_name=active_session.self_first_name,
-                            self_full_name=active_session.self_full_name,
-                            account_name=account_name,
-                            self_extra_handles=self_extra_handles,
-                            own_account_names=own_account_names,
-                            ownership_token=ownership_token,
+                        p1_ok_unk, p1_target_unk, p1_amb_unk, p1_cands_unk = (
+                            self._resolve_p1_broadcast_target(
+                                msg,
+                                msg_text,
+                                self_acc_id=self_acc_id,
+                                self_user_id=self_user_id,
+                                self_username=active_session.self_username,
+                                self_first_name=active_session.self_first_name,
+                                self_full_name=active_session.self_full_name,
+                                account_name=account_name,
+                                self_extra_handles=self_extra_handles,
+                                own_account_names=own_account_names,
+                                ownership_token=ownership_token,
+                                own_account_identities=own_account_identities,
+                                self_usernames=self_usernames,
+                            )
                         )
                         if p1_ok_unk:
-                            pool.hv_broadcast_candidates.append((msg, p1_target_unk))
+                            pool.hv_broadcast_candidates.append(
+                                (msg, p1_target_unk, p1_amb_unk, p1_cands_unk)
+                            )
                         if effective_reply_mode == "direct_only":
                             diag.record(
                                 "ownership_or_mode_filtered",
@@ -2148,22 +2399,28 @@ class MessageEngine:
                             pool.mention_candidates.append((msg, "owned_broadcast"))
                         continue
 
-                    # CR-PLAN-01B / CR-CODE-01：统一广播 P1 身份裁决（权威 UID 优先 + 外部冲突必拒）
-                    p1_ok, p1_target_acc_id = self._resolve_p1_broadcast_target(
-                        msg,
-                        msg_text,
-                        self_acc_id=self_acc_id,
-                        self_user_id=self_user_id,
-                        self_username=active_session.self_username,
-                        self_first_name=active_session.self_first_name,
-                        self_full_name=active_session.self_full_name,
-                        account_name=account_name,
-                        self_extra_handles=self_extra_handles,
-                        own_account_names=own_account_names,
-                        ownership_token=ownership_token,
+                    # CR-PLAN-01B / CR-CODE-01 / CR-01：统一广播 P1 身份裁决（权威 UID > 唯一 @username > 碰撞歧义停本局）
+                    p1_ok, p1_target_acc_id, p1_ambiguous, p1_candidates = (
+                        self._resolve_p1_broadcast_target(
+                            msg,
+                            msg_text,
+                            self_acc_id=self_acc_id,
+                            self_user_id=self_user_id,
+                            self_username=active_session.self_username,
+                            self_first_name=active_session.self_first_name,
+                            self_full_name=active_session.self_full_name,
+                            account_name=account_name,
+                            self_extra_handles=self_extra_handles,
+                            own_account_names=own_account_names,
+                            ownership_token=ownership_token,
+                            own_account_identities=own_account_identities,
+                            self_usernames=self_usernames,
+                        )
                     )
                     if p1_ok:
-                        pool.hv_broadcast_candidates.append((msg, p1_target_acc_id))
+                        pool.hv_broadcast_candidates.append(
+                            (msg, p1_target_acc_id, p1_ambiguous, p1_candidates)
+                        )
 
                     # (scan_floor, min_id] 区间严禁进入业务候选池
                     if is_p1_only_window:
@@ -2195,13 +2452,25 @@ class MessageEngine:
                             continue
                         if is_self_mention:
                             pool.mention_candidates.append((msg, "mention"))
-                        elif ownership_token and ownership_token in msg_text:
+                        elif (
+                            ownership_token
+                            and not ownership_is_collided
+                            and ownership_token in msg_text
+                        ):
                             pool.mention_candidates.append((msg, "owned_broadcast"))
-                        elif match_token and match_token in msg_text and not ownership_token:
+                        elif (
+                            match_token
+                            and match_token in msg_text
+                            and not ownership_token
+                            and not text_hits_collided
+                        ):
                             pool.mention_candidates.append((msg, "matched"))
                         elif (
                             allow_bcast_kws
-                            and (not ownership_token or ownership_token in msg_text)
+                            and (
+                                not ownership_token
+                                or (not ownership_is_collided and ownership_token in msg_text)
+                            )
                             and any(kw in msg_text for kw in allow_bcast_kws)
                         ):
                             pool.broadcast_candidates.append((msg, "broadcast"))
@@ -2216,8 +2485,64 @@ class MessageEngine:
                             )
                         continue
 
-                    # effective_reply_mode == "any"（严格保留旧默认语义）
-                    if ownership_token and not is_self_mention and ownership_token not in msg_text:
+                    # effective_reply_mode == "any"（保留无碰撞旧语义；CR-C03 / CR-C05：区分非碰撞业务归属标记与同局碰撞昵称）
+                    if collided_names:
+                        if ownership_token and not ownership_is_collided:
+                            # CR-C05：非碰撞显式归属标记（如船号等业务标记）严格遵守标记本身，不因 @本号 绕过也不因 @队友 丢弃
+                            if ownership_token in msg_text:
+                                pool.mention_candidates.append((msg, "owned_broadcast"))
+                            else:
+                                diag.record(
+                                    "ownership_or_mode_filtered",
+                                    msg=msg,
+                                    sender_peer=effective_peer,
+                                    sender=effective_sender,
+                                    text_len=len(msg_text),
+                                    collect_sample=True,
+                                )
+                        elif ownership_token:
+                            # ownership_is_collided 为 True：仅权威自 UID / 唯一 @username 可替代碰撞昵称标记
+                            if is_self_mention and not mentions_other_only:
+                                pool.mention_candidates.append((msg, "mention"))
+                            else:
+                                diag.record(
+                                    "ownership_or_mode_filtered",
+                                    msg=msg,
+                                    sender_peer=effective_peer,
+                                    sender=effective_sender,
+                                    text_len=len(msg_text),
+                                    collect_sample=True,
+                                )
+                        elif is_self_mention and not mentions_other_only:
+                            pool.mention_candidates.append((msg, "mention"))
+                        elif mentions_other_only or text_hits_collided:
+                            if (
+                                not mentions_other_only
+                                and allow_bcast_kws
+                                and any(kw in msg_text for kw in allow_bcast_kws)
+                            ):
+                                pool.broadcast_candidates.append((msg, "broadcast"))
+                            else:
+                                diag.record(
+                                    "ownership_or_mode_filtered",
+                                    msg=msg,
+                                    sender_peer=effective_peer,
+                                    sender=effective_sender,
+                                    text_len=len(msg_text),
+                                    collect_sample=True,
+                                )
+                        else:
+                            if allow_bcast_kws and any(kw in msg_text for kw in allow_bcast_kws):
+                                pool.broadcast_candidates.append((msg, "broadcast"))
+                            else:
+                                pool.mention_candidates.append((msg, "fallback"))
+                        continue
+
+                    if (
+                        ownership_token
+                        and not is_self_mention
+                        and (ownership_is_collided or ownership_token not in msg_text)
+                    ):
                         diag.record(
                             "ownership_or_mode_filtered",
                             msg=msg,
@@ -2233,7 +2558,7 @@ class MessageEngine:
             def _check_p1_pool(pool: _SendReplyCandidatePool) -> Optional[InteractiveResult]:
                 if not human_verify_keywords:
                     return None
-                for msg, hv_target_acc_id in (
+                for msg, hv_target_acc_id, hv_ambiguous, hv_candidates in (
                     pool.hv_direct_candidates + pool.hv_broadcast_candidates
                 ):
                     msg_id = getattr(msg, "id", None)
@@ -2256,8 +2581,20 @@ class MessageEngine:
                             matched_keywords=hv_eval["matched_keywords"],
                             error=f"命中反挂机验证关键词: {', '.join(hv_eval['matched_keywords'])}",
                             execution_time_ms=(time_module.time() - start) * 1000,
-                            human_verify_account_id=hv_target_acc_id or self_acc_id,
+                            human_verify_account_id=(
+                                None
+                                if hv_ambiguous
+                                else (
+                                    hv_target_acc_id
+                                    if hv_target_acc_id is not None
+                                    else self_acc_id
+                                )
+                            ),
                             max_seen_msg_id=max_seen_msg_id,
+                            human_verify_ambiguous=hv_ambiguous,
+                            human_verify_candidate_account_ids=(
+                                list(hv_candidates) if hv_ambiguous else []
+                            ),
                         )
                 return None
 
@@ -2501,10 +2838,10 @@ class MessageEngine:
                     seen_msg_texts[msg_id] = text
 
                     # P2 次数已满判定（次于 P1 反挂机，高于 retry/failure/extract/success；先关键词零子进程开销，再子进程防 ReDoS 正则）
-                    # CR-C01：在 direct_or_mention / direct_only 模式下，严禁无归属的放行广播（cand_kind="broadcast" 等）触发次数已满冷却
+                    # CR-C01 / CR-C03：在 direct_or_mention / direct_only 或同局存在昵称碰撞时，严禁无归属放行广播/fallback 触发次数已满冷却
                     quota_owned = (
                         True
-                        if effective_reply_mode == "any"
+                        if (effective_reply_mode == "any" and not collided_names)
                         else (cand_kind in ("direct", "mention", "owned_broadcast"))
                     )
                     if quota_owned:
@@ -2744,6 +3081,7 @@ class MessageEngine:
         own_sent_msg_ids: Optional[set[int]] = None,
         own_sent_msg_accounts: Optional[dict[int, int]] = None,
         own_account_names: Optional[dict[int, str]] = None,
+        own_account_identities: Optional[dict[int, dict[str, Any]]] = None,
         stop_event: Optional[asyncio.Event] = None,
         absolute_deadline: Optional[float] = None,
         clock: Optional[Callable[[], float]] = None,
@@ -2917,6 +3255,9 @@ class MessageEngine:
                 return _make_aborted_res()
             if timed_out_io:
                 return _make_completed_res()
+            self._backfill_account_identity(
+                own_account_identities, self_acc_id, active_session
+            )
             aborted_io, timed_out_io, bot_filter = await self._await_with_stop(
                 self._resolve_bot_filter(client, active_session, bot_identifier),
                 stop_event=stop_event,
@@ -2927,6 +3268,8 @@ class MessageEngine:
                 return _make_aborted_res()
             if timed_out_io:
                 return _make_completed_res()
+            self_usernames: list[str] = list(active_session.self_extra_usernames or ())
+            self_usernames.extend(self._extract_account_usernames(account))
             self_extra_handles: list[str] = []
             if active_session.self_last_name:
                 self_extra_handles.append(active_session.self_last_name)
@@ -3006,6 +3349,8 @@ class MessageEngine:
                         else None
                     )
                     hv_target_acc_id: Optional[int] = None
+                    hv_ambiguous = False
+                    hv_candidates: list[int] = []
                     if reply_msg_int is not None and reply_msg_int in own_ids:
                         hv_target_acc_id = own_msg_acc_map.get(reply_msg_int, self_acc_id)
                     elif reply_msg_int is not None and (
@@ -3014,22 +3359,28 @@ class MessageEngine:
                         # 回复他人非本方消息：严格排除
                         continue
                     else:
-                        p1_ok, p1_target = self._resolve_p1_broadcast_target(
-                            msg,
-                            text,
-                            self_acc_id=self_acc_id,
-                            self_user_id=self_user_id,
-                            self_username=active_session.self_username,
-                            self_first_name=active_session.self_first_name,
-                            self_full_name=active_session.self_full_name,
-                            account_name=account_name,
-                            self_extra_handles=self_extra_handles,
-                            own_account_names=own_account_names,
-                            ownership_token=None,
+                        p1_ok, p1_target, p1_ambiguous, p1_cands = (
+                            self._resolve_p1_broadcast_target(
+                                msg,
+                                text,
+                                self_acc_id=self_acc_id,
+                                self_user_id=self_user_id,
+                                self_username=active_session.self_username,
+                                self_first_name=active_session.self_first_name,
+                                self_full_name=active_session.self_full_name,
+                                account_name=account_name,
+                                self_extra_handles=self_extra_handles,
+                                own_account_names=own_account_names,
+                                ownership_token=None,
+                                own_account_identities=own_account_identities,
+                                self_usernames=self_usernames,
+                            )
                         )
                         if not p1_ok:
                             continue
                         hv_target_acc_id = p1_target
+                        hv_ambiguous = p1_ambiguous
+                        hv_candidates = p1_cands
 
                     hv_eval = evaluate_reply_text(text, human_verify_keywords=hv_kws)
                     if hv_eval["matched_status"] == "human_verify":
@@ -3042,8 +3393,20 @@ class MessageEngine:
                             matched_keywords=hv_eval["matched_keywords"],
                             error=f"等待期间命中反挂机验证关键词: {', '.join(hv_eval['matched_keywords'])}",
                             execution_time_ms=(time_module.time() - start) * 1000,
-                            human_verify_account_id=hv_target_acc_id or self_acc_id,
+                            human_verify_account_id=(
+                                None
+                                if hv_ambiguous
+                                else (
+                                    hv_target_acc_id
+                                    if hv_target_acc_id is not None
+                                    else self_acc_id
+                                )
+                            ),
                             max_seen_msg_id=max(max_seen, mid),
+                            human_verify_ambiguous=hv_ambiguous,
+                            human_verify_candidate_account_ids=(
+                                list(hv_candidates) if hv_ambiguous else []
+                            ),
                         )
                 return None
 
@@ -3223,6 +3586,7 @@ class MessageEngine:
         own_sent_msg_ids: Optional[set[int]] = None,
         own_sent_msg_accounts: Optional[dict[int, int]] = None,
         own_account_names: Optional[dict[int, str]] = None,
+        own_account_identities: Optional[dict[int, dict[str, Any]]] = None,
         ignore_replies_to_others: bool = False,
         ownership_match: Optional[str] = None,
         early_exit_require_ownership: bool = False,
@@ -3277,6 +3641,9 @@ class MessageEngine:
                     active_session.resolved_targets[group.id] = (entity, topic_id)
 
             self_user_id = await active_session.ensure_self_user_id(client)
+            self._backfill_account_identity(
+                own_account_identities, getattr(account, "id", None), active_session
+            )
             bot_filter = await self._resolve_bot_filter(client, active_session, bot_identifier)
 
             if after_message_id is not None and int(after_message_id) > 0:
@@ -3302,6 +3669,17 @@ class MessageEngine:
             has_success_matcher = bool(keywords or extract_vars or match_token)
             account_name = (getattr(account, "name", None) or "").strip()
             observer_acc_id = getattr(account, "id", None)
+            self_usernames: list[str] = list(active_session.self_extra_usernames or ())
+            self_usernames.extend(self._extract_account_usernames(account))
+            wait_identity_index = self._build_identity_index(
+                own_account_names=own_account_names,
+                own_account_identities=own_account_identities,
+            )
+            wait_collided_names: set[str] = wait_identity_index["collided_names"]
+            wait_collided_raw_names: set[str] = wait_identity_index["collided_raw_names"]
+            wait_ownership_is_collided = bool(
+                ownership_token and ownership_token.lstrip("@").lower() in wait_collided_names
+            )
             self_extra_handles: list[str] = []
             if active_session.self_last_name:
                 self_extra_handles.append(active_session.self_last_name)
@@ -3396,12 +3774,46 @@ class MessageEngine:
                     elif reply_msg_int is not None and (topic_id is None or reply_msg_int != int(topic_id)):
                         ownership = "reply_to_other"
                     else:
-                        if ownership_token:
+                        if ownership_token and not wait_ownership_is_collided:
+                            # CR-C05：非碰撞显式归属标记（如船号「青舟号」等业务标记）严格遵守原始标记契约，
+                            # 绝不因提及观察者绕过标记校验，也不因点名队友而误丢弃带正确标记的广播
                             ownership = (
                                 "owned_broadcast"
-                                if ownership_token in text
+                                if (ownership_token in text)
                                 else "unowned_broadcast"
                             )
+                        elif wait_collided_names:
+                            is_wait_self_mention, wait_mentions_other_only = (
+                                self._classify_sender_mention(
+                                    msg,
+                                    text,
+                                    self_user_id=self_user_id,
+                                    self_username=active_session.self_username,
+                                    self_first_name=active_session.self_first_name,
+                                    account_name=account_name,
+                                    self_extra_handles=self_extra_handles,
+                                    collided_names=wait_collided_names,
+                                    self_usernames=self_usernames,
+                                )
+                            )
+                            wait_text_hits_collided = bool(
+                                wait_collided_raw_names
+                                and any(cn in text for cn in wait_collided_raw_names)
+                            )
+                            if ownership_token:
+                                # wait_ownership_is_collided 为 True：仅权威自 UID / 唯一 @username 可替代碰撞昵称标记
+                                ownership = (
+                                    "owned_broadcast"
+                                    if (is_wait_self_mention and not wait_mentions_other_only)
+                                    else "unowned_broadcast"
+                                )
+                            elif is_wait_self_mention and not wait_mentions_other_only:
+                                ownership = "owned_broadcast"
+                            elif wait_mentions_other_only or wait_text_hits_collided:
+                                # CR-C03：同局昵称碰撞时无权威归属的碰撞/点名文本禁止按 shared_broadcast 放行
+                                ownership = "unowned_broadcast"
+                            else:
+                                ownership = "shared_broadcast"
                         else:
                             ownership = "shared_broadcast"
 
@@ -3416,6 +3828,8 @@ class MessageEngine:
                         )
                         continue
 
+                    hv_ambiguous = False
+                    hv_candidates: list[int] = []
                     if ownership == "direct_own_reply":
                         hv_target_acc_id: Optional[int] = own_msg_acc_map.get(
                             reply_msg_int, observer_acc_id
@@ -3425,22 +3839,28 @@ class MessageEngine:
                         hv_target_acc_id = observer_acc_id
                         check_hv = not ignore_replies_to_others
                     else:
-                        # CR-CODE-01：普通 wait 广播统一复用 _resolve_p1_broadcast_target，杜绝外部 @X 归因 shared_broadcast 误停观察账号
-                        p1_ok, p1_target = self._resolve_p1_broadcast_target(
-                            msg,
-                            text,
-                            self_acc_id=observer_acc_id,
-                            self_user_id=self_user_id,
-                            self_username=active_session.self_username,
-                            self_first_name=active_session.self_first_name,
-                            self_full_name=active_session.self_full_name,
-                            account_name=account_name,
-                            self_extra_handles=self_extra_handles,
-                            own_account_names=own_account_names,
-                            ownership_token=ownership_token,
+                        # CR-CODE-01 / CR-01：普通 wait 广播统一复用 _resolve_p1_broadcast_target，杜绝外部 @X 与碰撞昵称误停观察账号
+                        p1_ok, p1_target, p1_ambiguous, p1_cands = (
+                            self._resolve_p1_broadcast_target(
+                                msg,
+                                text,
+                                self_acc_id=observer_acc_id,
+                                self_user_id=self_user_id,
+                                self_username=active_session.self_username,
+                                self_first_name=active_session.self_first_name,
+                                self_full_name=active_session.self_full_name,
+                                account_name=account_name,
+                                self_extra_handles=self_extra_handles,
+                                own_account_names=own_account_names,
+                                ownership_token=ownership_token,
+                                own_account_identities=own_account_identities,
+                                self_usernames=self_usernames,
+                            )
                         )
                         check_hv = p1_ok
                         hv_target_acc_id = p1_target
+                        hv_ambiguous = p1_ambiguous
+                        hv_candidates = p1_cands
 
                     prepared.append(
                         {
@@ -3451,6 +3871,8 @@ class MessageEngine:
                             "msg_date": self._extract_message_date(msg),
                             "ownership": ownership,
                             "hv_target_acc_id": hv_target_acc_id,
+                            "hv_ambiguous": hv_ambiguous,
+                            "hv_candidates": hv_candidates,
                             "check_hv": check_hv,
                             "effective_peer": effective_peer,
                             "effective_sender": effective_sender,
@@ -3470,6 +3892,7 @@ class MessageEngine:
                         human_verify_keywords=human_verify_keywords,
                     )
                     if hv_eval["matched_status"] == "human_verify":
+                        is_amb = bool(item.get("hv_ambiguous"))
                         return InteractiveResult(
                             success=False,
                             status="human_verify",
@@ -3479,7 +3902,11 @@ class MessageEngine:
                             matched_keywords=hv_eval["matched_keywords"],
                             error=f"等待观察期间命中反挂机验证关键词: {', '.join(hv_eval['matched_keywords'])}",
                             execution_time_ms=(time_module.time() - start) * 1000,
-                            human_verify_account_id=item["hv_target_acc_id"],
+                            human_verify_account_id=None if is_amb else item["hv_target_acc_id"],
+                            human_verify_ambiguous=is_amb,
+                            human_verify_candidate_account_ids=(
+                                list(item.get("hv_candidates") or []) if is_amb else []
+                            ),
                         )
                 return None
 

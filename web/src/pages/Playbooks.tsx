@@ -215,6 +215,7 @@ const stepTypeLabel: Record<string, string> = {
   send_command: "发送命令",
   wait: "等待",
   map_var: "变量映射",
+  assign_targets: "动态分兵",
   loop: "循环",
 };
 
@@ -4352,13 +4353,19 @@ export function Playbooks() {
                       </Space>
                       {s.rendered_command && (
                         <div style={{ marginTop: 4 }}>
-                          {s.step_type === "map_var" ? "映射结果：" : "发送命令："}
+                          {s.step_type === "map_var"
+                            ? "映射结果："
+                            : s.step_type === "assign_targets"
+                            ? "分兵摘要："
+                            : "发送命令："}
                           <code>{s.rendered_command}</code>
                         </div>
                       )}
                       {s.bot_reply_text && (
                         <div style={{ marginTop: 4, color: "#333", whiteSpace: "pre-wrap" }}>
-                          {s.step_type === "map_var" ? "源文本：" : "Bot 回复："}
+                          {s.step_type === "map_var" || s.step_type === "assign_targets"
+                            ? "源文本："
+                            : "Bot 回复："}
                           {s.bot_reply_text}
                         </div>
                       )}

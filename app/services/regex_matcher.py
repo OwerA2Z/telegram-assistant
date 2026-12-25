@@ -491,6 +491,121 @@ async def match_regex_in_subprocess(
             pass
 
 
+def _finditer_named_groups_subprocess_worker(
+    payload: dict[str, Any], result_queue: Any
+) -> None:
+    try:
+        pattern = payload["pattern"]
+        required_groups = tuple(payload.get("required_groups") or ())
+        max_matches = int(payload.get("max_matches", 200))
+        validate_regex_pattern(
+            pattern, allow_unsafe_nested=payload.get("allow_unsafe_nested", False)
+        )
+        compiled = re.compile(pattern)
+        missing_groups = [g for g in required_groups if g not in compiled.groupindex]
+        if missing_groups:
+            result_queue.put(
+                {
+                    "ok": False,
+                    "error": f"正则缺少必需命名捕获组: {', '.join(missing_groups)}",
+                }
+            )
+            return
+        items: list[dict[str, str]] = []
+        for match in compiled.finditer(payload["text"]):
+            row = {g: (match.group(g) or "").strip() for g in required_groups}
+            items.append(row)
+            if len(items) >= max_matches:
+                break
+        result_queue.put({"ok": True, "items": items})
+    except Exception as exc:
+        result_queue.put({"ok": False, "error": str(exc)})
+
+
+async def finditer_named_groups_in_subprocess(
+    text: str,
+    pattern: str,
+    *,
+    required_groups: tuple[str, ...] = ("target", "attr"),
+    timeout_seconds: Optional[float] = None,
+    allow_unsafe_nested: bool = False,
+    max_matches: int = 200,
+) -> tuple[bool, list[dict[str, str]], Optional[str]]:
+    """
+    运行期有界防 ReDoS 执行命名捕获组全局提取（如 assign_targets）：
+    - 先静态校验语法、嵌套量词及必需命名捕获组；
+    - 再于独立可强杀 spawn 子进程执行 re.finditer，超时强杀保护主事件循环。
+    """
+    from loguru import logger
+
+    if not pattern or not str(pattern).strip():
+        return False, [], "正则表达式不能为空"
+    pat_str = str(pattern)
+    try:
+        validate_regex_pattern(pat_str, allow_unsafe_nested=allow_unsafe_nested)
+        compiled = re.compile(pat_str)
+    except (RegexValidationError, re.error) as exc:
+        return False, [], f"正则表达式无效: {exc}"
+
+    missing_groups = [g for g in required_groups if g not in compiled.groupindex]
+    if missing_groups:
+        return False, [], f"正则缺少必需命名捕获组: {', '.join(missing_groups)}"
+
+    timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else get_settings().REGEX_TEST_TIMEOUT_SECONDS
+    )
+
+    ctx = multiprocessing.get_context("spawn")
+    queue = ctx.Queue(maxsize=1)
+    payload = {
+        "text": (text or "")[:MAX_SAMPLE_TEXT_LENGTH],
+        "pattern": pat_str,
+        "required_groups": list(required_groups),
+        "allow_unsafe_nested": allow_unsafe_nested,
+        "max_matches": max(1, min(int(max_matches), 500)),
+    }
+    proc = ctx.Process(
+        target=_finditer_named_groups_subprocess_worker,
+        args=(payload, queue),
+        daemon=True,
+    )
+    proc.start()
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(timeout, 0.05)
+
+    try:
+        while proc.is_alive():
+            if loop.time() >= deadline:
+                proc.terminate()
+                await asyncio.to_thread(proc.join, 0.5)
+                if proc.is_alive():
+                    proc.kill()
+                    await asyncio.to_thread(proc.join, 0.5)
+                err_msg = f"目标提取正则子进程匹配超时（>{timeout}s），已强杀保护主事件循环"
+                logger.warning(err_msg)
+                return False, [], err_msg
+            await asyncio.sleep(0.02)
+
+        await asyncio.to_thread(proc.join, 0.2)
+        if not queue.empty():
+            msg = queue.get_nowait()
+            if msg.get("ok"):
+                return True, list(msg.get("items") or []), None
+            return False, [], str(msg.get("error") or "目标提取正则执行失败")
+        return False, [], "目标提取正则子进程异常退出"
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            await asyncio.to_thread(proc.join, 0.2)
+        try:
+            queue.close()
+        except Exception:
+            pass
+
+
 def _subprocess_worker(payload: dict[str, Any], result_queue: Any) -> None:
     try:
         res = evaluate_reply_text(

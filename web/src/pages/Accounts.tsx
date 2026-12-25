@@ -37,10 +37,47 @@ import {
 
 type CustomVarRow = { key: string; value: string };
 
+const ELEMENT_OPTIONS = ["金", "木", "水", "火", "土"] as const;
+const ELEMENT_OPTION_SET = new Set<string>(ELEMENT_OPTIONS);
+const ELEMENT_TAG_COLORS: Record<string, string> = {
+  金: "gold",
+  木: "green",
+  水: "blue",
+  火: "volcano",
+  土: "orange",
+};
+
+function parseElementsValue(raw?: string): {
+  known: string[];
+  unknown: string[];
+  all: string[];
+} {
+  if (!raw || !raw.trim()) {
+    return { known: [], unknown: [], all: [] };
+  }
+  const seen = new Set<string>();
+  const known: string[] = [];
+  const unknown: string[] = [];
+  const all: string[] = [];
+  for (const part of raw.split(/[,，、/\s;；|]+/)) {
+    const cleaned = part.trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    all.push(cleaned);
+    if (ELEMENT_OPTION_SET.has(cleaned)) {
+      known.push(cleaned);
+    } else {
+      unknown.push(cleaned);
+    }
+  }
+  return { known, unknown, all };
+}
+
 type AccountFormValues = {
   name: string;
   phone: string;
   tags?: string[];
+  elements?: string[];
   custom_vars_list?: CustomVarRow[];
   is_active?: boolean;
 };
@@ -48,6 +85,7 @@ type AccountFormValues = {
 export function Accounts() {
   const [open, setOpen] = useState(false);
   const [editAccount, setEditAccount] = useState<Account | null>(null);
+  const [preservedUnknownElements, setPreservedUnknownElements] = useState<string[]>([]);
   const [codeModal, setCodeModal] = useState<{ id: number; phone?: string } | null>(null);
   const [form] = Form.useForm<AccountFormValues>();
   const [codeForm] = Form.useForm();
@@ -56,7 +94,7 @@ export function Accounts() {
   const { data, isLoading } = useQuery({
     queryKey: ["accounts"],
     queryFn: () => fetchAccounts(0, 100),
-    refetchInterval: 5000,
+    refetchInterval: open || Boolean(codeModal) ? false : 5000,
   });
 
   const createMut = useMutation({
@@ -65,6 +103,7 @@ export function Accounts() {
       message.success("账号创建成功");
       qc.invalidateQueries({ queryKey: ["accounts"] });
       setOpen(false);
+      setPreservedUnknownElements([]);
       form.resetFields();
     },
     onError: (err: Error) => message.error(err.message || "创建账号失败"),
@@ -78,6 +117,7 @@ export function Accounts() {
       qc.invalidateQueries({ queryKey: ["accounts"] });
       setOpen(false);
       setEditAccount(null);
+      setPreservedUnknownElements([]);
       form.resetFields();
     },
     onError: (err: Error) => message.error(err.message || "更新账号失败"),
@@ -140,6 +180,17 @@ export function Accounts() {
         customVars[k] = String(row?.value ?? "");
       }
     }
+    const selectedKnown = ELEMENT_OPTIONS.filter((el) =>
+      (vals.elements ?? []).includes(el)
+    );
+    const mergedElements = Array.from(
+      new Set<string>([...selectedKnown, ...preservedUnknownElements])
+    );
+    if (mergedElements.length > 0) {
+      customVars.elements = mergedElements.join(",");
+    } else if (!Object.prototype.hasOwnProperty.call(customVars, "elements")) {
+      delete customVars.elements;
+    }
     const payload: Record<string, unknown> = {
       name: vals.name ?? "",
       phone: vals.phone,
@@ -156,20 +207,24 @@ export function Accounts() {
 
   const openCreateModal = () => {
     setEditAccount(null);
+    setPreservedUnknownElements([]);
     form.resetFields();
-    form.setFieldsValue({ tags: [], custom_vars_list: [], is_active: true });
+    form.setFieldsValue({ tags: [], elements: [], custom_vars_list: [], is_active: true });
     setOpen(true);
   };
 
   const openEditModal = (record: Account) => {
     setEditAccount(record);
-    const varsList: CustomVarRow[] = Object.entries(record.custom_vars ?? {}).map(
-      ([key, value]) => ({ key, value: String(value) })
-    );
+    const parsedElements = parseElementsValue(record.custom_vars?.elements);
+    setPreservedUnknownElements(parsedElements.unknown);
+    const varsList: CustomVarRow[] = Object.entries(record.custom_vars ?? {})
+      .filter(([key]) => key.trim() !== "elements")
+      .map(([key, value]) => ({ key, value: String(value) }));
     form.setFieldsValue({
       name: record.name,
       phone: record.phone ?? "",
       tags: record.tags ?? [],
+      elements: parsedElements.known,
       custom_vars_list: varsList,
       is_active: record.is_active,
     });
@@ -202,6 +257,25 @@ export function Accounts() {
         ) : (
           <span style={{ color: "#999" }}>-</span>
         ),
+    },
+    {
+      title: "五行属性",
+      dataIndex: "custom_vars",
+      key: "elements",
+      width: 140,
+      render: (vars?: Record<string, string>) => {
+        const parsed = parseElementsValue(vars?.elements);
+        if (!parsed.all.length) return <span style={{ color: "#999" }}>-</span>;
+        return (
+          <Space size={[4, 4]} wrap>
+            {parsed.all.map((el) => (
+              <Tag color={ELEMENT_TAG_COLORS[el] ?? "default"} key={el}>
+                {el}
+              </Tag>
+            ))}
+          </Space>
+        );
+      },
     },
     {
       title: "账号变量",
@@ -344,16 +418,21 @@ export function Accounts() {
         dataSource={accounts}
         loading={isLoading}
         pagination={false}
-        scroll={{ x: 1320 }}
+        scroll={{ x: 1460 }}
       />
 
       <Modal
         title={editAccount ? "编辑发送账号" : "添加发送账号"}
         open={open}
         width={620}
+        maskClosable={!(createMut.isPending || updateMut.isPending)}
+        closable={!(createMut.isPending || updateMut.isPending)}
+        cancelButtonProps={{ disabled: createMut.isPending || updateMut.isPending }}
         onCancel={() => {
+          if (createMut.isPending || updateMut.isPending) return;
           setOpen(false);
           setEditAccount(null);
+          setPreservedUnknownElements([]);
         }}
         onOk={() => form.submit()}
         confirmLoading={createMut.isPending || updateMut.isPending}
@@ -376,6 +455,38 @@ export function Accounts() {
           >
             <Select mode="tags" placeholder="例如：大号、挂机号、元婴小号" />
           </Form.Item>
+
+          <Form.Item
+            name="elements"
+            label="五行属性（写入 custom_vars.elements）"
+            extra="支持单选或多选（如 金 / 金,火），供支持动态属性匹配的协同剧本使用；未配置留空即可。"
+          >
+            <Select
+              mode="multiple"
+              allowClear
+              placeholder="请选择五行属性（可多选）"
+              options={ELEMENT_OPTIONS.map((el) => ({ label: el, value: el }))}
+            />
+          </Form.Item>
+          {preservedUnknownElements.length > 0 && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={`保留原有非标准属性值：${preservedUnknownElements.join("、")}`}
+              description="仅修改其他字段保存时将自动无损保留；如需移除请点击右侧清除按钮。"
+              action={
+                <Button
+                  size="small"
+                  type="link"
+                  danger
+                  onClick={() => setPreservedUnknownElements([])}
+                >
+                  清除保留值
+                </Button>
+              }
+            />
+          )}
 
           <Form.List name="custom_vars_list">
             {(fields, { add, remove }) => (

@@ -56,6 +56,7 @@ const STEP_TYPE_COLOR: Record<string, string> = {
   send_command: "blue",
   wait: "cyan",
   map_var: "purple",
+  assign_targets: "magenta",
   loop: "geekblue",
 };
 
@@ -63,6 +64,7 @@ const STEP_TYPE_LABEL: Record<string, string> = {
   send_command: "发送指令",
   wait: "等待触发",
   map_var: "变量映射",
+  assign_targets: "动态分兵",
   loop: "步骤循环",
 };
 
@@ -572,6 +574,16 @@ export function PlaybookStepEditor({
         step.rules?.length ?? 0
       } 条规则）`;
     }
+    if (step.type === "assign_targets") {
+      const target = step.target_group
+        ? `名单:${step.target_group}`
+        : step.target_scope === "all_roles"
+        ? "全员(all_roles)"
+        : step.target_roles?.length
+        ? step.target_roles.join("+")
+        : step.target_role || "-";
+      return `${target} ← ${step.source_var || "?"} ⇒ assign.${step.output_var || "?"}`;
+    }
     return `最多 ${step.max_iterations ?? 1} 轮（${step.steps?.length ?? 0} 个子步骤）`;
   };
 
@@ -655,6 +667,9 @@ export function PlaybookStepEditor({
             { label: "发送指令", value: "send_command" },
             { label: "等待触发", value: "wait" },
             { label: "变量映射", value: "map_var" },
+            ...(step.type === "assign_targets"
+              ? [{ label: "动态分兵", value: "assign_targets", disabled: true }]
+              : []),
             ...(!isCleanup && depth < 3 ? [{ label: "步骤循环", value: "loop" }] : []),
           ]}
           onChange={(newType) => {
@@ -781,6 +796,8 @@ export function PlaybookStepEditor({
                   ? "#ff4d4f"
                   : step.type === "loop"
                   ? "#2f54eb"
+                  : step.type === "assign_targets"
+                  ? "#eb2f96"
                   : step.type === "map_var"
                   ? "#722ed1"
                   : step.type === "wait"
@@ -2239,6 +2256,27 @@ export function PlaybookStepEditor({
                     </Space>
                   ))}
                 </div>
+              </Space>
+            )}
+
+            {/* ==================== assign_targets ==================== */}
+            {step.type === "assign_targets" && (
+              <Space direction="vertical" style={{ width: "100%" }} size="small">
+                <Alert
+                  type="info"
+                  showIcon
+                  message="动态分兵步骤（assign_targets）为高级数据驱动配置，建议使用高级 JSON 模式编辑以保障字段 100% 无损。"
+                />
+                <Space wrap size={[8, 4]}>
+                  <Tag color="magenta">源变量：{step.source_var || "-"}</Tag>
+                  <Tag>属性键：{step.account_attr_key || "-"}</Tag>
+                  <Tag color="blue">输出槽位：assign.{step.output_var || "-"}</Tag>
+                  <Tag>溢出策略：{step.overflow_policy || "weakest_first"}</Tag>
+                  <Tag>未配置策略：{step.unconfigured_policy || "fallback_neutral"}</Tag>
+                  <Tag>
+                    匹配规则数：{Object.keys(step.counter_map ?? {}).length}
+                  </Tag>
+                </Space>
               </Space>
             )}
 

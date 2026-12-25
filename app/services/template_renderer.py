@@ -72,6 +72,14 @@ def _lookup_path(mapping: dict[str, Any], path: str) -> Any:
     return current
 
 
+class _AssignValue(dict):
+    """支持 {{assign.slot}} 渲染为 target 字符串，同时支持 {{assign.slot.attr}} 等子字段。"""
+
+    def __str__(self) -> str:
+        val = self.get("target")
+        return "" if val is None else str(val)
+
+
 def render_template(
     template: str,
     *,
@@ -79,15 +87,24 @@ def render_template(
     account: Any = None,
     vars_map: Optional[dict[str, Any]] = None,
     normalize_dot_prefix: bool = False,
+    assignments: Optional[dict[str, Any]] = None,
 ) -> str:
-    """渲染 {{ctx.*}} / {{account.*}} / {{vars.*}} 模板并按开关处理中文句号前缀。"""
+    """渲染 {{ctx.*}} / {{account.*}} / {{vars.*}} / {{assign.*}} 模板并按开关处理中文句号前缀。"""
     if template is None:
         raise TemplateRenderError("模板内容不能为空")
+
+    assign_ns: dict[str, Any] = {}
+    for slot, slot_val in (assignments or {}).items():
+        if isinstance(slot_val, dict):
+            assign_ns[str(slot)] = _AssignValue(slot_val)
+        else:
+            assign_ns[str(slot)] = slot_val
 
     namespaces: dict[str, dict[str, Any]] = {
         "ctx": dict(ctx or {}),
         "account": build_account_template_context(account),
         "vars": dict(vars_map or {}),
+        "assign": assign_ns,
     }
 
     missing_keys: list[str] = []
@@ -103,7 +120,7 @@ def render_template(
         except KeyError:
             missing_keys.append(f"{ns}.{key}")
             return match.group(0)
-        if value is None:
+        if value is None or (isinstance(value, _AssignValue) and value.get("target") is None):
             missing_keys.append(f"{ns}.{key}")
             return match.group(0)
         return str(value)

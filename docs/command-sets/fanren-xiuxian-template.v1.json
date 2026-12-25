@@ -649,13 +649,22 @@
     },
     {
       "code": "dungeon_yuejing_night",
-      "name": "越京夜行·黑煞教（无房间号直接召集示例）",
-      "description": "无房间号类新副本模板：主号 .夜探越京 确认召集成功 -> 队员 .同往（满3人起开，5人秒开） -> 主号 .入城 -> 失败自动 .散越京。",
+      "name": "越京夜行·黑煞教（3-5人动态五行分兵）",
+      "description": "3-5人越京夜行全流程协同剧本：主号 .夜探越京 召集 -> 队员 .同往（满5人进入25秒确认倒计时，3-4人主号 .入城；入城前失败自动 .散越京）-> 三轮查访（默认 集市 -> 小王爷府 -> 秦府，支持 vars.visit_round_1/2/3 自由配置）-> 动态解析四血侍五行并按相克关系逐账号下发 .迎战 <血侍名> -> 黑煞教主5回合按6条征兆自动应对（.破幕/.闪身/.强攻，未知征兆默认 .破幕，全程禁用祭符道具）-> 战果结算。5人完整一局约51条消息，建议在后台「系统设置 → 发送限流」适当调高单群与全局限流（如 >=55 或 0 不限）。",
       "trigger_type": "manual",
+      "quota_period": "weekly",
+      "quota_max_runs": 2,
+      "quota_reset_time": "00:00",
+      "quota_week_start_day": 1,
       "is_active": true,
       "exclusive_lock": true,
-      "max_lock_ttl_seconds": 600,
-      "vars": {},
+      "max_lock_ttl_seconds": 900,
+      "vars": {
+        "visit_round_1": "集市",
+        "visit_round_2": "小王爷府",
+        "visit_round_3": "秦府",
+        "default_boss_action": ".破幕"
+      },
       "roles": {
         "leader": {
           "selector": {
@@ -686,11 +695,21 @@
           "target_role": "leader",
           "execution_mode": "single",
           "command": ".夜探越京",
+          "save_success_accounts_to": "party_all",
           "wait_reply": {
             "timeout_seconds": 15,
             "poll_interval_seconds": 1.0,
-            "success_keywords": ["同往", "发起", "召集", "等待"],
-            "failure_keywords": ["冷却", "不足", "已有", "正在闭关", "失败"]
+            "reply_match_mode": "direct_or_mention",
+            "quota_exhausted_scope": "account",
+            "quota_exhausted_keywords": [
+              "本周次数已用完",
+              "本周已达上限",
+              "本周越京夜行次数已满",
+              "已达本周上限",
+              "本周有奖次数已用完"
+            ],
+            "success_keywords": ["同往", "越京夜行", "夜探越国京城", "发起", "召集", "等待"],
+            "failure_keywords": ["冷却", "灵石不足", "境界不足", "已有", "正在闭关", "无法发起", "失败"]
           },
           "on_error": "abort"
         },
@@ -700,43 +719,687 @@
           "target_role": "members",
           "execution_mode": "sequential",
           "command": ".同往",
-          "delay_between_members": [2.0, 4.5],
-          "wait_reply": {
-            "timeout_seconds": 12,
-            "poll_interval_seconds": 1.0,
-            "success_keywords": ["加入", "同行", "同往", "出发"],
-            "failure_keywords": ["已满", "没有", "同一主魂", "失败", "正在闭关"]
-          },
+          "delay_between_members": [1.5, 3.0],
           "min_success": 2,
+          "append_success_accounts_to": "party_all",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "25秒",
+              "25 秒",
+              "确认倒计时",
+              "即将自动入城",
+              "【越京夜行·查访】",
+              "第一轮",
+              "第1轮"
+            ],
+            "quota_exhausted_scope": "account",
+            "quota_exhausted_keywords": [
+              "本周次数已用完",
+              "本周已达上限",
+              "本周越京夜行次数已满",
+              "已达本周上限",
+              "本周有奖次数已用完"
+            ],
+            "extract_vars": {
+              "auto_enter_countdown": "(25\\s*秒|确认倒计时|即将自动入城|已自动入城|【越京夜行·查访】)",
+              "entered_city": "(【越京夜行·查访】|已入城|进入越国京城|潜入越京)"
+            },
+            "success_keywords": [
+              "加入",
+              "同行",
+              "同往",
+              "入队",
+              "25秒",
+              "25 秒",
+              "确认倒计时",
+              "【越京夜行·查访】",
+              "出发"
+            ],
+            "failure_keywords": [
+              "人数已满",
+              "队伍已满",
+              "没有进行中",
+              "未找到",
+              "同一主魂",
+              "正在闭关",
+              "冷却",
+              "失败"
+            ]
+          },
           "on_error": "abort"
         },
         {
           "id": "enter_city",
           "type": "send_command",
+          "when": {
+            "var": "ctx.auto_enter_countdown",
+            "op": "not_exists"
+          },
           "target_role": "leader",
           "execution_mode": "single",
           "command": ".入城",
           "wait_reply": {
             "timeout_seconds": 15,
             "poll_interval_seconds": 1.0,
-            "failure_keywords": ["人数不足", "失败"]
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": ["【越京夜行·查访】", "入城", "潜入越京", "第一轮", "第1轮"],
+            "extract_vars": {
+              "entered_city": "(【越京夜行·查访】|已入城|潜入越京|入城成功|进入越京|已开始|查访)"
+            },
+            "success_keywords": [
+              "【越京夜行·查访】",
+              "已入城",
+              "潜入越京",
+              "入城成功",
+              "进入越京",
+              "已开始",
+              "查访"
+            ],
+            "failure_keywords": ["人数不足", "未发起", "没有队伍", "失败"]
           },
-          "on_error": "continue"
+          "on_error": "abort"
         },
         {
-          "id": "wait_settle",
+          "id": "wait_visit_ready",
           "type": "wait",
+          "when": {
+            "var": "ctx.entered_city",
+            "op": "not_exists"
+          },
           "mode": "bot_keyword_or_timeout",
           "observer_role": "leader",
-          "duration_seconds": 360,
-          "poll_interval_seconds": 15,
-          "keywords": ["越京夜行结束", "副本通关", "结算", "失败"]
+          "duration_seconds": 60,
+          "poll_interval_seconds": 1.5,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": ["【越京夜行·查访】", "第1轮", "第一轮", "请选择查访地点", "入城成功", "潜入越京"],
+          "extract_vars": {
+            "entered_city": "(【越京夜行·查访】|第1轮|第一轮|潜入越京|入城成功)"
+          },
+          "required_vars": ["entered_city"],
+          "failure_keywords": ["队伍已解散", "超时解散", "人数不足，自动解散"],
+          "on_timeout": "fail",
+          "on_error": "abort"
+        },
+        {
+          "id": "visit_loop",
+          "type": "loop",
+          "max_iterations": 3,
+          "index_var": "visit_round",
+          "start_index": 1,
+          "reset_vars": ["visit_target"],
+          "break_when": {
+            "any": [
+              { "var": "ctx.palace_announcement", "op": "exists" },
+              { "var": "ctx.raid_settled", "op": "exists" }
+            ]
+          },
+          "steps": [
+            {
+              "id": "map_visit_target",
+              "type": "map_var",
+              "source_var": "ctx.visit_round",
+              "target_var": "visit_target",
+              "rules": [
+                {
+                  "match_type": "equals",
+                  "patterns": ["1"],
+                  "value": "{{vars.visit_round_1}}"
+                },
+                {
+                  "match_type": "equals",
+                  "patterns": ["2"],
+                  "value": "{{vars.visit_round_2}}"
+                },
+                {
+                  "match_type": "equals",
+                  "patterns": ["3"],
+                  "value": "{{vars.visit_round_3}}"
+                }
+              ],
+              "default_value": "{{vars.visit_round_3}}",
+              "on_unmatched": "use_default",
+              "on_error": "abort"
+            },
+            {
+              "id": "send_visit",
+              "type": "send_command",
+              "target_group": "party_all",
+              "execution_mode": "sequential",
+              "require_all_targets": true,
+              "delay_between_members": [1.5, 2.5],
+              "command": ".查访 {{ctx.visit_target}}",
+              "wait_reply": {
+                "timeout_seconds": 15,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "keep_reply_for_wait": true,
+                "allow_broadcast_keywords": [
+                  "【越京夜行·查访】",
+                  "【越京夜行·闯宫】",
+                  "查访结束",
+                  "查访结果",
+                  "王宫四殿",
+                  "四殿"
+                ],
+                "success_keywords": [
+                  "查访",
+                  "投票",
+                  "已选择",
+                  "你选择",
+                  "前往",
+                  "集市",
+                  "小王爷府",
+                  "王爷府",
+                  "秦府",
+                  "道观",
+                  "惊动",
+                  "【越京夜行·闯宫】",
+                  "王宫四殿"
+                ],
+                "failure_keywords": ["不在队伍", "已结束", "无效地点", "无法查访"]
+              },
+              "on_error": "abort"
+            },
+            {
+              "id": "wait_visit_settle",
+              "type": "wait",
+              "mode": "bot_keyword_or_timeout",
+              "observer_role": "leader",
+              "duration_seconds": 75,
+              "poll_interval_seconds": 1.0,
+              "cursor_mode": "continue",
+              "ignore_replies_to_others": true,
+              "keywords": [
+                "查访结果",
+                "查访完毕",
+                "查访结束",
+                "第2轮",
+                "第3轮",
+                "第二轮",
+                "第三轮",
+                "下一轮",
+                "【越京夜行·闯宫】",
+                "王宫四殿"
+              ],
+              "extract_vars": {
+                "palace_announcement": "(【越京夜行·闯宫】[\\s\\S]*|王宫四殿[\\s\\S]*)"
+              },
+              "early_exit_keywords": ["【越京夜行·战果】", "全军覆没", "任务失败", "夜行失败"],
+              "early_exit_var": "raid_settled",
+              "on_timeout": "fail",
+              "on_error": "abort"
+            }
+          ],
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_palace_announce",
+          "type": "wait",
+          "when": {
+            "all": [
+              { "var": "ctx.raid_settled", "op": "not_exists" },
+              { "var": "ctx.palace_announcement", "op": "not_exists" }
+            ]
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 90,
+          "poll_interval_seconds": 1.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": ["【越京夜行·闯宫】", "王宫四殿", "血侍"],
+          "extract_vars": {
+            "palace_announcement": "([\\s\\S]+)"
+          },
+          "required_vars": ["palace_announcement"],
+          "early_exit_keywords": ["【越京夜行·战果】", "大获全胜", "教主伏法", "全军覆没"],
+          "early_exit_var": "raid_settled",
+          "on_timeout": "fail",
+          "on_error": "abort"
+        },
+        {
+          "id": "assign_palaces",
+          "type": "assign_targets",
+          "when": {
+            "var": "ctx.raid_settled",
+            "op": "not_exists"
+          },
+          "target_group": "party_all",
+          "source_var": "palace_announcement",
+          "target_extract_regex": "(?P<target>[\\u4e00-\\u9fa5]{2,8})\\s*[（(](?P<attr>[金木水火土])[）)]",
+          "expected_targets_min": 4,
+          "account_attr_key": "elements",
+          "allow_multi_attr": true,
+          "unconfigured_policy": "fallback_neutral",
+          "counter_map": {
+            "金": ["木"],
+            "木": ["土"],
+            "土": ["水"],
+            "水": ["火"],
+            "火": ["金"]
+          },
+          "overflow_policy": "weakest_first",
+          "output_var": "palace_target",
+          "on_error": "abort"
+        },
+        {
+          "id": "send_palace_challenge",
+          "type": "send_command",
+          "when": {
+            "var": "ctx.raid_settled",
+            "op": "not_exists"
+          },
+          "target_group": "party_all",
+          "execution_mode": "sequential",
+          "require_all_targets": true,
+          "delay_between_members": [1.5, 2.5],
+          "command": ".迎战 {{assign.palace_target}}",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 0.5,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【越京夜行·闯宫】",
+              "【越京夜行·黑煞教主】",
+              "黑煞教主",
+              "血祭",
+              "【越京夜行·战果】"
+            ],
+            "success_keywords": [
+              "迎战",
+              "镇压",
+              "击退",
+              "破殿",
+              "闯宫",
+              "【越京夜行·黑煞教主】",
+              "黑煞教主",
+              "血祭"
+            ],
+            "failure_keywords": ["不在队伍", "已结束", "无效目标", "无法迎战"]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_boss_enter",
+          "type": "wait",
+          "when": {
+            "var": "ctx.raid_settled",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 95,
+          "poll_interval_seconds": 1.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": [
+            "【越京夜行·黑煞教主】",
+            "黑煞教主",
+            "第1回合",
+            "第一回合",
+            "血雾",
+            "厚茧",
+            "十指暴长",
+            "腥风",
+            "血池",
+            "血丝"
+          ],
+          "extract_vars": {
+            "boss_omen_text": "([\\s\\S]+)"
+          },
+          "required_vars": ["boss_omen_text"],
+          "early_exit_keywords": ["【越京夜行·战果】", "大获全胜", "教主伏法", "全军覆没"],
+          "early_exit_var": "raid_settled",
+          "on_timeout": "fail",
+          "on_error": "abort"
+        },
+        {
+          "id": "resolve_default_boss_action",
+          "type": "map_var",
+          "when": {
+            "var": "ctx.raid_settled",
+            "op": "not_exists"
+          },
+          "source_var": "vars.default_boss_action",
+          "target_var": "safe_default_boss_action",
+          "rules": [
+            {
+              "match_type": "equals",
+              "patterns": [".破幕", "破幕"],
+              "value": ".破幕"
+            },
+            {
+              "match_type": "equals",
+              "patterns": [".闪身", "闪身"],
+              "value": ".闪身"
+            },
+            {
+              "match_type": "equals",
+              "patterns": [".强攻", "强攻"],
+              "value": ".强攻"
+            }
+          ],
+          "default_value": ".破幕",
+          "on_unmatched": "use_default",
+          "on_error": "abort"
+        },
+        {
+          "id": "boss_loop",
+          "type": "loop",
+          "max_iterations": 5,
+          "index_var": "boss_round",
+          "start_index": 1,
+          "when": {
+            "var": "ctx.raid_settled",
+            "op": "not_exists"
+          },
+          "break_when": {
+            "var": "ctx.raid_settled",
+            "op": "exists"
+          },
+          "reset_vars": ["boss_action"],
+          "steps": [
+            {
+              "id": "wait_boss_omen",
+              "type": "wait",
+              "when": {
+                "all": [
+                  { "var": "ctx.raid_settled", "op": "not_exists" },
+                  { "var": "ctx.boss_omen_text", "op": "not_exists" }
+                ]
+              },
+              "mode": "bot_keyword_or_timeout",
+              "observer_role": "leader",
+              "duration_seconds": 60,
+              "poll_interval_seconds": 1.0,
+              "cursor_mode": "continue",
+              "ignore_replies_to_others": true,
+              "keywords": [
+                "【越京夜行·黑煞教主】",
+                "回合",
+                "血雾",
+                "厚茧",
+                "十指暴长",
+                "腥风",
+                "血池",
+                "血丝",
+                "征兆"
+              ],
+              "extract_vars": {
+                "boss_omen_text": "([\\s\\S]+)"
+              },
+              "required_vars": ["boss_omen_text"],
+              "early_exit_keywords": ["【越京夜行·战果】", "大获全胜", "教主伏法", "全军覆没"],
+              "early_exit_var": "raid_settled",
+              "on_timeout": "fail",
+              "on_error": "abort"
+            },
+            {
+              "id": "map_boss_action",
+              "type": "map_var",
+              "when": {
+                "all": [
+                  { "var": "ctx.raid_settled", "op": "not_exists" },
+                  {
+                    "var": "ctx.safe_default_boss_action",
+                    "op": "not_in",
+                    "value": [".闪身", ".强攻"]
+                  }
+                ]
+              },
+              "source_var": "ctx.boss_omen_text",
+              "target_var": "boss_action",
+              "rules": [
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "大殿里的血雾向教主身前聚拢，结成一面墙。",
+                    "教主周身血光凝成一层厚茧，脚下纹丝不动。",
+                    "血雾向教主身前聚拢",
+                    "血光凝成一层厚茧"
+                  ],
+                  "value": ".破幕"
+                },
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "教主十指暴长，身形一矮，目光锁住了你们。",
+                    "一阵腥风贴地卷来，教主的影子忽然拉长。",
+                    "十指暴长，身形一矮",
+                    "腥风贴地卷来"
+                  ],
+                  "value": ".闪身"
+                },
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "教主仰头张口，殿角的血池咕嘟作响，血线倒流而上。",
+                    "教主双手结印，被掳的散修身上飘起缕缕血丝。",
+                    "血池咕嘟作响，血线倒流",
+                    "飘起缕缕血丝"
+                  ],
+                  "value": ".强攻"
+                }
+              ],
+              "default_value": ".破幕",
+              "on_unmatched": "use_default",
+              "on_error": "abort"
+            },
+            {
+              "id": "map_boss_alt_dodge",
+              "type": "map_var",
+              "when": {
+                "all": [
+                  { "var": "ctx.raid_settled", "op": "not_exists" },
+                  { "var": "ctx.safe_default_boss_action", "op": "eq", "value": ".闪身" }
+                ]
+              },
+              "source_var": "ctx.boss_omen_text",
+              "target_var": "boss_action",
+              "rules": [
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "大殿里的血雾向教主身前聚拢，结成一面墙。",
+                    "教主周身血光凝成一层厚茧，脚下纹丝不动。",
+                    "血雾向教主身前聚拢",
+                    "血光凝成一层厚茧"
+                  ],
+                  "value": ".破幕"
+                },
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "教主十指暴长，身形一矮，目光锁住了你们。",
+                    "一阵腥风贴地卷来，教主的影子忽然拉长。",
+                    "十指暴长，身形一矮",
+                    "腥风贴地卷来"
+                  ],
+                  "value": ".闪身"
+                },
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "教主仰头张口，殿角的血池咕嘟作响，血线倒流而上。",
+                    "教主双手结印，被掳的散修身上飘起缕缕血丝。",
+                    "血池咕嘟作响，血线倒流",
+                    "飘起缕缕血丝"
+                  ],
+                  "value": ".强攻"
+                }
+              ],
+              "default_value": ".闪身",
+              "on_unmatched": "use_default",
+              "on_error": "abort"
+            },
+            {
+              "id": "map_boss_alt_strike",
+              "type": "map_var",
+              "when": {
+                "all": [
+                  { "var": "ctx.raid_settled", "op": "not_exists" },
+                  { "var": "ctx.safe_default_boss_action", "op": "eq", "value": ".强攻" }
+                ]
+              },
+              "source_var": "ctx.boss_omen_text",
+              "target_var": "boss_action",
+              "rules": [
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "大殿里的血雾向教主身前聚拢，结成一面墙。",
+                    "教主周身血光凝成一层厚茧，脚下纹丝不动。",
+                    "血雾向教主身前聚拢",
+                    "血光凝成一层厚茧"
+                  ],
+                  "value": ".破幕"
+                },
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "教主十指暴长，身形一矮，目光锁住了你们。",
+                    "一阵腥风贴地卷来，教主的影子忽然拉长。",
+                    "十指暴长，身形一矮",
+                    "腥风贴地卷来"
+                  ],
+                  "value": ".闪身"
+                },
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "教主仰头张口，殿角的血池咕嘟作响，血线倒流而上。",
+                    "教主双手结印，被掳的散修身上飘起缕缕血丝。",
+                    "血池咕嘟作响，血线倒流",
+                    "飘起缕缕血丝"
+                  ],
+                  "value": ".强攻"
+                }
+              ],
+              "default_value": ".强攻",
+              "on_unmatched": "use_default",
+              "on_error": "abort"
+            },
+            {
+              "id": "send_boss_action",
+              "type": "send_command",
+              "when": {
+                "var": "ctx.raid_settled",
+                "op": "not_exists"
+              },
+              "target_group": "party_all",
+              "execution_mode": "sequential",
+              "require_all_targets": true,
+              "delay_between_members": [1.5, 2.5],
+              "command": "{{ctx.boss_action}}",
+              "wait_reply": {
+                "timeout_seconds": 15,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "keep_reply_for_wait": true,
+                "allow_broadcast_keywords": [
+                  "【越京夜行·黑煞教主】",
+                  "【越京夜行·战果】",
+                  "大获全胜",
+                  "教主伏法",
+                  "第2回合",
+                  "第3回合",
+                  "第4回合",
+                  "第5回合"
+                ],
+                "success_keywords": [
+                  "破幕",
+                  "闪身",
+                  "强攻",
+                  "已出招",
+                  "已选择",
+                  "你选择",
+                  "回合",
+                  "【越京夜行·黑煞教主】",
+                  "【越京夜行·战果】",
+                  "大获全胜",
+                  "教主伏法"
+                ],
+                "failure_keywords": ["不在队伍", "已结束", "无效指令"]
+              },
+              "on_error": "abort"
+            },
+            {
+              "id": "wait_boss_round_settle",
+              "type": "wait",
+              "when": {
+                "var": "ctx.raid_settled",
+                "op": "not_exists"
+              },
+              "mode": "bot_keyword_or_timeout",
+              "observer_role": "leader",
+              "duration_seconds": 60,
+              "poll_interval_seconds": 1.0,
+              "cursor_mode": "continue",
+              "ignore_replies_to_others": true,
+              "keywords": [
+                "【越京夜行·黑煞教主】",
+                "第2回合",
+                "第3回合",
+                "第4回合",
+                "第5回合",
+                "下一回合",
+                "征兆",
+                "异动",
+                "回合开始",
+                "血雾",
+                "厚茧",
+                "十指暴长",
+                "腥风",
+                "血池",
+                "血丝"
+              ],
+              "extract_vars": {
+                "boss_omen_text": "([\\s\\S]+)"
+              },
+              "early_exit_keywords": ["【越京夜行·战果】", "大获全胜", "教主伏法", "全军覆没", "惜败", "夜行失败"],
+              "early_exit_var": "raid_settled",
+              "on_timeout": "fail",
+              "on_error": "abort"
+            }
+          ],
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_final_settle",
+          "type": "wait",
+          "when": {
+            "var": "ctx.raid_settled",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 90,
+          "poll_interval_seconds": 1.5,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": ["【越京夜行·战果】", "大获全胜", "教主伏法", "越京夜行结束", "副本通关", "结算"],
+          "extract_vars": {
+            "raid_settled": "([\\s\\S]+)"
+          },
+          "on_timeout": "fail",
+          "on_error": "abort"
         }
       ],
       "on_failure_steps": [
         {
           "id": "disband_on_fail",
           "type": "send_command",
+          "when": {
+            "var": "ctx.entered_city",
+            "op": "not_exists"
+          },
           "target_role": "leader",
           "execution_mode": "single",
           "command": ".散越京",
