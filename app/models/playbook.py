@@ -90,8 +90,8 @@ class Playbook(Base, TimestampMixin):
 
     last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    owner = relationship("AdminUser", lazy="selectin")
-    group = relationship("Group", lazy="selectin")
+    owner = relationship("AdminUser", lazy="noload")
+    group = relationship("Group", lazy="noload")
     runs = relationship("PlaybookRun", back_populates="playbook", passive_deletes=True)
 
     def __repr__(self) -> str:

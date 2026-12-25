@@ -59,6 +59,7 @@ import {
 } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
+import { BatchCountdown } from "../components/BatchCountdown";
 import { extractApiErrorMessage, type ApiBusinessError } from "../api/client";
 import {
   cancelManualBatch,
@@ -484,9 +485,6 @@ export function Playbooks() {
   >([]);
   const [selectedAddTplId, setSelectedAddTplId] = useState<number | undefined>(undefined);
 
-  // 轻量 1 秒倒计时节拍器（仅在有等待下一轮批次时启动）
-  const [nowTick, setNowTick] = useState<number>(() => Date.now());
-
   // 正则测试器弹窗
   const [regexOpen, setRegexOpen] = useState(false);
   const [regexForm] = Form.useForm();
@@ -584,32 +582,6 @@ export function Playbooks() {
     () => new Map<number, OutputTemplate>(allOutputTemplates.map((t) => [t.id, t])),
     [allOutputTemplates]
   );
-
-  const hasWaitingBatch = useMemo(() => {
-    const inList = (playbooksData?.items ?? []).some(
-      (pb) => pb.active_manual_batch?.status === "waiting_next_round"
-    );
-    const inDrawer =
-      runsDrawerOpen &&
-      (manualBatchesData?.items ?? []).some((b) => b.status === "waiting_next_round");
-    return inList || inDrawer;
-  }, [playbooksData, manualBatchesData, runsDrawerOpen]);
-
-  useEffect(() => {
-    if (!hasWaitingBatch) return;
-    setNowTick(Date.now());
-    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [hasWaitingBatch]);
-
-  const formatCountdown = (nextRoundAt?: string | null): string => {
-    if (!nextRoundAt) return "";
-    const diffSec = Math.max(0, Math.ceil((dayjs(nextRoundAt).valueOf() - nowTick) / 1000));
-    if (diffSec < 60) return `${diffSec}秒后`;
-    const mins = Math.floor(diffSec / 60);
-    const secs = diffSec % 60;
-    return secs > 0 ? `${mins}分${secs}秒后` : `${mins}分钟后`;
-  };
 
   const allAccounts: Account[] = accountsData?.items ?? [];
   const accountsTotal: number = accountsData?.total ?? allAccounts.length;
@@ -1872,9 +1844,13 @@ export function Playbooks() {
               <div style={{ marginTop: 4 }}>
                 <Tag color={batchMeta.color} style={{ marginInlineEnd: 4 }}>
                   循环 {batch.current_round}/{batch.total_rounds} 轮 · {batchMeta.label}
-                  {batch.status === "waiting_next_round" && batch.next_round_at
-                    ? `（${formatCountdown(batch.next_round_at)}）`
-                    : ""}
+                  {batch.status === "waiting_next_round" && batch.next_round_at ? (
+                    <BatchCountdown
+                      nextRoundAt={batch.next_round_at}
+                      prefix="（"
+                      suffix="）"
+                    />
+                  ) : null}
                 </Tag>
               </div>
             )}
@@ -4179,7 +4155,7 @@ export function Playbooks() {
                         <Tag color={m.color}>{m.label}</Tag>
                         {st === "waiting_next_round" && b.next_round_at && (
                           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                            {formatCountdown(b.next_round_at)}
+                            <BatchCountdown nextRoundAt={b.next_round_at} />
                           </Typography.Text>
                         )}
                       </Space>

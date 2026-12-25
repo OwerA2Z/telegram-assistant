@@ -81,7 +81,7 @@ class PlaybookManualBatch(Base, TimestampMixin):
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    playbook = relationship("Playbook", lazy="selectin")
+    playbook = relationship("Playbook", lazy="noload")
 
     def __repr__(self) -> str:
         return (

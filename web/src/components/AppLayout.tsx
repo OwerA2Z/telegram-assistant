@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
-import { Alert, Avatar, Button, Dropdown, Layout, Menu, Space, Typography, message } from "antd";
+import { Alert, Avatar, Button, Dropdown, Layout, Menu, Space, Spin, Typography, message } from "antd";
 import type { MenuProps } from "antd";
 import {
   DashboardOutlined,
@@ -21,6 +21,7 @@ import {
 } from "@ant-design/icons";
 import { useAuth } from "../contexts/AuthContext";
 import { useAppBranding } from "../hooks/useAppBranding";
+import { ErrorBoundary } from "./ErrorBoundary";
 
 const { Sider, Header, Content } = Layout;
 
@@ -218,13 +219,37 @@ export function AppLayout() {
         )}
 
         <Content className="app-main-content">
-          {isCanvasLayoutPage ? (
-            <Outlet />
-          ) : (
-            <div className="app-page-surface">
-              <Outlet />
-            </div>
-          )}
+          <ErrorBoundary
+            scope="route"
+            resetKey={location.pathname}
+            onBackHome={() => navigate("/dashboard", { replace: true })}
+          >
+            <Suspense
+              fallback={
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    minHeight: 320,
+                    width: "100%",
+                  }}
+                >
+                  <Spin size="large" tip="页面加载中...">
+                    <div style={{ width: 120, height: 64 }} />
+                  </Spin>
+                </div>
+              }
+            >
+              {isCanvasLayoutPage ? (
+                <Outlet />
+              ) : (
+                <div className="app-page-surface">
+                  <Outlet />
+                </div>
+              )}
+            </Suspense>
+          </ErrorBoundary>
         </Content>
       </Layout>
     </Layout>

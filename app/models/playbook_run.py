@@ -83,11 +83,11 @@ class PlaybookRun(Base, TimestampMixin):
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
-    playbook = relationship("Playbook", back_populates="runs", lazy="selectin")
+    playbook = relationship("Playbook", back_populates="runs", lazy="noload")
     steps = relationship(
         "PlaybookRunStep",
         back_populates="run",
-        lazy="selectin",
+        lazy="noload",
         order_by="PlaybookRunStep.id",
         cascade="all, delete-orphan",
     )

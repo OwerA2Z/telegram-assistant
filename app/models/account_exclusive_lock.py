@@ -23,7 +23,7 @@ class AccountExclusiveLock(Base, TimestampMixin):
     acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
 
-    account = relationship("Account", lazy="selectin")
+    account = relationship("Account", lazy="noload")
 
     def __repr__(self) -> str:
         return (

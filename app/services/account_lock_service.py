@@ -8,6 +8,7 @@ from typing import Callable, Iterable, Optional
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models.account import Account
 from app.models.account_exclusive_lock import AccountExclusiveLock
@@ -365,6 +366,7 @@ class AccountLockService:
         now = datetime.now(timezone.utc)
         res = await db.execute(
             select(AccountExclusiveLock)
+            .options(selectinload(AccountExclusiveLock.account))
             .where(
                 AccountExclusiveLock.owner_user_id == owner_user_id,
                 AccountExclusiveLock.expires_at > now,

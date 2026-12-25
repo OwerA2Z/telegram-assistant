@@ -46,7 +46,7 @@ class Account(Base, TimestampMixin):
     tags_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]", nullable=False)
     custom_vars_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}", nullable=False)
 
-    owner = relationship("AdminUser", lazy="selectin")
+    owner = relationship("AdminUser", lazy="noload")
 
     def __repr__(self) -> str:
         return f"<Account id={self.id} type={self.account_type} name={self.name}>"

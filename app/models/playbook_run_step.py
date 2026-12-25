@@ -45,7 +45,7 @@ class PlaybookRunStep(Base, TimestampMixin):
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     run = relationship("PlaybookRun", back_populates="steps")
-    account = relationship("Account", lazy="selectin")
+    account = relationship("Account", lazy="noload")
 
     def __repr__(self) -> str:
         return (

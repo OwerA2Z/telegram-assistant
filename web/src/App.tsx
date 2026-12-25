@@ -1,19 +1,42 @@
+import { lazy } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { ConfigProvider, type ThemeConfig } from "antd";
 import zhCN from "antd/locale/zh_CN";
 import { AuthProvider, useAuth } from "./contexts/AuthContext";
 import { AppLayout } from "./components/AppLayout";
-import { Dashboard } from "./pages/Dashboard";
-import { Accounts } from "./pages/Accounts";
-import { Groups } from "./pages/Groups";
-import { Tasks } from "./pages/Tasks";
-import { TaskSets } from "./pages/TaskSets";
-import { Playbooks } from "./pages/Playbooks";
-import { Logs } from "./pages/Logs";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Login } from "./pages/Login";
-import { AdminUsers } from "./pages/AdminUsers";
-import { TaskQueue } from "./pages/TaskQueue";
-import { SystemSettings } from "./pages/SystemSettings";
+
+const Dashboard = lazy(() =>
+  import("./pages/Dashboard").then((m) => ({ default: m.Dashboard }))
+);
+const Accounts = lazy(() =>
+  import("./pages/Accounts").then((m) => ({ default: m.Accounts }))
+);
+const Groups = lazy(() =>
+  import("./pages/Groups").then((m) => ({ default: m.Groups }))
+);
+const Tasks = lazy(() =>
+  import("./pages/Tasks").then((m) => ({ default: m.Tasks }))
+);
+const TaskSets = lazy(() =>
+  import("./pages/TaskSets").then((m) => ({ default: m.TaskSets }))
+);
+const Playbooks = lazy(() =>
+  import("./pages/Playbooks").then((m) => ({ default: m.Playbooks }))
+);
+const Logs = lazy(() =>
+  import("./pages/Logs").then((m) => ({ default: m.Logs }))
+);
+const AdminUsers = lazy(() =>
+  import("./pages/AdminUsers").then((m) => ({ default: m.AdminUsers }))
+);
+const TaskQueue = lazy(() =>
+  import("./pages/TaskQueue").then((m) => ({ default: m.TaskQueue }))
+);
+const SystemSettings = lazy(() =>
+  import("./pages/SystemSettings").then((m) => ({ default: m.SystemSettings }))
+);
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { isAuthenticated } = useAuth();
@@ -93,11 +116,13 @@ export const APP_THEME: ThemeConfig = {
 export function App() {
   return (
     <ConfigProvider locale={zhCN} theme={APP_THEME}>
-      <BrowserRouter>
-        <AuthProvider>
-          <AppRoutes />
-        </AuthProvider>
-      </BrowserRouter>
+      <ErrorBoundary scope="app">
+        <BrowserRouter>
+          <AuthProvider>
+            <AppRoutes />
+          </AuthProvider>
+        </BrowserRouter>
+      </ErrorBoundary>
     </ConfigProvider>
   );
 }

@@ -26,7 +26,7 @@ class Group(Base, TimestampMixin):
         DateTime(timezone=True), nullable=True
     )
 
-    owner = relationship("AdminUser", lazy="selectin")
+    owner = relationship("AdminUser", lazy="noload")
 
     def __repr__(self) -> str:
         return f"<Group id={self.id} name={self.name} chat_id={self.chat_id}>"

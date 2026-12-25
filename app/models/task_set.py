@@ -33,26 +33,26 @@ class TaskSet(Base, TimestampMixin):
         Boolean, default=True, server_default=true(), nullable=False
     )
 
-    owner = relationship("AdminUser", lazy="selectin")
-    group = relationship("Group", lazy="selectin")
+    owner = relationship("AdminUser", lazy="noload")
+    group = relationship("Group", lazy="noload")
     items = relationship(
         "TaskSetItem",
         back_populates="task_set",
-        lazy="selectin",
+        lazy="noload",
         order_by="TaskSetItem.sort_order, TaskSetItem.id",
         cascade="all, delete-orphan",
     )
     bindings = relationship(
         "TaskSetAccount",
         back_populates="task_set",
-        lazy="selectin",
+        lazy="noload",
         order_by="TaskSetAccount.id",
         cascade="all, delete-orphan",
     )
     overrides = relationship(
         "TaskSetAccountOverride",
         back_populates="task_set",
-        lazy="selectin",
+        lazy="noload",
         order_by="TaskSetAccountOverride.id",
         cascade="all, delete-orphan",
     )

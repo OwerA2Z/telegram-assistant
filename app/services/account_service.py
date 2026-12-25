@@ -5,6 +5,7 @@ from typing import Optional
 from loguru import logger
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models.account import Account, AccountStatus, AccountType
 from app.models.playbook_quota_cooldown import PlaybookQuotaCooldown
@@ -495,10 +496,14 @@ class AccountService:
             return False, []
 
         now = datetime.now(timezone.utc)
+        await db.flush()
         managed_tasks = list(
             (
                 await db.execute(
-                    select(Task).where(
+                    select(Task)
+                    .options(selectinload(Task.messages))
+                    .execution_options(populate_existing=True)
+                    .where(
                         Task.account_id == account.id,
                         Task.task_set_id.is_not(None),
                     )

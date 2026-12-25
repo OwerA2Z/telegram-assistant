@@ -2,7 +2,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Optional
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -16,6 +16,12 @@ class LogStatus(StrEnum):
 
 class MessageLog(Base, TimestampMixin):
     __tablename__ = "message_logs"
+    __table_args__ = (
+        Index("ix_message_logs_owner_id", "owner_user_id", "id"),
+        Index("ix_message_logs_owner_status_id", "owner_user_id", "status", "id"),
+        Index("ix_message_logs_task_id_id", "task_id", "id"),
+        Index("ix_message_logs_account_id_id", "account_id", "id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     owner_user_id: Mapped[Optional[int]] = mapped_column(
@@ -48,11 +54,11 @@ class MessageLog(Base, TimestampMixin):
         DateTime(timezone=True), nullable=True
     )
 
-    owner = relationship("AdminUser", lazy="selectin")
-    task = relationship("Task", lazy="selectin")
-    account = relationship("Account", lazy="selectin")
-    group = relationship("Group", lazy="selectin")
-    playbook_run = relationship("PlaybookRun", lazy="selectin")
+    owner = relationship("AdminUser", lazy="noload")
+    task = relationship("Task", lazy="noload")
+    account = relationship("Account", lazy="noload")
+    group = relationship("Group", lazy="noload")
+    playbook_run = relationship("PlaybookRun", lazy="noload")
 
     def __repr__(self) -> str:
         return f"<MessageLog id={self.id} status={self.status}>"

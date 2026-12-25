@@ -525,6 +525,37 @@ def _ensure_output_templates_and_manual_batches_schema(sync_conn) -> None:
         )
 
 
+def _ensure_message_log_indexes(sync_conn) -> None:
+    """幂等补齐 message_logs 高频筛选/分页与外键清理复合索引，兼容 SQLite 与 PostgreSQL。"""
+    inspector = inspect(sync_conn)
+    if "message_logs" not in set(inspector.get_table_names()):
+        return
+    sync_conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_message_logs_owner_id "
+            "ON message_logs (owner_user_id, id)"
+        )
+    )
+    sync_conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_message_logs_owner_status_id "
+            "ON message_logs (owner_user_id, status, id)"
+        )
+    )
+    sync_conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_message_logs_task_id_id "
+            "ON message_logs (task_id, id)"
+        )
+    )
+    sync_conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_message_logs_account_id_id "
+            "ON message_logs (account_id, id)"
+        )
+    )
+
+
 async def prepare_database() -> None:
     # 每次启动都做一次轻量自检，确保新增表和关键列能自动补齐。
     register_models()
@@ -536,6 +567,7 @@ async def prepare_database() -> None:
         await conn.run_sync(_ensure_task_set_schema)
         await conn.run_sync(_ensure_playbook_quota_schedule_columns)
         await conn.run_sync(_ensure_output_templates_and_manual_batches_schema)
+        await conn.run_sync(_ensure_message_log_indexes)
 
     async with async_session_factory() as db:
         # 最早执行高敏密钥解析、老库密文验真与原子持久化；失败严格 Fail-Closed 阻断后续密文写入。

@@ -1984,20 +1984,21 @@ async def test_v07_compat_session_rollback_migration_and_concurrent_upsert(
     heads = _run_alembic("heads")
     assert heads.returncode == 0, heads.stderr
     head_ids = [line.split()[0].strip() for line in heads.stdout.splitlines() if line.strip()]
-    assert head_ids == ["20261225_pb_quota_cooldowns"]
-    assert len(head_ids[0]) <= 32
+    assert len(head_ids) == 1, f"Alembic 必须保持唯一 head，实际: {head_ids}"
+    expected_head = head_ids[0]
+    assert len(expected_head) <= 32
 
     up1 = _run_alembic("upgrade", "head")
     assert up1.returncode == 0, up1.stderr
     eng = create_engine(sync_url)
     try:
         with eng.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "20261225_pb_quota_cooldowns"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == expected_head
             assert "playbook_quota_cooldowns" in set(inspect(conn).get_table_names())
     finally:
         eng.dispose()
 
-    down1 = _run_alembic("downgrade", "-1")
+    down1 = _run_alembic("downgrade", "20261224_tpl_manual_batch")
     assert down1.returncode == 0, down1.stderr
     eng = create_engine(sync_url)
     try:

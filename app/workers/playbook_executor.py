@@ -12,6 +12,7 @@ from typing import Any, Literal, Optional
 
 from loguru import logger
 from sqlalchemy import or_, select, update
+from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
 from app.models.account import Account
@@ -1979,7 +1980,11 @@ class PlaybookExecutor:
 
         if already_terminal_status is not None:
             async with db_factory() as db:
-                fresh = await db.get(PlaybookManualBatch, batch_id)
+                fresh = await db.get(
+                    PlaybookManualBatch,
+                    batch_id,
+                    options=[selectinload(PlaybookManualBatch.playbook)],
+                )
             return True, f"当前批次已处于终态（{already_terminal_status}）", fresh
 
         batch_stop_evt = self._batch_stop_events.get(batch_id)
@@ -1994,7 +1999,11 @@ class PlaybookExecutor:
                 await AccountLockService.release_locks_by_token(db, lock_token_to_release)
 
         async with db_factory() as db:
-            fresh = await db.get(PlaybookManualBatch, batch_id)
+            fresh = await db.get(
+                PlaybookManualBatch,
+                batch_id,
+                options=[selectinload(PlaybookManualBatch.playbook)],
+            )
             return True, "手动循环批次已停止", fresh
 
     async def cancel_run(
@@ -2081,7 +2090,11 @@ class PlaybookExecutor:
                 await AccountLockService.release_locks_by_token(db, lock_token_to_release)
 
         async with db_factory() as db:
-            fresh = await db.get(PlaybookRun, run_id)
+            fresh = await db.get(
+                PlaybookRun,
+                run_id,
+                options=[selectinload(PlaybookRun.playbook)],
+            )
             return True, "剧本运行已中止并释放账号互斥锁", fresh
 
     @staticmethod

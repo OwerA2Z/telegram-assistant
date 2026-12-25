@@ -288,11 +288,13 @@ class TaskSetService:
             (ov.task_set_item_id, ov.account_id): ov for ov in overrides
         }
 
+        await db.flush()
         existing_tasks = list(
             (
                 await db.execute(
                     select(Task)
                     .options(selectinload(Task.messages))
+                    .execution_options(populate_existing=True)
                     .where(Task.task_set_id == task_set.id)
                     .order_by(Task.id.asc())
                 )
@@ -1223,7 +1225,11 @@ class TaskSetService:
 
                 derived_tasks = list(
                     (
-                        await db.execute(select(Task).where(Task.task_set_id == set_id))
+                        await db.execute(
+                            select(Task)
+                            .options(selectinload(Task.messages))
+                            .where(Task.task_set_id == set_id)
+                        )
                     ).scalars().all()
                 )
                 derived_ids = [t.id for t in derived_tasks]
@@ -1307,7 +1313,9 @@ class TaskSetService:
                     removed_tasks = list(
                         (
                             await db.execute(
-                                select(Task).where(Task.task_set_item_id.in_(to_remove_ids))
+                                select(Task)
+                                .options(selectinload(Task.messages))
+                                .where(Task.task_set_item_id.in_(to_remove_ids))
                             )
                         ).scalars().all()
                     )
@@ -1534,7 +1542,11 @@ class TaskSetService:
 
                 item_tasks = list(
                     (
-                        await db.execute(select(Task).where(Task.task_set_item_id == item_id))
+                        await db.execute(
+                            select(Task)
+                            .options(selectinload(Task.messages))
+                            .where(Task.task_set_item_id == item_id)
+                        )
                     ).scalars().all()
                 )
                 item_task_ids = [t.id for t in item_tasks]
@@ -1606,7 +1618,9 @@ class TaskSetService:
                     removed_tasks = list(
                         (
                             await db.execute(
-                                select(Task).where(
+                                select(Task)
+                                .options(selectinload(Task.messages))
+                                .where(
                                     Task.task_set_id == set_id,
                                     Task.account_id.in_(removed_acc_ids),
                                 )
@@ -1732,7 +1746,9 @@ class TaskSetService:
                 removed_tasks = list(
                     (
                         await db.execute(
-                            select(Task).where(
+                            select(Task)
+                            .options(selectinload(Task.messages))
+                            .where(
                                 Task.task_set_id == set_id,
                                 Task.account_id == account_id,
                             )
@@ -1990,7 +2006,9 @@ class TaskSetService:
                     raise TaskSetValidationError("账号在本集合仍处于风控冻结状态，请先恢复风控后再重置熔断")
 
                 task_res = await db.execute(
-                    select(Task).where(
+                    select(Task)
+                    .options(selectinload(Task.messages))
+                    .where(
                         Task.task_set_id == set_id,
                         Task.task_set_item_id == item_id,
                         Task.account_id == account_id,

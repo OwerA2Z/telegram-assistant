@@ -127,13 +127,13 @@ class Task(Base, TimestampMixin):
     max_retries: Mapped[int] = mapped_column(Integer, default=3)
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
 
-    owner = relationship("AdminUser", lazy="selectin")
-    account = relationship("Account", lazy="selectin")
-    group = relationship("Group", lazy="selectin")
+    owner = relationship("AdminUser", lazy="noload")
+    account = relationship("Account", lazy="noload")
+    group = relationship("Group", lazy="noload")
     messages = relationship(
         "TaskMessage",
         back_populates="task",
-        lazy="selectin",
+        lazy="noload",
         order_by="TaskMessage.sort_order",
         cascade="all, delete-orphan",
     )

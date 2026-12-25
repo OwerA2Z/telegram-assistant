@@ -35,7 +35,7 @@ class TaskSetAccount(Base, TimestampMixin):
     )
 
     task_set = relationship("TaskSet", back_populates="bindings")
-    account = relationship("Account", lazy="selectin")
+    account = relationship("Account", lazy="noload")
 
     def __repr__(self) -> str:
         return (

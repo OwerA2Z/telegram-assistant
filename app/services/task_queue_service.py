@@ -208,9 +208,11 @@ class TaskQueueService:
     async def enqueue(db: AsyncSession, task: Task) -> TaskQueueItem:
         """向后兼容的单账号直接入队接口，并完整写入新增执行快照列。"""
         now = datetime.now(timezone.utc)
+        await db.flush()
         result = await db.execute(
             select(Task)
             .options(selectinload(Task.messages))
+            .execution_options(populate_existing=True)
             .where(Task.id == task.id)
         )
         snapshot = result.scalar_one()
@@ -317,9 +319,11 @@ class TaskQueueService:
             task_ids=[task_id],
         )
 
+        await db.flush()
         result = await db.execute(
             select(Task)
             .options(selectinload(Task.messages))
+            .execution_options(populate_existing=True)
             .where(Task.id == task_id)
             .with_for_update()
         )

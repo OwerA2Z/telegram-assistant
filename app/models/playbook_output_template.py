@@ -36,7 +36,7 @@ class PlaybookOutputTemplate(Base, TimestampMixin):
     is_preset: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true(), nullable=False)
 
-    owner = relationship("AdminUser", lazy="selectin")
+    owner = relationship("AdminUser", lazy="noload")
 
     def __repr__(self) -> str:
         return f"<PlaybookOutputTemplate id={self.id} code={self.code} type={self.template_type}>"
