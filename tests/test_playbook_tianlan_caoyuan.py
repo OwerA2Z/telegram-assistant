@@ -578,39 +578,68 @@ async def test_tianlan_pack_consistency_and_api_import_export_roundtrip():
 
 
 def test_tianlan_capacity_estimation():
-    """验证 5 人团满 5 回合最坏峰值（群 41 条 / 队长 5 条 / 队员 9 条）与限流阈值行为。"""
+    """验证 3-5 人动态+蹭车改造后的互斥分支最坏容量峰值（群 46 条 / 单号 10 条）与限流阈值行为。"""
     pb = _load_tianlan_playbook_dict()
 
-    # 单群限流 25 时明确提示容量不足
-    cap_low = PlaybookService.estimate_rate_capacity(
-        roles=pb["roles"],
-        steps=pb["steps"],
-        vars_map=pb["vars"],
-        rate_limit_enabled=True,
-        group_rate_limit=25,
-        global_rate_limit=50,
-        account_rate_limit=15,
-        rate_window_seconds=60,
-    )
-    assert cap_low.estimated_peak_group_messages is not None
-    assert cap_low.estimated_peak_group_messages <= 41
-    assert cap_low.estimated_peak_account_messages is not None
-    assert cap_low.estimated_peak_account_messages <= 9
-    assert cap_low.is_sufficient is False
-    assert cap_low.warning is not None
+    # 关键配置核验：支持 3-5 人动态组队、放宽锁 TTL 与各阶段等待超时
+    assert pb["max_lock_ttl_seconds"] == 1200
+    assert pb["roles"]["leader"]["min_count"] == 1
+    assert pb["roles"]["leader"]["selector"]["limit"] == 1
+    assert pb["roles"]["members"]["min_count"] == 2
+    assert pb["roles"]["members"]["selector"]["limit"] == 4
+    steps_by_id = {s["id"]: s for s in pb["steps"]}
+    assert steps_by_id["members_join"]["min_success"] == 1
+    assert steps_by_id["members_join"].get("require_all_targets") in (None, False)
+    assert steps_by_id["members_join"]["on_error"] == "continue"
+    assert steps_by_id["members_join"]["save_success_accounts_to"] == "joined_members"
+    assert steps_by_id["members_join"]["append_success_accounts_to"] == "party_all"
+    assert not steps_by_id["members_join"]["wait_reply"].get("allow_broadcast_keywords")
+    assert steps_by_id["wait_saintess_pursuit"]["duration_seconds"] == 150
+    assert steps_by_id["leader_lure"]["save_success_accounts_to"] == "lure_actor"
+    assert steps_by_id["leader_lure"]["on_error"] == "continue"
+    assert not steps_by_id["leader_lure"]["wait_reply"].get("allow_broadcast_keywords")
+    assert steps_by_id["wait_final_settle"]["duration_seconds"] == 120
+    shrine_sub = {s["id"]: s for s in steps_by_id["shrine_loop"]["steps"]}
+    assert shrine_sub["wait_shrine_prompt"]["duration_seconds"] == 180
+    assert "人数不足" in shrine_sub["wait_shrine_prompt"]["early_exit_keywords"]
+    assert shrine_sub["vote_shrine"]["target_group"] == "party_all"
+    beast_sub = {s["id"]: s for s in steps_by_id["beast_loop"]["steps"]}
+    assert beast_sub["wait_beast_prompt"]["duration_seconds"] == 120
+    assert beast_sub["members_beast_action"]["target_group"] == "joined_members"
+    assert beast_sub["party_beast_action"]["target_group"] == "party_all"
 
-    # 调高单群与全局限流 >= 45 时放行
-    cap_ok = PlaybookService.estimate_rate_capacity(
-        roles=pb["roles"],
-        steps=pb["steps"],
-        vars_map=pb["vars"],
-        rate_limit_enabled=True,
-        group_rate_limit=45,
-        global_rate_limit=45,
-        account_rate_limit=15,
-        rate_window_seconds=60,
-    )
-    assert cap_ok.is_sufficient is True
+    # 单群限流 25 与 45 时明确提示容量不足（静态最坏分支：party_beast_action 群 46 条、单号 10 条）
+    for low_limit in (25, 45):
+        cap_low = PlaybookService.estimate_rate_capacity(
+            roles=pb["roles"],
+            steps=pb["steps"],
+            vars_map=pb["vars"],
+            rate_limit_enabled=True,
+            group_rate_limit=low_limit,
+            global_rate_limit=50,
+            account_rate_limit=15,
+            rate_window_seconds=60,
+        )
+        assert cap_low.estimated_peak_group_messages == 46
+        assert cap_low.estimated_peak_account_messages == 10
+        assert cap_low.is_sufficient is False
+        assert cap_low.warning is not None
+
+    # 调高单群与全局限流 >= 46（推荐 >= 50）时放行
+    for ok_limit in (46, 50):
+        cap_ok = PlaybookService.estimate_rate_capacity(
+            roles=pb["roles"],
+            steps=pb["steps"],
+            vars_map=pb["vars"],
+            rate_limit_enabled=True,
+            group_rate_limit=ok_limit,
+            global_rate_limit=ok_limit,
+            account_rate_limit=15,
+            rate_window_seconds=60,
+        )
+        assert cap_ok.estimated_peak_group_messages == 46
+        assert cap_ok.estimated_peak_account_messages == 10
+        assert cap_ok.is_sufficient is True
 
     # 关闭限流时直接放行
     cap_off = PlaybookService.estimate_rate_capacity(
@@ -651,7 +680,11 @@ async def test_tianlan_real_transcript_guards_and_var_sanitization():
     )
     assert res_open["matched_status"] == "success"
 
-    # 防坑 2：第 2~4 人及第 5 人实录加入文案含「人已满，25 秒后启程」，必须全部命中 success
+    # 防坑 2：第 2~4 人及第 5 人实录加入文案含「人已满，25 秒后启程」，必须全部命中 success；
+    # 路人抢满/已启程拒绝文案必须命中 failure；严禁宽泛「已满」词和启程广播误判词
+    assert "已满" not in join_st["wait_reply"]["failure_keywords"]
+    assert "一行进了草原" not in join_st["wait_reply"]["success_keywords"]
+    assert "【天澜草原·第1站】" not in join_st["wait_reply"]["success_keywords"]
     for txt in [*REAL_JOIN_MID_REPLIES, REAL_JOIN_FULL_REPLY]:
         res_join = evaluate_reply_text(
             txt,
@@ -660,6 +693,44 @@ async def test_tianlan_real_transcript_guards_and_var_sanitization():
             quota_exhausted_keywords=join_st["wait_reply"]["quota_exhausted_keywords"],
         )
         assert res_join["matched_status"] == "success", f"入队文案误判: {txt}"
+    for reject_txt in (
+        "队伍已满，无法加入。",
+        "人数已满，无法同行。",
+        "该队伍已满员。",
+        "队伍已启程，无法加入。",
+        "队伍已经启程。",
+        "队伍已出发。",
+    ):
+        res_rej = evaluate_reply_text(
+            reject_txt,
+            success_keywords=join_st["wait_reply"]["success_keywords"],
+            failure_keywords=join_st["wait_reply"]["failure_keywords"],
+            quota_exhausted_keywords=join_st["wait_reply"]["quota_exhausted_keywords"],
+        )
+        assert res_rej["matched_status"] == "failure", f"入队拒绝文案未命中 failure: {reject_txt}"
+
+    # 防坑 2.5：leader_lure 移除第1回合广播误判词，正常诱敌直回/播报命中 success，路人抢诱敌拒绝文案命中 failure
+    lure_st = next(s for s in pb["steps"] if s["id"] == "leader_lure")
+    assert "以鼎收兽·第1/" not in lure_st["wait_reply"]["success_keywords"]
+    for ok_lure in (REAL_LURE_REPLY, REAL_LURE_BROADCAST):
+        res_lure_ok = evaluate_reply_text(
+            ok_lure,
+            success_keywords=lure_st["wait_reply"]["success_keywords"],
+            failure_keywords=lure_st["wait_reply"]["failure_keywords"],
+        )
+        assert res_lure_ok["matched_status"] == "success"
+    for rej_lure in (
+        "已有人诱敌，无法重复诱敌。",
+        "已有道友诱敌。",
+        "当前不在诱敌阶段。",
+        "已进入收兽阶段，无法诱敌。",
+    ):
+        res_lure_rej = evaluate_reply_text(
+            rej_lure,
+            success_keywords=lure_st["wait_reply"]["success_keywords"],
+            failure_keywords=lure_st["wait_reply"]["failure_keywords"],
+        )
+        assert res_lure_rej["matched_status"] == "failure"
 
     # 防坑 3：正常三座圣殿、圣女追杀与以鼎收兽题面（含「阵脚 3」）绝不命中 early_exit_keywords
     for p in REAL_SHRINE_PROMPTS:
@@ -1223,7 +1294,12 @@ async def test_e2e_early_failure_wipeout_and_weekly_quota_reset(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_e2e_quota_exhausted_account_cooldown_isolation(monkeypatch):
-    """验证 open_tianlan 与 members_join 命中周常次数已满时仅精准冷却对应账号至次日 00:00。"""
+    """
+    验证 open_tianlan 与 members_join 命中周常次数已满时的精准账号冷却隔离：
+    - 场景 A：队长满次 -> QUOTA_EXHAUSTED，仅冷却队长(1)。
+    - 场景 B1：单名队员(3)满次 -> 因 members_join 启用 min_success=1，精准冷却(3)，其余 3 名队员正常入队并以 4 人团通关（3 全程不参与）。
+    - 场景 B2：全部 4 名队员满次 -> 触达 min_success 下限且不被 on_error="continue" 跳过，判 QUOTA_EXHAUSTED 并冷却全部 4 名队员（不误冷队长）。
+    """
     _patch_fast_runtime(monkeypatch)
     engine, raw_factory = await _make_db()
     tracker = _TrackingSessionFactory(raw_factory)
@@ -1254,14 +1330,30 @@ async def test_e2e_quota_exhausted_account_cooldown_isolation(monkeypatch):
             await db.commit()
             pb_id = pb.id
 
-        async def _run_exhaust(exhaust_account_id: int) -> PlaybookRun:
+        async def _run_exhaust(
+            exhaust_account_ids: set[int],
+            *,
+            expected_party_size: int = 4,
+        ) -> tuple[PlaybookRun, list[tuple[int, int, str]]]:
             bus = _TianlanFakeBus(tracker=tracker)
             _register_5_accounts_on_bus(bus)
-            join_seen = {"n": 0}
+            st = {
+                "join_attempts": 0,
+                "joined_ok": 0,
+                "shrine_idx": 0,
+                "shrine_votes": 0,
+                "beast_idx": 0,
+                "beast_votes": 0,
+            }
+            rounds_plan = [
+                (BEAST_ACTION_BURROW, "遁地"),
+                (BEAST_ACTION_POUNCE, "扑击"),
+                (BEAST_ACTION_HOWL, "音波低鸣"),
+            ]
 
             def _on_send(b: _TianlanFakeBus, aid: int, mid: int, txt: str):
                 if txt == ".天澜草原":
-                    if exhaust_account_id == 1:
+                    if 1 in exhaust_account_ids:
                         b.post_bot_message(
                             "【天澜草原】@SongYum 本周天澜草原次数已满（本周 2/2）。",
                             reply_to_msg_id=mid,
@@ -1269,17 +1361,68 @@ async def test_e2e_quota_exhausted_account_cooldown_isolation(monkeypatch):
                     else:
                         b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
                 elif txt == ".同行":
-                    if aid == exhaust_account_id:
+                    st["join_attempts"] += 1
+                    if aid in exhaust_account_ids:
                         b.post_bot_message(
-                            f"【天澜草原】你本周有奖次数已用完（本周 2/2）。",
+                            "【天澜草原】你本周有奖次数已用完（本周 2/2）。",
                             reply_to_msg_id=mid,
                         )
                     else:
-                        join_seen["n"] += 1
+                        st["joined_ok"] += 1
                         b.post_bot_message(
-                            REAL_JOIN_MID_REPLIES[min(join_seen["n"] - 1, 2)],
+                            f"你加入了队伍（{st['joined_ok'] + 1}/5，本周 0/2）。",
                             reply_to_msg_id=mid,
                         )
+                    if st["join_attempts"] == 4 and st["joined_ok"] >= 2:
+                        # 未满 5 人，2 分钟后自动启程并推送第 1 站
+                        b.post_bot_message(REAL_DEPARTURE_BROADCAST)
+                        b.post_bot_message(REAL_SHRINE_PROMPTS[0])
+                elif txt == ".潜行":
+                    assert aid not in exhaust_account_ids, f"满次未入队账号 {aid} 不得参与圣殿投票"
+                    b.post_bot_message("你主张潜行。", reply_to_msg_id=mid)
+                    st["shrine_votes"] += 1
+                    if st["shrine_votes"] == expected_party_size:
+                        cur_s = st["shrine_idx"]
+                        st["shrine_votes"] = 0
+                        st["shrine_idx"] += 1
+                        b.post_bot_message(REAL_SHRINE_SETTLES[cur_s])
+                        if st["shrine_idx"] < 3:
+                            b.post_bot_message(REAL_SHRINE_PROMPTS[st["shrine_idx"]])
+                        else:
+                            b.post_bot_message(REAL_PURSUIT_BROADCAST)
+                elif txt == ".诱敌":
+                    b.post_bot_message(REAL_LURE_REPLY, reply_to_msg_id=mid)
+                    b.post_bot_message(REAL_LURE_BROADCAST)
+                    desc, _ = rounds_plan[0]
+                    b.post_bot_message(
+                        f"【以鼎收兽·第1/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地 （圣兽气势 3，阵脚 3）"
+                    )
+                elif txt in (".封地", ".闪避", ".稳心"):
+                    assert aid not in exhaust_account_ids, f"满次未入队账号 {aid} 不得参与收兽"
+                    assert aid != 1, "队长已诱敌不得参与收兽"
+                    reply_map = {
+                        ".封地": "你准备封地。",
+                        ".闪避": "你准备闪避。",
+                        ".稳心": "你准备稳心。",
+                    }
+                    b.post_bot_message(reply_map[txt], reply_to_msg_id=mid)
+                    st["beast_votes"] += 1
+                    if st["beast_votes"] == expected_party_size - 1:
+                        cur_b = st["beast_idx"]
+                        _, move_name = rounds_plan[cur_b]
+                        st["beast_votes"] = 0
+                        st["beast_idx"] += 1
+                        b.post_bot_message(
+                            f"【第{cur_b + 1}回合】圣兽这一下是{move_name}，应对得当。"
+                        )
+                        if st["beast_idx"] < len(rounds_plan):
+                            desc, _ = rounds_plan[st["beast_idx"]]
+                            b.post_bot_message(
+                                f"【以鼎收兽·第{st['beast_idx'] + 1}/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地"
+                            )
+                        else:
+                            b.post_bot_message(REAL_EPILOGUE_BROADCAST)
+                            b.post_bot_message(REAL_SETTLE_BROADCAST)
 
             bus.on_send = _on_send
             monkeypatch.setattr(
@@ -1291,10 +1434,10 @@ async def test_e2e_quota_exhausted_account_cooldown_isolation(monkeypatch):
                 pb_id, 1, tracker, wait_completion=True
             )
             assert run is not None
-            return run
+            return run, bus.sent_log
 
         # 场景 A：队长发起 .天澜草原 命中次数已满 -> 仅冷却 account_id=1
-        run_a = await _run_exhaust(1)
+        run_a, _ = await _run_exhaust({1})
         assert run_a.status == PlaybookRunStatus.QUOTA_EXHAUSTED
         expected_until = compute_cooldown_until(now=datetime.now(timezone.utc))
         async with raw_factory() as db:
@@ -1314,17 +1457,797 @@ async def test_e2e_quota_exhausted_account_cooldown_isolation(monkeypatch):
                 await db.delete(r)
             await db.commit()
 
-        # 场景 B：第 2 名队员（account_id=3）发 .同行 命中次数已满 -> 仅冷却 account_id=3，不误冷队长与已加入队员
-        run_b = await _run_exhaust(3)
-        assert run_b.status == PlaybookRunStatus.QUOTA_EXHAUSTED
+        # 场景 B1：仅第 2 名队员（account_id=3）命中次数已满 -> 精准冷却 account_id=3，其余 3 队员+队长 4 人正常通关
+        run_b1, sent_b1 = await _run_exhaust({3}, expected_party_size=4)
+        assert run_b1.status == PlaybookRunStatus.COMPLETED
+        # account_id=3 仅发过 1 次 .同行，后续零发信
+        assert [txt for aid, _mid, txt in sent_b1 if aid == 3] == [".同行"]
         async with raw_factory() as db:
-            rows_b = (
+            rows_b1 = (
                 await db.execute(
                     select(PlaybookQuotaCooldown).where(
                         PlaybookQuotaCooldown.playbook_id == pb_id
                     )
                 )
             ).scalars().all()
-            assert [(r.scope_type, r.account_id) for r in rows_b] == [("account", 3)]
+            assert [(r.scope_type, r.account_id) for r in rows_b1] == [("account", 3)]
+            for r in rows_b1:
+                await db.delete(r)
+            await db.commit()
+
+        # 场景 B2：全部 4 名队员（2,3,4,5）均命中次数已满 -> 不被 on_error="continue" 跳过，判 QUOTA_EXHAUSTED 且冷却全部 4 名队员
+        run_b2, _ = await _run_exhaust({2, 3, 4, 5})
+        assert run_b2.status == PlaybookRunStatus.QUOTA_EXHAUSTED
+        async with raw_factory() as db:
+            rows_b2 = (
+                await db.execute(
+                    select(PlaybookQuotaCooldown)
+                    .where(PlaybookQuotaCooldown.playbook_id == pb_id)
+                    .order_by(PlaybookQuotaCooldown.account_id.asc())
+                )
+            ).scalars().all()
+            assert [(r.scope_type, r.account_id) for r in rows_b2] == [
+                ("account", 2),
+                ("account", 3),
+                ("account", 4),
+                ("account", 5),
+            ]
+    finally:
+        await engine.dispose()
+
+
+# ==============================================================================
+# 4. 3-5 人动态组队与路人蹭车全场景仿真 E2E 回归
+# ==============================================================================
+
+
+async def _create_custom_tianlan_playbook(
+    raw_factory,
+    *,
+    member_ids: list[int],
+    members_min_count: Optional[int] = None,
+    override_wait_timeout: Optional[float] = None,
+    override_join_reply_timeout: Optional[float] = None,
+    override_lure_reply_timeout: Optional[float] = None,
+) -> int:
+    tl_pb = _load_tianlan_playbook_dict()
+    assert tl_pb.pop("group_name") == "修仙"
+    assert tl_pb.get("bot_identifier") == "hantianzun*_bot"
+    tl_pb["steps"] = _shorten_step_delays(tl_pb["steps"])
+    if override_wait_timeout is not None:
+        for st in tl_pb["steps"]:
+            if st.get("type") == "wait":
+                st["duration_seconds"] = override_wait_timeout
+            elif st.get("type") == "loop":
+                for sub in st.get("steps") or []:
+                    if sub.get("type") == "wait":
+                        sub["duration_seconds"] = override_wait_timeout
+    if override_join_reply_timeout is not None:
+        for st in tl_pb["steps"]:
+            if st.get("id") == "members_join":
+                st["wait_reply"]["timeout_seconds"] = override_join_reply_timeout
+    if override_lure_reply_timeout is not None:
+        for st in tl_pb["steps"]:
+            if st.get("id") == "leader_lure":
+                st["wait_reply"]["timeout_seconds"] = override_lure_reply_timeout
+    tl_pb["roles"]["leader"]["selector"] = {"mode": "explicit", "account_ids": [1]}
+    tl_pb["roles"]["members"]["selector"] = {
+        "mode": "explicit",
+        "account_ids": member_ids,
+    }
+    if members_min_count is not None:
+        tl_pb["roles"]["members"]["min_count"] = members_min_count
+    async with raw_factory() as db:
+        db.add_all(_build_5_accounts())
+        await db.commit()
+        pb = await PlaybookService.create(
+            db,
+            owner_user_id=1,
+            group_id=1,
+            sync_scheduler=False,
+            **tl_pb,
+        )
+        await db.commit()
+        return pb.id
+
+
+@pytest.mark.asyncio
+async def test_e2e_dynamic_3_and_4_player_party_120s_departure(monkeypatch):
+    """验证 3 人与 4 人动态组队（无需满 5 人，未满 5 人等待 120s 自动启程不超时）均稳定通关。"""
+    for member_ids in ([2, 3], [2, 3, 4]):
+        _patch_fast_runtime(monkeypatch)
+        engine, raw_factory = await _make_db()
+        tracker = _TrackingSessionFactory(raw_factory)
+        try:
+            pb_id = await _create_custom_tianlan_playbook(
+                raw_factory, member_ids=member_ids
+            )
+            bus = _TianlanFakeBus(tracker=tracker)
+            _register_5_accounts_on_bus(bus)
+            party_size = 1 + len(member_ids)
+            st = {
+                "joined": 0,
+                "shrine_idx": 0,
+                "shrine_votes": 0,
+                "beast_idx": 0,
+                "beast_votes": 0,
+            }
+            rounds_plan = [
+                (BEAST_ACTION_BURROW, "遁地", ".封地"),
+                (BEAST_ACTION_POUNCE, "扑击", ".闪避"),
+                (BEAST_ACTION_HOWL, "音波低鸣", ".稳心"),
+            ]
+
+            def _on_send(b: _TianlanFakeBus, aid: int, mid: int, txt: str):
+                if txt == ".天澜草原":
+                    b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+                elif txt == ".同行":
+                    st["joined"] += 1
+                    b.post_bot_message(
+                        f"你加入了队伍（{st['joined'] + 1}/5，本周 0/2）。",
+                        reply_to_msg_id=mid,
+                    )
+                    if st["joined"] == len(member_ids):
+                        # 模拟 3-4 人满 120s 自动启程（异步延迟推送，验证 wait_shrine_prompt 稳定等待）
+                        async def _delayed_depart():
+                            await asyncio.sleep(0.08)
+                            b.post_bot_message(REAL_DEPARTURE_BROADCAST)
+                            b.post_bot_message(REAL_SHRINE_PROMPTS[0])
+
+                        asyncio.get_running_loop().create_task(_delayed_depart())
+                elif txt == ".潜行":
+                    b.post_bot_message("你主张潜行。", reply_to_msg_id=mid)
+                    st["shrine_votes"] += 1
+                    if st["shrine_votes"] == party_size:
+                        cur_s = st["shrine_idx"]
+                        st["shrine_votes"] = 0
+                        st["shrine_idx"] += 1
+                        b.post_bot_message(REAL_SHRINE_SETTLES[cur_s])
+                        if st["shrine_idx"] < 3:
+                            b.post_bot_message(REAL_SHRINE_PROMPTS[st["shrine_idx"]])
+                        else:
+                            b.post_bot_message(REAL_PURSUIT_BROADCAST)
+                elif txt == ".诱敌":
+                    assert aid == 1
+                    b.post_bot_message(REAL_LURE_REPLY, reply_to_msg_id=mid)
+                    b.post_bot_message(REAL_LURE_BROADCAST)
+                    desc, _, _ = rounds_plan[0]
+                    b.post_bot_message(
+                        f"【以鼎收兽·第1/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地 （圣兽气势 3，阵脚 3）"
+                    )
+                elif txt in (".封地", ".闪避", ".稳心"):
+                    assert aid in member_ids
+                    reply_map = {
+                        ".封地": "你准备封地。",
+                        ".闪避": "你准备闪避。",
+                        ".稳心": "你准备稳心。",
+                    }
+                    b.post_bot_message(reply_map[txt], reply_to_msg_id=mid)
+                    st["beast_votes"] += 1
+                    if st["beast_votes"] == len(member_ids):
+                        cur_b = st["beast_idx"]
+                        _, move_name, _ = rounds_plan[cur_b]
+                        st["beast_votes"] = 0
+                        st["beast_idx"] += 1
+                        b.post_bot_message(
+                            f"【第{cur_b + 1}回合】圣兽这一下是{move_name}，应对得当。"
+                        )
+                        if st["beast_idx"] < len(rounds_plan):
+                            desc, _, _ = rounds_plan[st["beast_idx"]]
+                            b.post_bot_message(
+                                f"【以鼎收兽·第{st['beast_idx'] + 1}/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地"
+                            )
+                        else:
+                            b.post_bot_message(REAL_EPILOGUE_BROADCAST)
+                            b.post_bot_message(REAL_SETTLE_BROADCAST)
+
+            bus.on_send = _on_send
+            monkeypatch.setattr(
+                me_module.telethon_manager,
+                "get_client",
+                lambda s, b=bus: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+            )
+            run = await PlaybookExecutor().trigger_run(
+                pb_id, 1, tracker, wait_completion=True
+            )
+            assert run is not None
+            assert run.status == PlaybookRunStatus.COMPLETED
+            assert tracker.active_sessions == 0
+
+            sent = [(aid, txt) for aid, _mid, txt in bus.sent_log]
+            # 1(.天澜草原) + len(members)(.同行) + 3*party_size(.潜行) + 1(.诱敌) + 3*len(members)(收兽)
+            expected_total = 1 + len(member_ids) + 3 * party_size + 1 + 3 * len(member_ids)
+            assert len(sent) == expected_total
+            assert all(aid in ([1] + member_ids) for aid, _ in sent)
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_e2e_hitchhike_normal_and_slow_passerby_voting(monkeypatch):
+    """验证我方 3 人开团 + 2 名群内路人正常发 .同行 蹭车凑满 5 人，且路人在圣殿与收兽阶段慢投票拖延迟结算仍稳定通关。"""
+    _patch_fast_runtime(monkeypatch)
+    engine, raw_factory = await _make_db()
+    tracker = _TrackingSessionFactory(raw_factory)
+    try:
+        pb_id = await _create_custom_tianlan_playbook(raw_factory, member_ids=[2, 3])
+        bus = _TianlanFakeBus(tracker=tracker)
+        _register_5_accounts_on_bus(bus)
+        # 模拟两名群内外部路人（非我方账号，仅通过 bus 发消息干扰）
+        bus.register_account(91, 9001, "PasserbyA", "路人甲")
+        bus.register_account(92, 9002, "PasserbyB", "路人乙")
+
+        st = {
+            "our_joined": 0,
+            "shrine_idx": 0,
+            "our_shrine_votes": 0,
+            "beast_idx": 0,
+            "our_beast_votes": 0,
+        }
+        rounds_plan = [
+            (BEAST_ACTION_BURROW, "遁地"),
+            (BEAST_ACTION_POUNCE, "扑击"),
+            (BEAST_ACTION_HOWL, "音波低鸣"),
+        ]
+
+        def _on_send(b: _TianlanFakeBus, aid: int, mid: int, txt: str):
+            if aid in (91, 92):
+                return
+            if txt == ".天澜草原":
+                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+            elif txt == ".同行":
+                st["our_joined"] += 1
+                if st["our_joined"] == 1:
+                    b.post_bot_message("你加入了队伍（2/5，本周 0/2）。", reply_to_msg_id=mid)
+                    # 路人甲在中途抢先 .同行 蹭车
+                    p1_mid = b.post_user_message(91, ".同行")
+                    b.post_bot_message("你加入了队伍（3/5，本周 0/2）。", reply_to_msg_id=p1_mid)
+                elif st["our_joined"] == 2:
+                    b.post_bot_message("你加入了队伍（4/5，本周 0/2）。", reply_to_msg_id=mid)
+                    # 路人乙补齐第 5 人，触发 25 秒启程
+                    async def _passerby_fill_and_depart():
+                        await asyncio.sleep(0.05)
+                        p2_mid = b.post_user_message(92, ".同行")
+                        b.post_bot_message(REAL_JOIN_FULL_REPLY, reply_to_msg_id=p2_mid)
+                        await asyncio.sleep(0.05)
+                        b.post_bot_message(
+                            "【天澜草原】@SongYum、@CqdOps、@PasserbyA、@MemberTwo、@PasserbyB 一行进了草原。"
+                        )
+                        b.post_bot_message(REAL_SHRINE_PROMPTS[0])
+
+                    asyncio.get_running_loop().create_task(_passerby_fill_and_depart())
+            elif txt == ".潜行":
+                b.post_bot_message("你主张潜行。", reply_to_msg_id=mid)
+                st["our_shrine_votes"] += 1
+                if st["our_shrine_votes"] == 3:
+                    cur_s = st["shrine_idx"]
+                    st["our_shrine_votes"] = 0
+                    st["shrine_idx"] += 1
+
+                    # 模拟路人慢投票（拖延后再出结算与下一站/圣女追杀）
+                    async def _slow_passerby_shrine(s_idx: int, next_idx: int):
+                        await asyncio.sleep(0.08)
+                        p1m = b.post_user_message(91, ".潜行")
+                        b.post_bot_message("你主张潜行。", reply_to_msg_id=p1m)
+                        p2m = b.post_user_message(92, ".潜行")
+                        b.post_bot_message("你主张潜行。", reply_to_msg_id=p2m)
+                        b.post_bot_message(REAL_SHRINE_SETTLES[s_idx])
+                        if next_idx < 3:
+                            b.post_bot_message(REAL_SHRINE_PROMPTS[next_idx])
+                        else:
+                            b.post_bot_message(REAL_PURSUIT_BROADCAST)
+
+                    asyncio.get_running_loop().create_task(
+                        _slow_passerby_shrine(cur_s, st["shrine_idx"])
+                    )
+            elif txt == ".诱敌":
+                b.post_bot_message(REAL_LURE_REPLY, reply_to_msg_id=mid)
+                b.post_bot_message(REAL_LURE_BROADCAST)
+                desc, _ = rounds_plan[0]
+                b.post_bot_message(
+                    f"【以鼎收兽·第1/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地 （圣兽气势 3，阵脚 3）"
+                )
+            elif txt in (".封地", ".闪避", ".稳心"):
+                assert aid in (2, 3)
+                reply_map = {
+                    ".封地": "你准备封地。",
+                    ".闪避": "你准备闪避。",
+                    ".稳心": "你准备稳心。",
+                }
+                b.post_bot_message(reply_map[txt], reply_to_msg_id=mid)
+                st["our_beast_votes"] += 1
+                if st["our_beast_votes"] == 2:
+                    cur_b = st["beast_idx"]
+                    st["our_beast_votes"] = 0
+                    st["beast_idx"] += 1
+
+                    async def _slow_passerby_beast(b_idx: int, next_b: int, cmd: str):
+                        await asyncio.sleep(0.08)
+                        p1m = b.post_user_message(91, cmd)
+                        b.post_bot_message(reply_map[cmd], reply_to_msg_id=p1m)
+                        p2m = b.post_user_message(92, cmd)
+                        b.post_bot_message(reply_map[cmd], reply_to_msg_id=p2m)
+                        _, move_name = rounds_plan[b_idx]
+                        b.post_bot_message(
+                            f"【第{b_idx + 1}回合】圣兽这一下是{move_name}，4/4 人应对得当。"
+                        )
+                        if next_b < len(rounds_plan):
+                            desc, _ = rounds_plan[next_b]
+                            b.post_bot_message(
+                                f"【以鼎收兽·第{next_b + 1}/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地"
+                            )
+                        else:
+                            b.post_bot_message(REAL_EPILOGUE_BROADCAST)
+                            b.post_bot_message(REAL_SETTLE_BROADCAST)
+
+                    asyncio.get_running_loop().create_task(
+                        _slow_passerby_beast(cur_b, st["beast_idx"], txt)
+                    )
+
+        bus.on_send = _on_send
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s, b=bus: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+        )
+        run = await PlaybookExecutor().trigger_run(pb_id, 1, tracker, wait_completion=True)
+        assert run is not None
+        assert run.status == PlaybookRunStatus.COMPLETED
+        our_sent = [(aid, txt) for aid, _mid, txt in bus.sent_log if aid in (1, 2, 3)]
+        # 我方 3 人：1(.天澜草原) + 2(.同行) + 9(.潜行) + 1(.诱敌) + 6(收兽) = 19 条
+        assert len(our_sent) == 19
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_e2e_hitchhike_passerby_snatches_slots_no_false_join_on_departure_broadcast(
+    monkeypatch,
+):
+    """
+    验证路人抢坑导致我方末尾小号入队失败（含提前启程广播防误判）：
+    我方 1 + [2,3,4,5]，在 2,3 入队后 2 名路人抢满 4/5 与 5/5 坑并立即广播启程与第 1 站；
+    4 收到「队伍已满」、5 收到「已启程，无法加入」，绝不因启程广播误判 4/5 入队成功；
+    后续仅 [1,2,3] 参与圣殿投票、[2,3] 参与收兽，4/5 零后续发信并稳定通关。
+    """
+    _patch_fast_runtime(monkeypatch)
+    engine, raw_factory = await _make_db()
+    tracker = _TrackingSessionFactory(raw_factory)
+    try:
+        pb_id = await _create_custom_tianlan_playbook(
+            raw_factory,
+            member_ids=[2, 3, 4, 5],
+            override_join_reply_timeout=0.15,
+        )
+        bus = _TianlanFakeBus(tracker=tracker)
+        _register_5_accounts_on_bus(bus)
+        bus.register_account(91, 9001, "PasserbyA", "路人甲")
+        bus.register_account(92, 9002, "PasserbyB", "路人乙")
+
+        st = {
+            "our_join_ok": 0,
+            "shrine_idx": 0,
+            "shrine_votes": 0,
+            "beast_idx": 0,
+            "beast_votes": 0,
+        }
+        rounds_plan = [
+            (BEAST_ACTION_BURROW, "遁地"),
+            (BEAST_ACTION_POUNCE, "扑击"),
+            (BEAST_ACTION_HOWL, "音波低鸣"),
+        ]
+
+        def _on_send(b: _TianlanFakeBus, aid: int, mid: int, txt: str):
+            if aid in (91, 92):
+                return
+            if txt == ".天澜草原":
+                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+            elif txt == ".同行":
+                if aid in (2, 3):
+                    st["our_join_ok"] += 1
+                    b.post_bot_message(
+                        f"你加入了队伍（{st['our_join_ok'] + 1}/5，本周 0/2）。",
+                        reply_to_msg_id=mid,
+                    )
+                    if aid == 3:
+                        # 2 名路人立刻抢满最后 2 个坑，并在我方 4/5 发 .同行前/期间直接触发启程广播与第 1 站！
+                        p1 = b.post_user_message(91, ".同行")
+                        b.post_bot_message("你加入了队伍（4/5，本周 0/2）。", reply_to_msg_id=p1)
+                        p2 = b.post_user_message(92, ".同行")
+                        b.post_bot_message(REAL_JOIN_FULL_REPLY, reply_to_msg_id=p2)
+                        b.post_bot_message(
+                            "【天澜草原】@SongYum、@CqdOps、@MemberTwo、@PasserbyA、@PasserbyB 一行进了草原。"
+                        )
+                        b.post_bot_message(REAL_SHRINE_PROMPTS[0])
+                elif aid == 4:
+                    # 即便前面刚发出启程广播与第 1 站，4 收到「队伍已满」直回，绝不可误判入队成功
+                    b.post_bot_message("【天澜草原】队伍已满，无法加入。", reply_to_msg_id=mid)
+                elif aid == 5:
+                    # 5 发 .同行 后群内已存在启程广播与第 1 站且 Bot 静默不直回：验证绝不误匹配群广播判入队成功
+                    b.post_bot_message(
+                        "【天澜草原】@SongYum、@CqdOps、@MemberTwo、@PasserbyA、@PasserbyB 一行进了草原。"
+                    )
+            elif txt == ".潜行":
+                assert aid in (1, 2, 3), f"未入队小号 {aid} 误参与圣殿投票！"
+                b.post_bot_message("你主张潜行。", reply_to_msg_id=mid)
+                st["shrine_votes"] += 1
+                if st["shrine_votes"] == 3:
+                    cur_s = st["shrine_idx"]
+                    st["shrine_votes"] = 0
+                    st["shrine_idx"] += 1
+                    b.post_bot_message(REAL_SHRINE_SETTLES[cur_s])
+                    if st["shrine_idx"] < 3:
+                        b.post_bot_message(REAL_SHRINE_PROMPTS[st["shrine_idx"]])
+                    else:
+                        b.post_bot_message(REAL_PURSUIT_BROADCAST)
+            elif txt == ".诱敌":
+                assert aid == 1
+                b.post_bot_message(REAL_LURE_REPLY, reply_to_msg_id=mid)
+                b.post_bot_message(REAL_LURE_BROADCAST)
+                desc, _ = rounds_plan[0]
+                b.post_bot_message(
+                    f"【以鼎收兽·第1/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地 （圣兽气势 3，阵脚 3）"
+                )
+            elif txt in (".封地", ".闪避", ".稳心"):
+                assert aid in (2, 3), f"仅已入队小号 (2,3) 可参与收兽，收到 aid={aid}"
+                reply_map = {
+                    ".封地": "你准备封地。",
+                    ".闪避": "你准备闪避。",
+                    ".稳心": "你准备稳心。",
+                }
+                b.post_bot_message(reply_map[txt], reply_to_msg_id=mid)
+                st["beast_votes"] += 1
+                if st["beast_votes"] == 2:
+                    cur_b = st["beast_idx"]
+                    _, move_name = rounds_plan[cur_b]
+                    st["beast_votes"] = 0
+                    st["beast_idx"] += 1
+                    b.post_bot_message(
+                        f"【第{cur_b + 1}回合】圣兽这一下是{move_name}，4/4 人应对得当。"
+                    )
+                    if st["beast_idx"] < len(rounds_plan):
+                        desc, _ = rounds_plan[st["beast_idx"]]
+                        b.post_bot_message(
+                            f"【以鼎收兽·第{st['beast_idx'] + 1}/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地"
+                        )
+                    else:
+                        b.post_bot_message(REAL_EPILOGUE_BROADCAST)
+                        b.post_bot_message(REAL_SETTLE_BROADCAST)
+
+        bus.on_send = _on_send
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s, b=bus: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+        )
+        run = await PlaybookExecutor().trigger_run(pb_id, 1, tracker, wait_completion=True)
+        assert run is not None
+        assert run.status == PlaybookRunStatus.COMPLETED
+        # 4 和 5 仅发过 1 次 .同行，绝无后续圣殿/收兽发信
+        assert [txt for aid, _mid, txt in bus.sent_log if aid == 4] == [".同行"]
+        assert [txt for aid, _mid, txt in bus.sent_log if aid == 5] == [".同行"]
+        # 实际入队我方成员：1(1+3+1=5), 2(1+3+3=7), 3(1+3+3=7)
+        assert len([1 for aid, _mid, _txt in bus.sent_log if aid == 1]) == 5
+        assert len([1 for aid, _mid, _txt in bus.sent_log if aid == 2]) == 7
+        assert len([1 for aid, _mid, _txt in bus.sent_log if aid == 3]) == 7
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_e2e_hitchhike_extreme_4_passersby_fill_all_slots_leader_only_in_party(
+    monkeypatch,
+):
+    """
+    极端场景：4 名路人瞬间抢满全部 4 个坑，我方小号全部入队失败（0 小号入队，仅队长进本）：
+    - 子场景 A：队长抢到 .诱敌 -> members_beast_action 与 party_beast_action 均跳过，队长静候路人收兽通关。
+    - 子场景 B：路人抢发 .诱敌 -> party_beast_action 激活，仅队长（party_all=[1]）参与收兽并通关。
+    """
+    for passerby_snatches_lure in (False, True):
+        _patch_fast_runtime(monkeypatch)
+        engine, raw_factory = await _make_db()
+        tracker = _TrackingSessionFactory(raw_factory)
+        try:
+            pb_id = await _create_custom_tianlan_playbook(
+                raw_factory, member_ids=[2, 3]
+            )
+            bus = _TianlanFakeBus(tracker=tracker)
+            _register_5_accounts_on_bus(bus)
+            bus.register_account(91, 9001, "PasserbyA", "路人甲")
+
+            st = {"shrine_idx": 0, "beast_idx": 0}
+            rounds_plan = [
+                (BEAST_ACTION_BURROW, "遁地"),
+                (BEAST_ACTION_POUNCE, "扑击"),
+                (BEAST_ACTION_HOWL, "音波低鸣"),
+            ]
+
+            def _on_send(b: _TianlanFakeBus, aid: int, mid: int, txt: str):
+                if aid == 91:
+                    return
+                if txt == ".天澜草原":
+                    b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+                    # 4 名路人立刻占满所有坑并启程
+                    b.post_bot_message(
+                        "【天澜草原】@SongYum、@PasserbyA、@P2、@P3、@P4 一行进了草原。"
+                    )
+                    b.post_bot_message(REAL_SHRINE_PROMPTS[0])
+                elif txt == ".同行":
+                    b.post_bot_message("【天澜草原】人数已满，无法加入。", reply_to_msg_id=mid)
+                elif txt == ".潜行":
+                    assert aid == 1, "仅队长入本，小号绝不可投票"
+                    b.post_bot_message("你主张潜行。", reply_to_msg_id=mid)
+                    cur_s = st["shrine_idx"]
+                    st["shrine_idx"] += 1
+                    b.post_bot_message(REAL_SHRINE_SETTLES[cur_s])
+                    if st["shrine_idx"] < 3:
+                        b.post_bot_message(REAL_SHRINE_PROMPTS[st["shrine_idx"]])
+                    else:
+                        b.post_bot_message(REAL_PURSUIT_BROADCAST)
+                        if passerby_snatches_lure:
+                            p_mid = b.post_user_message(91, ".诱敌")
+                            b.post_bot_message("你引开了两位仙师。", reply_to_msg_id=p_mid)
+                            b.post_bot_message(
+                                "【诱敌】@PasserbyA 化作一道遁光往东北去了，两位大仙师果然追了上去。"
+                            )
+                            desc, _ = rounds_plan[0]
+                            b.post_bot_message(
+                                f"【以鼎收兽·第1/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地"
+                            )
+                elif txt == ".诱敌":
+                    assert aid == 1
+                    if passerby_snatches_lure:
+                        b.post_bot_message("【天澜草原】已有人诱敌，无法重复诱敌。", reply_to_msg_id=mid)
+                    else:
+                        b.post_bot_message(REAL_LURE_REPLY, reply_to_msg_id=mid)
+                        b.post_bot_message(REAL_LURE_BROADCAST)
+
+                        # 4 名路人自行完成 3 回合收兽并触发最终结算
+                        async def _passersby_finish_beast():
+                            for idx, (desc, move_name) in enumerate(rounds_plan):
+                                await asyncio.sleep(0.04)
+                                b.post_bot_message(
+                                    f"【以鼎收兽·第{idx + 1}/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地"
+                                )
+                                await asyncio.sleep(0.04)
+                                b.post_bot_message(
+                                    f"【第{idx + 1}回合】圣兽这一下是{move_name}，4/4 人应对得当。"
+                                )
+                            b.post_bot_message(REAL_EPILOGUE_BROADCAST)
+                            b.post_bot_message(REAL_SETTLE_BROADCAST)
+
+                        asyncio.get_running_loop().create_task(_passersby_finish_beast())
+                elif txt in (".封地", ".闪避", ".稳心"):
+                    assert passerby_snatches_lure is True, "队长已诱敌且0小号入队时我方不得发收兽招式"
+                    assert aid == 1, "仅队长在 party_all 中参与收兽"
+                    reply_map = {
+                        ".封地": "你准备封地。",
+                        ".闪避": "你准备闪避。",
+                        ".稳心": "你准备稳心。",
+                    }
+                    b.post_bot_message(reply_map[txt], reply_to_msg_id=mid)
+                    cur_b = st["beast_idx"]
+                    _, move_name = rounds_plan[cur_b]
+                    st["beast_idx"] += 1
+                    b.post_bot_message(
+                        f"【第{cur_b + 1}回合】圣兽这一下是{move_name}，4/4 人应对得当。"
+                    )
+                    if st["beast_idx"] < len(rounds_plan):
+                        desc, _ = rounds_plan[st["beast_idx"]]
+                        b.post_bot_message(
+                            f"【以鼎收兽·第{st['beast_idx'] + 1}/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地"
+                        )
+                    else:
+                        b.post_bot_message(REAL_EPILOGUE_BROADCAST)
+                        b.post_bot_message(REAL_SETTLE_BROADCAST)
+
+            bus.on_send = _on_send
+            monkeypatch.setattr(
+                me_module.telethon_manager,
+                "get_client",
+                lambda s, b=bus: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+            )
+            run = await PlaybookExecutor().trigger_run(
+                pb_id, 1, tracker, wait_completion=True
+            )
+            assert run is not None
+            assert run.status == PlaybookRunStatus.COMPLETED
+            leader_cmds = [txt for aid, _mid, txt in bus.sent_log if aid == 1]
+            if passerby_snatches_lure:
+                assert leader_cmds == [
+                    ".天澜草原",
+                    ".潜行",
+                    ".潜行",
+                    ".潜行",
+                    ".诱敌",
+                    ".封地",
+                    ".闪避",
+                    ".稳心",
+                ]
+            else:
+                assert leader_cmds == [".天澜草原", ".潜行", ".潜行", ".潜行", ".诱敌"]
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_e2e_hitchhike_passerby_snatches_lure_direct_reject_and_silent_timeout(
+    monkeypatch,
+):
+    """
+    验证圣女追杀阶段路人抢发 .诱敌的两种边界情形：
+    - 情形 A（直回拒绝）：路人先发 .诱敌 并播报第 1 回合，队长发 .诱敌 收到「已有人诱敌」直回拒绝。
+    - 情形 B（静默超时）：路人先发 .诱敌 并播报第 1 回合，队长发 .诱敌 后 Bot 静默无回复直至超时。
+    两种情形均绝不可把路人诱敌播报或第 1 回合广播误判为队长诱敌成功，且包含队长在内的 party_all 正常参与全部收兽回合。
+    """
+    for silent_timeout in (False, True):
+        _patch_fast_runtime(monkeypatch)
+        engine, raw_factory = await _make_db()
+        tracker = _TrackingSessionFactory(raw_factory)
+        try:
+            pb_id = await _create_custom_tianlan_playbook(
+                raw_factory,
+                member_ids=[2, 3],
+                override_lure_reply_timeout=0.15 if silent_timeout else None,
+            )
+            bus = _TianlanFakeBus(tracker=tracker)
+            _register_5_accounts_on_bus(bus)
+            bus.register_account(91, 9001, "PasserbyA", "路人甲")
+
+            st = {
+                "joined": 0,
+                "shrine_idx": 0,
+                "shrine_votes": 0,
+                "beast_idx": 0,
+                "beast_votes": 0,
+                "beast_voters": [],
+            }
+            rounds_plan = [
+                (BEAST_ACTION_BURROW, "遁地"),
+                (BEAST_ACTION_POUNCE, "扑击"),
+                (BEAST_ACTION_HOWL, "音波低鸣"),
+            ]
+
+            def _on_send(b: _TianlanFakeBus, aid: int, mid: int, txt: str):
+                if aid == 91:
+                    return
+                if txt == ".天澜草原":
+                    b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+                elif txt == ".同行":
+                    st["joined"] += 1
+                    b.post_bot_message(
+                        f"你加入了队伍（{st['joined'] + 1}/5，本周 0/2）。",
+                        reply_to_msg_id=mid,
+                    )
+                    if st["joined"] == 2:
+                        p_mid = b.post_user_message(91, ".同行")
+                        b.post_bot_message("你加入了队伍（4/5，本周 0/2）。", reply_to_msg_id=p_mid)
+                        b.post_bot_message(
+                            "【天澜草原】@SongYum、@CqdOps、@MemberTwo、@PasserbyA 一行进了草原。"
+                        )
+                        b.post_bot_message(REAL_SHRINE_PROMPTS[0])
+                elif txt == ".潜行":
+                    b.post_bot_message("你主张潜行。", reply_to_msg_id=mid)
+                    st["shrine_votes"] += 1
+                    if st["shrine_votes"] == 3:
+                        cur_s = st["shrine_idx"]
+                        st["shrine_votes"] = 0
+                        st["shrine_idx"] += 1
+                        b.post_bot_message(REAL_SHRINE_SETTLES[cur_s])
+                        if st["shrine_idx"] < 3:
+                            b.post_bot_message(REAL_SHRINE_PROMPTS[st["shrine_idx"]])
+                        else:
+                            b.post_bot_message(REAL_PURSUIT_BROADCAST)
+                            # 路人抢先发出 .诱敌，Bot 广播路人诱敌 + 立即出第 1 回合题面
+                            p_lure = b.post_user_message(91, ".诱敌")
+                            b.post_bot_message("你引开了两位仙师。", reply_to_msg_id=p_lure)
+                            b.post_bot_message(
+                                "【诱敌】@PasserbyA 化作一道遁光往东北去了，两位大仙师果然追了上去。"
+                            )
+                            desc, _ = rounds_plan[0]
+                            b.post_bot_message(
+                                f"【以鼎收兽·第1/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地 （圣兽气势 3，阵脚 3）"
+                            )
+                elif txt == ".诱敌":
+                    assert aid == 1
+                    if not silent_timeout:
+                        b.post_bot_message(
+                            "【天澜草原】已有道友诱敌，无法重复诱敌。",
+                            reply_to_msg_id=mid,
+                        )
+                    # silent_timeout=True 时 Bot 不直回任何消息，验证仅等待超时且绝不误匹配路人播报或第 1 回合广播
+                elif txt in (".封地", ".闪避", ".稳心"):
+                    reply_map = {
+                        ".封地": "你准备封地。",
+                        ".闪避": "你准备闪避。",
+                        ".稳心": "你准备稳心。",
+                    }
+                    b.post_bot_message(reply_map[txt], reply_to_msg_id=mid)
+                    st["beast_votes"] += 1
+                    st["beast_voters"].append((st["beast_idx"] + 1, aid, txt))
+                    if st["beast_votes"] == 3:
+                        cur_b = st["beast_idx"]
+                        _, move_name = rounds_plan[cur_b]
+                        st["beast_votes"] = 0
+                        st["beast_idx"] += 1
+                        b.post_bot_message(
+                            f"【第{cur_b + 1}回合】圣兽这一下是{move_name}，3/3 人应对得当。"
+                        )
+                        if st["beast_idx"] < len(rounds_plan):
+                            desc, _ = rounds_plan[st["beast_idx"]]
+                            b.post_bot_message(
+                                f"【以鼎收兽·第{st['beast_idx'] + 1}/4回合】{desc}\n60 秒内：.闪避 / .稳心 / .封地"
+                            )
+                        else:
+                            b.post_bot_message(REAL_EPILOGUE_BROADCAST)
+                            b.post_bot_message(REAL_SETTLE_BROADCAST)
+
+            bus.on_send = _on_send
+            monkeypatch.setattr(
+                me_module.telethon_manager,
+                "get_client",
+                lambda s, b=bus: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+            )
+            run = await PlaybookExecutor().trigger_run(
+                pb_id, 1, tracker, wait_completion=True
+            )
+            assert run is not None
+            assert run.status == PlaybookRunStatus.COMPLETED
+            # 确认包含队长(1)在内的我方全员 [1, 2, 3] 完整参与了全部 3 回合收兽
+            assert st["beast_voters"] == [
+                (1, 1, ".封地"),
+                (1, 2, ".封地"),
+                (1, 3, ".封地"),
+                (2, 1, ".闪避"),
+                (2, 2, ".闪避"),
+                (2, 3, ".闪避"),
+                (3, 1, ".稳心"),
+                (3, 2, ".稳心"),
+                (3, 3, ".稳心"),
+            ]
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_e2e_insufficient_players_disband_early_exit(monkeypatch):
+    """验证 2 人开团带路人（members.min_count=1）若无路人蹭车、2 分钟后 Bot 播报人数不足解散时精准早退判 FAILED 且不扣周配额。"""
+    _patch_fast_runtime(monkeypatch)
+    engine, raw_factory = await _make_db()
+    tracker = _TrackingSessionFactory(raw_factory)
+    try:
+        pb_id = await _create_custom_tianlan_playbook(
+            raw_factory,
+            member_ids=[2],
+            members_min_count=1,
+        )
+        bus = _TianlanFakeBus(tracker=tracker)
+        _register_5_accounts_on_bus(bus)
+
+        def _on_send(b: _TianlanFakeBus, aid: int, mid: int, txt: str):
+            if txt == ".天澜草原":
+                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+            elif txt == ".同行":
+                b.post_bot_message("你加入了队伍（2/5，本周 0/2）。", reply_to_msg_id=mid)
+                # 无人继续蹭车，2 分钟后 Bot 广播人数不足解散
+                b.post_bot_message("【天澜草原】集结时间已到，人数不足，本次队伍已解散。")
+
+        bus.on_send = _on_send
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s, b=bus: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+        )
+        run = await PlaybookExecutor().trigger_run(pb_id, 1, tracker, wait_completion=True)
+        assert run is not None
+        assert run.status == PlaybookRunStatus.FAILED
+        # 确认不消耗本地周配额
+        async with raw_factory() as db:
+            pb = (
+                await db.execute(select(Playbook).where(Playbook.id == pb_id))
+            ).scalar_one()
+            q = await get_playbook_quota_status(db, pb)
+            assert q.used_count == 0
+            assert q.is_exhausted is False
     finally:
         await engine.dispose()

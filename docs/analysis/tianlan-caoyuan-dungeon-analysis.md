@@ -1,26 +1,27 @@
-# 「天澜草原」5 人周常副本机制分析与自动化方案
+# 「天澜草原」3–5 人动态组队与蹭车兼容副本机制分析与自动化方案
 
 > 分析来源：用户提供的群聊实录截图（`天澜草原.png` 及 3 张圣兽动作应对实录图；游戏 Bot：`韩天尊`）  
-> 分析日期：2026-12-26  
-> 对照基线：`telegram-assistant` 现有 Playbook 引擎（`app/schemas/playbook.py`、`app/services/playbook_service.py`、`app/workers/playbook_executor.py`、`docs/command-sets/fanren-xiuxian-template.v1.json`）
+> 分析日期：2026-12-26（含 3–5 人动态组队与「我方开团、允许群内路人 `.同行` 蹭车」场景改造）  
+> 对照基线：`telegram-assistant` 现有 Playbook 引擎（`app/schemas/playbook.py`、`app/services/playbook_service.py`、`app/workers/playbook_executor.py`、`docs/command-sets/fanren-xiuxian-template.v1.json`、`docs/command-sets/tianlan-caoyuan-only.v1.json`）
 
 ---
 
 ## 1. 副本概览与准入规则
 
-「天澜草原」是一个**3–5 人跨主魂协作、四阶段（集结启程 → 三座圣殿潜行/斩哨 → 圣女追杀诱敌分兵 → 以鼎收兽三选一回合战）**的周常副本。自动化模板按用户确认的 **5 人满编团（1 队长大号 + 4 副本小号）** 设计。
+「天澜草原」是一个**3–5 人跨主魂协作、四阶段（集结启程 → 三座圣殿潜行/斩哨 → 圣女追杀诱敌分兵 → 以鼎收兽三选一回合战）**的周常副本。自动化模板现已改造为 **3–5 人动态组队 + 我方开团允许群内路人发 `.同行` 蹭车兼容** 方案（默认 `leader(1) + members(min_count=2, limit=4)`），100% 复用现有通用 Playbook 引擎原语，零后端/前端代码改动。
 
 | 维度 | 规则详情（实录提取） | 自动化模板配置 / 备注 |
 | --- | --- | --- |
-| **参与人数** | **3–5 人**（满 5 人后 25 秒自动启程） | 模板固定配置 `leader(1) + members(4)` 满 5 人团，避免手动催促发车 |
+| **参与人数** | **3–5 人**（满 5 人 25 秒自动启程；3–4 人等满 120 秒自动启程） | 默认 `leader(min_count=1, limit=1)` + `members(min_count=2, limit=4)`，开箱安全支持 3–5 人动态组队；所有后续步骤均引用动态分组，若需「2 号开团带路人」，在后台将 `members.min_count` 调为 `1` 即可无缝兼容；单号 1 人带路人受引擎 `PlaybookRoleConfig.min_count >= 1` 硬约束（不改引擎） |
 | **境界要求** | **元婴以上** | 原文为「元婴以上，不同主魂，3–5 人」 |
-| **主魂限制** | **不同主魂**（同主魂小号不可同队） | 需在标签池中配置分属 5 个不同主魂的账号 |
-| **周常配额** | **每主魂每周 2 次有奖（打满不可再入）** | `quota_period="weekly"`、`quota_max_runs=2`、`quota_exhausted_scope="account"` |
-| **集结时限** | 发起后 **2 分钟内（120 秒）** 发 `.同行` 加入；满 5 人 **25 秒后启程** | 期间队长可 `.请离 @道友` 换人；实录无主动解散指令 |
-| **三座圣殿时限** | 每站 **90 秒内** 全员投票 `.潜行` 或 `.斩哨` | 用户确认全程固定 `.潜行`，保留 `vars.shrine_action` 支持后续按需切换 |
-| **圣女追杀时限** | **60 秒内** 可有 1 人 `.诱敌` 引开两位仙师 | 用户确认由**队长（大号）**独占执行 `.诱敌`，后续不参与收兽回合 |
-| **以鼎收兽时限** | 每回合 **60 秒内** 其余 4 人发送 `.闪避` / `.稳心` / `.封地` | 动态总回合数 **3–5 回合**；圣兽气势归 0 时立即提前收兽通关 |
-| **全流程消息量** | 5 人团完整一局：**33 条（3 回合）/ 37 条（4 回合）/ 41 条（5 回合）** | 建议单群与全局发送限流调整至 `>=45`（或 `0` 不限），同群错峰单开 |
+| **主魂限制** | **不同主魂**（同主魂小号不可同队） | 需在标签池中配置分属不同主魂的账号 |
+| **周常配额** | **每主魂每周 2 次有奖（打满不可再入）** | `quota_period="weekly"`、`quota_max_runs=2`、`quota_exhausted_scope="account"`（单小号打满仅精准冷却该号，其余入队成员继续成团；全员打满触达 `min_success` 下限时按 `QUOTA_EXHAUSTED` 中止） |
+| **集结时限** | 发起后 **2 分钟内（120 秒）** 发 `.同行` 加入；满 5 人 **25 秒后启程**，未满 5 人（3–4 人）满 120 秒启程，不足 3 人解散 | `members_join` 改用 `min_success=1` + `on_error="continue"` 双写 `joined_members`/`party_all`；`wait_shrine_prompt.duration_seconds=180` 覆盖 120s 自动启程，`early_exit_keywords` 增 `"人数不足"` |
+| **三座圣殿时限** | 每站 **90 秒内** 全员投票 `.潜行` 或 `.斩哨` | 仅实际成功入队的我方账号（`target_group="party_all"`）投票，默认 `.潜行`（支持 `vars.shrine_action` 切 `.斩哨`）；`wait_shrine_prompt=180s`、`wait_saintess_pursuit=150s` 兼容路人拖满 90 秒慢投票 |
+| **圣女追杀时限** | **60 秒内** 可有 1 人 `.诱敌` 引开两位仙师 | `leader_lure` 尝试 `.诱敌` 并写 `save_success_accounts_to="lure_actor"`（`on_error="continue"`）；被路人抢发 `.诱敌` 时绝不误中止 |
+| **以鼎收兽时限** | 每回合 **60 秒内** 未诱敌成员发送 `.闪避` / `.稳心` / `.封地` | 动态总回合数 **3–5 回合**，气势归 0 提前收兽；按 `lure_actor_count` 与 `joined_members_count` 互斥分流（队长诱敌成功仅 `joined_members` 出招；路人抢诱敌或无人诱敌时含队长在内的 `party_all` 正常参与；0 小号入队且队长已诱敌时跳过发招静候结算）；`wait_beast_prompt=120s`、`wait_final_settle=120s` |
+| **互斥锁 TTL** | 全流程最坏约 12–13 分钟（120s 集结 + 3×90s 慢投票 + 60s 诱敌 + 5×60s 慢收兽） | `max_lock_ttl_seconds` 由 `900` 放宽至 `1200`（20 分钟） |
+| **全流程消息量** | 5 人团常规 3–4 回合 **33–37 条**、满 5 回合 **41 条**；静态容量评估含诱敌失败补位分支最坏 **46 条/群、10 条/号** | 建议单群与全局发送限流调整至 `>=50`（或 `0` 不限），同群错峰单开 |
 
 ---
 
@@ -28,48 +29,54 @@
 
 ```mermaid
 flowchart TD
-    S0["阶段 0：发起集结<br/>队长发 .天澜草原（限时 2 分钟）"] --> S1["4 名队员依次发 .同行<br/>满 5/5 人触发 25 秒启程倒计时"]
-    S1 --> S2["启程播报：一行进了草原<br/>进入三座圣殿循环"]
-    S2 --> H1["阶段 1：三座圣殿（第 1~3 站）<br/>白狼圣殿 → 青羊圣殿 → 金鹰圣殿"]
-    H1 --> H2["全员 5 人 90s 内投票<br/>默认 .潜行（支持 vars.shrine_action）"]
+    S0["阶段 0：发起集结<br/>队长发 .天澜草原（限时 2 分钟）<br/>save_success_accounts_to: party_all"] --> S1["members_join（min_success=1, on_error=continue）<br/>我方小号依次 .同行，允许路人蹭车/抢坑<br/>save: joined_members / append: party_all"]
+    S1 --> S2["等待启程与第 1 站（180s 超时）<br/>5 人 25s 启程 / 3-4 人 120s 启程"]
+    S2 -- "命中 人数不足/已解散" --> FAIL["early_exit 提前中止<br/>verify_early_exit 判 FAILED（不扣周配额）"]
+    S2 -- "第 1 站题面到达" --> H1["阶段 1：三座圣殿（第 1~3 站）<br/>白狼圣殿 → 青羊圣殿 → 金鹰圣殿"]
+    H1 --> H2["vote_shrine（target_group=party_all）<br/>仅实际入队的我方账号投票（默认 .潜行）<br/>下站等待 180s 兼容路人 90s 慢投票"]
     H2 --> H3{"第 3 站结算完成 ?"}
     H3 -- "否（第 1~2 站）" --> H1
-    H3 -- "是" --> P1["阶段 2：圣女追杀<br/>林银屏与两位大仙师现身"]
-    P1 --> P2["队长独占 60s 内发 .诱敌<br/>引开两位大仙师（退出后续收兽）"]
-    P2 --> B1["阶段 3：以鼎收兽（第 X/Y 回合，Y∈{3,4,5}）<br/>监听圣兽动作描述"]
+    H3 -- "是（wait_saintess_pursuit 150s）" --> P1["阶段 2：圣女追杀<br/>林银屏与两位大仙师现身"]
+    P1 --> P2["leader_lure（on_error=continue）<br/>队长发 .诱敌，仅认直回/@队长<br/>成功写入 save: lure_actor"]
+    P2 --> B1["阶段 3：以鼎收兽（第 X/Y 回合，Y∈{3,4,5}）<br/>wait_beast_prompt（120s）监听圣兽动作"]
     B1 --> B2{"识别动作 → 映射指令"}
     B2 -- "刨土/往地底钻（遁地）" --> C1[".封地"]
     B2 -- "伏低/四爪扣草皮/拉满的弓（扑击）" --> C2[".闪避"]
     B2 -- "闷雷低鸣/嗡嗡作响（音波低鸣）" --> C3[".稳心"]
     B2 -- "未知句式" --> C4["回退 vars.default_beast_action"]
-    C1 & C2 & C3 & C4 --> B3["其余 4 名队员 60s 内依次发招<br/>队长严格不参与"]
-    B3 --> B4{"圣兽气势归 0 或完成末回合 ?"}
+    C1 & C2 & C3 & C4 --> B3{"互斥分流<br/>lure_actor_count & joined_members_count"}
+    B3 -- "队长诱敌成功 & 有小号入队" --> M1["members_beast_action<br/>target_group=joined_members（队长不参与）"]
+    B3 -- "队长诱敌成功 & 0 小号入队（4路人抢满）" --> M2["双方分支均跳过<br/>静候路人收兽结算"]
+    B3 -- "路人抢诱敌 / 无人诱敌（lure_actor 缺失）" --> M3["party_beast_action<br/>target_group=party_all（含队长补位参与）"]
+    M1 & M2 & M3 --> B4{"圣兽气势归 0 或完成末回合 ?"}
     B4 -- "否（进入下一回合）" --> B1
-    B4 -- "是（提前或正常收兽）" --> WIN["阶段 4：【天澜草原】收兽而归！<br/>结算修为、灵石与本周次数"]
-    H1 & P1 & B1 -. "命中团灭/解散/失败播报" .-> FAIL["early_exit 提前中止<br/>verify_early_exit 判 FAILED（不扣周配额）"]
+    B4 -- "是（提前或正常收兽，wait_final_settle 120s）" --> WIN["阶段 4：【天澜草原】收兽而归！<br/>结算修为、灵石与本周次数"]
+    H1 & P1 & B1 -. "命中团灭/解散/失败播报" .-> FAIL
 ```
 
 ---
 
 ## 3. 分阶段交互细节与文本协议
 
-### 3.1 阶段 0：集结与 25 秒启程
+### 3.1 阶段 0：集结与 25s / 120s 启程
 
 1. **发起指令**（队长大号）：`.天澜草原`
    - Bot Reply：
      > 【天澜草原】@SongYum（本周 0/2）要横穿天澜草原，2 分钟内发 `.同行` 加入（元婴以上，不同主魂，3–5 人）。  
      > 每主魂每周 2 次有奖（打满不可再入）；集结中队长可 `.请离 @道友`。
-2. **队员加入**（4 名副本小号依次发送）：`.同行`
+2. **队员与路人加入**（我方小号依次 `.同行`，期间群内其他玩家也可发 `.同行` 蹭车）：
    - 第 2~4 人 Bot Reply：`你加入了队伍（2/5，本周 1/2）。`
    - 第 5 人 Bot Reply：`你加入了队伍（5/5，本周 0/2）。人已满，25 秒后启程，期间队长仍可 .请离 @道友 换人。`
-3. **启程播报**（25 秒倒计时结束后群广播）：
+   - 路人抢满后我方末尾小号发 `.同行`：收到直回拒绝（如 `队伍已满` / `人数已满` / `队伍已启程` 等），该小号不会被写入 `joined_members` 或 `party_all`，不触发整条剧本中止。
+3. **启程播报**（满 5 人 25 秒后，或 3–4 人满 120 秒后群广播）：
    > 【天澜草原】@SongYum、@CqdOps、... 一行进了草原。天地一色，风吹草低，远处圣殿的白塔隐约可见。
+   - 若 120 秒到期仍不足 3 人，Bot 广播人数不足/队伍解散，命中 `wait_shrine_prompt.early_exit_keywords` 后由 `verify_early_exit` 判 `FAILED`（不扣周配额）。
 
 ---
 
 ### 3.2 阶段 1：三座圣殿（第 1~3 站）
 
-三座圣殿依次为 **白狼圣殿 → 青羊圣殿 → 金鹰圣殿**，每站 90 秒内由全员投票 `.潜行` 或 `.斩哨`：
+三座圣殿依次为 **白狼圣殿 → 青羊圣殿 → 金鹰圣殿**，每站 90 秒内由全员投票 `.潜行` 或 `.斩哨`（我方仅 `party_all` 参与）：
 
 | 站点 | 实录播报示例 | 玩家指令 | Bot 个人 Reply | 站点结算示例 |
 | --- | --- | --- | --- | --- |
@@ -79,17 +86,14 @@ flowchart TD
 
 ---
 
-### 3.3 阶段 2：圣女追杀（诱敌分兵）
+### 3.3 阶段 2：圣女追杀（诱敌分兵与路人抢诱敌兼容）
 
 1. **Bot 播报**：
    > 【天澜草原·圣女追杀】天边亮起一道白光——天澜圣女林银屏到了。她身后跟着两位大仙师，手中一捏法诀，天上降下一头庞然圣兽的虚影：天澜圣兽的分身！  
    > 60 秒内，可以有一人 `.诱敌` 把两位仙师引开（像韩立放出第二元婴那样）。圣兽要斗 4 回合。
-2. **队长独占发送 `.诱敌`**：
-   - Bot 个人 Reply：`你引开了两位仙师。`
-   - Bot 群播报：`【诱敌】@CqdOps 化作一道遁光往东北去了，两位大仙师果然追了上去。`
-3. **关键分兵隔离规则**：
-   - 已执行 `.诱敌` 的 1 名队员（本模板固定为 `leader`）**彻底退出后续【以鼎收兽】阶段**；
-   - 5 人团中仅其余 4 名 `members` 参与后续每一回合的三选一应对（结算口径为 `4/4 人应对得当`）。
+2. **队长尝试 `.诱敌`**：
+   - **队长成功**：收到直回 `你引开了两位仙师。` 或群播 `@队长` 诱敌播报 `【诱敌】@SongYum 化作一道遁光往东北去了...` → 写入 `lure_actor`（`ctx.lure_actor_count = 1`），队长彻底退出后续【以鼎收兽】阶段。
+   - **路人抢先 `.诱敌`**：路人发 `.诱敌` 后 Bot 群播 `【诱敌】@路人 化作一道遁光...` 并可能直接推进到 `【以鼎收兽·第1/Y回合】`，队长发 `.诱敌` 收到直回拒绝（如 `已有人诱敌` / `已有道友诱敌` / `已进入收兽`）或静默超时 → `leader_lure` 因 `on_error: "continue"` 不中止剧本且不写入 `lure_actor`，后续由 `party_beast_action` 自动把未诱敌的队长纳入收兽名单。
 
 ---
 
@@ -127,33 +131,48 @@ flowchart TD
 
 ## 4. Playbook 引擎适配设计与关键防坑点
 
-本副本**100% 复用现有通用 Playbook 引擎原语（`send_command`、`wait`、`map_var`、`loop`）实现，零后端/前端代码改动**。关键工程设计如下：
+本副本**100% 复用现有通用 Playbook 引擎原语（`send_command`、`wait`、`map_var`、`loop`、动态账号分组与互斥条件）实现，零后端/前端代码改动**。关键工程设计如下：
 
 1. **防误判红线 1（开团文案含“打满不可再入”）**：
    - `.天澜草原` 正常开团 Reply 末尾自带 `每主魂每周 2 次有奖（打满不可再入）`。
-   - 因此 `quota_exhausted_keywords` 与 `failure_keywords` **严禁**写入 `"打满"` / `"不可再入"`，改用精确耗尽短语（`本周次数已满`、`本周已达上限`、`已打满`、`本周 2/2`、`本周天澜草原次数已满`、`本周有奖次数已用完`、`次数已用完`、`次数已满`），并设置 `quota_exhausted_scope: "account"` 避免单号满次连坐误冷整条剧本。
-2. **防误判红线 2（第 5 人入队文案含“人已满”）**：
-   - 第 5 人 `.同行` 的正常 Reply 包含 `人已满，25 秒后启程`。
-   - 因此 `members_join.wait_reply.failure_keywords` **严禁**写入宽泛的 `"已满"`，必须使用 `"队伍已满"` / `"人数已满"` 等精确词，并将 `"人已满"` 纳入 `success_keywords`。
-3. **启程 25 秒倒计时与同条/分条兼容**：
-   - `members_join` 启用 `keep_reply_for_wait: true`，随后直接进入 `shrine_loop` 匹配 `match_contains: "第{{ctx.shrine_index}}站"`（`duration_seconds: 90` 覆盖 25 秒启程倒计时及播报抖动），无论启程播报与第 1 站题面分条发送还是合并发送均可无缝衔接。
-4. **动态 3~5 回合与提前收兽不死等**：
-   - `beast_loop` 设定 `max_iterations: 5`，每轮 `wait_beast_prompt` 匹配前缀 `match_contains: "以鼎收兽·第{{ctx.beast_round}}/"`（不写死 `/4回合`），同时配置 `early_exit_keywords` 包含 `"收兽而归"` 与各类失败关键词。
-   - 引擎 `wait_for_bot_message` 按 P2（`early_exit_keywords`）优先于 P3（`match_contains`）评估：当 3/4 回合局完成或气势提前归 0 直接出 `【天澜草原】收兽而归！` 时，下一轮 `wait_beast_prompt` 立即触发 `early_exit` 跳出循环，经 `verify_early_exit`（`map_var` + `on_unmatched: "fail"`）精准区分「提前收兽通关 → `COMPLETED`」与「团灭/失败早退 → `FAILED`（不扣本地周配额）」。
-   - 若打满 5 回合，循环正常结束后由 `wait_final_settle` 承接最终 `收兽而归`（并配置 `failure_keywords` 拦截末回合失败）。
-5. **变量白名单净化（防指令注入）**：
-   - 通过 `sanitize_shrine_action`（白名单 `.潜行` / `.斩哨`）与 `sanitize_default_beast_action`（白名单 `.闪避` / `.稳心` / `.封地`）先净化 `vars` 再进入循环，防止用户误填或非法变量污染群内发信。
-6. **限流与群节拍**：
-   - 成员轮流发信间隔沿用 `[1.5, 3.0]`（入队）与 `[1.5, 2.5]`（圣殿投票、以鼎收兽），5 人满 5 回合最坏场景下全剧场总计 **41 条**群消息（队长 5 条、每名队员 9 条）。
-   - `PlaybookService.estimate_rate_capacity` 可对全静态角色精准核算峰值；建议将单群与全局限流配置为 `>=45`（或设为 `0` 不限）并在同群错峰单开，防止同群两队并发导致不带 `@username` 的圣殿/圣兽题面串场。
+   - 因此 `quota_exhausted_keywords` 与 `failure_keywords` **严禁**写入 `"打满"` / `"不可再入"`，改用精确耗尽短语（`本周次数已满`、`本周已达上限`、`已打满`、`本周 2/2`、`本周天澜草原次数已满`、`本周有奖次数已用完`、`次数已用完`、`次数已满`），并设置 `quota_exhausted_scope: "account"`。
+   - 在 `members_join` 改用 `min_success: 1` + `on_error: "continue"` 后：部分小号周常打满仅精准冷却对应账号，其余小号仍正常入队完成副本；若全部候选小号均打满导致可用人数 `< 1`，引擎返回 `quota_exhausted`（且 `on_error: "continue"` 绝不跳过 `human_paused`/`cancelled`/`lock_lost`/`quota_exhausted`），安全中止并精准冷却所有打满小号。
+2. **防误判红线 2（第 5 人入队文案含“人已满” + 蹭车启程广播防误判）**：
+   - 第 5 人 `.同行` 的正常 Reply 包含 `人已满，25 秒后启程`，因此 `members_join.wait_reply.failure_keywords` **严禁**写入宽泛的 `"已满"`，必须使用精确拒绝词（`"队伍已满"`、`"人数已满"`、`"已满员"`、`"已启程"`、`"已经启程"`、`"已出发"`、`"无法加入"`），并将 `"人已满"` 保留在 `success_keywords`。
+   - **蹭车防串判改造**：移除 `members_join.wait_reply.allow_broadcast_keywords` 以及 `success_keywords` 中的 `"一行进了草原"`、`"【天澜草原·第1站】"`，仅凭 `reply_match_mode: "direct_or_mention"` 识别对本账号的入队确认，彻底杜绝「路人抢满触发启程广播，导致我方未入队的末尾小号被误判成功并进入 `party_all`」的事故；同时保留 `keep_reply_for_wait: true` 保证第 1 站题面不被消费。
+3. **动态入队名单与极端全坑被抢兜底**：
+   - `open_tianlan` 执行 `save_success_accounts_to: "party_all"`；`members_join` 双写 `save_success_accounts_to: "joined_members"` 与 `append_success_accounts_to: "party_all"`（引擎原生校验双写不同名单合法），并采用 `min_success: 1` + `on_error: "continue"`。
+   - 后续 `vote_shrine` 改为 `target_group: "party_all"`，确保只有真正成功入队的我方账号投票；即使极端情况下 4 名路人抢满全部 4 个坑导致我方 0 小号入队，`party_all` 仍包含 `[leader]`，队长可独自配合路人完成全部圣殿与终局结算。
+4. **防误判红线 3（路人抢发 `.诱敌` 不误判、队长无缝补位收兽）**：
+   - `leader_lure` 配置 `save_success_accounts_to: "lure_actor"` 与 `on_error: "continue"`，**移除** `wait_reply.allow_broadcast_keywords`（原含 `"【诱敌】"`、`"化作一道遁光"`、`"以鼎收兽·第1/"`）并从 `success_keywords` 移除 `"以鼎收兽·第1/"`，同时补充 `"已有道友诱敌"`、`"不在诱敌"`、`"已进入收兽"` 至 `failure_keywords`。
+   - 借助 `reply_match_mode: "direct_or_mention"`：仅当 Bot 直接回复队长或 `@队长` 播报诱敌时才算成功；路人诱敌播报（`@路人`）与第 1 回合群广播均会被严格过滤，无论是直回拒绝还是静默超时均不会写入 `lure_actor`，且因游标保留在圣女追杀消息处，紧随其后的 `wait_beast_prompt` 仍可零遗漏捕获第 1 回合题面。
+   - `beast_loop` 拆为严格互斥双分支：
+     * `members_beast_action`：`when: all([ended_early not_exists, lure_actor_count exists, joined_members_count exists])`，`target_group: "joined_members"`（队长诱敌成功且有小号入队时仅小号出招；若 0 小号入队则自动跳过静候路人结算）。
+     * `party_beast_action`：`when: all([ended_early not_exists, lure_actor_count not_exists])`，`target_group: "party_all"`（路人抢诱敌或无人诱敌时，包含队长在内的实际入队我方全员正常参与收兽）。
+5. **动态 3~5 人启程与慢投票超时放宽**：
+   - `max_lock_ttl_seconds`: `900 -> 1200`；`wait_shrine_prompt`: `90 -> 180`（覆盖 3–4 人 120s 启程及路人 90s 慢投票，补 `"人数不足"` 早退词）；`wait_saintess_pursuit`: `90 -> 150`；`wait_beast_prompt`: `90 -> 120`；`wait_final_settle`: `60 -> 120`。
+6. **动态 3~5 回合、提前收兽与变量净化**：
+   - `beast_loop` 保持 `max_iterations: 5`、`match_contains: "以鼎收兽·第{{ctx.beast_round}}/"` 与 `early_exit_keywords` + `verify_early_exit` 精准区分提前收兽通关与失败早退。
+   - `sanitize_shrine_action` / `sanitize_default_beast_action` 保持白名单净化，防非法 `vars` 污染群聊。
+7. **限流容量核算与群节拍**：
+   - `PlaybookService.estimate_rate_capacity` 原生识别 `lure_actor_count` 的 `exists`/`not_exists` 互斥分支而不重复叠算；在静态最坏分支（`leader` 尝试 `.诱敌` 失败后由 `party_all` 上界 5 人满打 5 回合 `party_beast_action`）下，实测容量峰值为 **群 46 条 / 单号 10 条**（实际 5 人团常规 3–4 回合 33–37 条、满 5 回合 41 条）。建议后台单群与全局发送限流设为 `>=50`（或 `0` 不限）并同群错峰单开。
 
 ---
 
-## 5. 待实测补采的信息缺口清单
+## 5. 角色配置与能力边界说明
 
-当前剧本已完整覆盖 5 人团「全潜行 + 队长诱敌 + 三种圣兽动作映射 + 动态回合/提前收兽」实录路径，以下边界文案可在后续实机运行中持续补采精调：
+- **默认 3–5 人安全可配**：模板默认 `leader.min_count=1, limit=1`、`members.min_count=2, limit=4`，满足 3 人及以上即可开团且最多自动拉 5 人。
+- **2 人开团带路人**：用户如需我方仅出 2 个号（1 队长 + 1 队员）带群内路人，直接在后台将本剧本 `members.min_count` 改为 `1` 即可，所有步骤均已动态适配，无需改步骤逻辑。
+- **单号 1 人带路人边界**：受现有引擎 `PlaybookRoleConfig.min_count >= 1` 的 Schema 硬约束，无法在不改引擎代码的前提下让 `members` 角色允许选 0 人；若未来需要纯单号带路人模板，可通过无 `members` 角色的专用单人开团剧本或后续引擎扩展实现。
+- **本次不做项**：不包含「监听群内他人 `.天澜草原` 后我方自动发 `.同行` 蹭车」的独立蹭车剧本。
 
-1. **`.斩哨` 分支实录**：切换 `vars.shrine_action=".斩哨"` 后 Bot 个人回复与站点结算文案（目前按对称文案预置了 `你主张斩哨` / `主张斩哨`）。
-2. **团灭 / 阵脚溃散 / 超时失败精确文案**：三座圣殿或以鼎收兽阵脚归零、集结 2 分钟超时、单步超时时的精确播报词（当前已预置常见兜底失败词）。
-3. **准入拦截精确文案**：周常 2/2 打满、同主魂、境界不足、正在闭关时的精确报错原文（用于持续对齐 `quota_exhausted_keywords` 与 `failure_keywords`）。
-4. **主动解散指令**：实录仅出现集结期队长 `.请离 @道友`，尚未确认是否存在集结失败时的主动解散指令（因此当前 `on_failure_steps` 保持为空，依赖 Bot 2 分钟自动超时解散）。
+---
+
+## 6. 待实测补采的信息缺口清单
+
+当前剧本已通过 3–5 人动态组队、路人正常蹭车、路人慢投票、路人抢坑、极端 4 路人抢满、路人抢发 `.诱敌`（直回拒绝/静默超时）及人数不足解散早退的完整仿真 E2E 回归，以下精确文案可在真实群聊运行中持续补采精调：
+
+1. **`.斩哨` 分支实录**：切换 `vars.shrine_action=".斩哨"` 后 Bot 个人回复与站点结算文案（当前预置 `你主张斩哨` / `主张斩哨`）。
+2. **路人抢坑与抢诱敌精确拒绝文案**：实机遇到路人抢满或抢发 `.诱敌` 时的精确报错原文（当前已覆盖 `队伍已满`、`人数已满`、`已满员`、`已启程`、`已经启程`、`已出发`、`无法加入`、`已有人诱敌`、`已有道友诱敌`、`不在诱敌`、`已进入收兽`）。
+3. **团灭 / 阵脚溃散 / 人数不足解散精确文案**：三座圣殿或以鼎收兽阵脚归零、集结 2 分钟不足 3 人解散时的精确播报词（当前已预置常见兜底早退/失败词）。
+4. **主动解散指令**：实录仅出现集结期队长 `.请离 @道友`，尚未确认是否存在集结失败时的主动解散指令（`on_failure_steps` 保持为空，依赖 Bot 2 分钟自动超时解散）。

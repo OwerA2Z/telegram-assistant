@@ -15,8 +15,8 @@
   "playbooks": [
     {
       "code": "dungeon_tianlan_caoyuan",
-      "name": "天澜草原（5人圣殿潜行+队长诱敌+圣兽收鼎）",
-      "description": "5人跨主魂周常副本（每主魂每周2次有奖，元婴以上）：队长（大号）发 .天澜草原 集结 -> 4名副本小号依次 .同行（满5人25秒后自动启程）-> 三座圣殿（白狼/青羊/金鹰）全员5人投票（默认全程 .潜行，支持通过 vars.shrine_action 调整为 .斩哨）-> 圣女追杀阶段由队长独占 .诱敌 引开两位仙师 -> 以鼎收兽阶段由其余4名队员独占参与（兼容3-5动态回合与气势归0提前收兽，自动识别遁地->.封地 / 扑击->.闪避 / 低鸣->.稳心，未知动作回退 vars.default_beast_action）-> 等待【天澜草原】收兽而归结算。5人满5回合最多约41条玩家消息（常规3-4回合约33-37条），建议在后台「系统设置 → 发送限流」适当调高单群与全局限流（如 >=45 或 0 不限）并同群错峰单开。",
+      "name": "天澜草原（3-5人动态组队+蹭车兼容+圣殿潜行+收兽）",
+      "description": "3-5人跨主魂周常副本（每主魂每周2次有奖，元婴以上），支持动态组队与我方开团允许群内路人 .同行 蹭车：队长（大号）发 .天澜草原 集结 -> 我方副本小号（默认 min_count=2、limit=4，按需可调至 1 支持2号带路人）依次 .同行 并将实际入队账号写入 joined_members/party_all（防路人抢坑致末尾小号入队失败误中止；未满5人等120秒自动启程，满5人25秒自动启程）-> 三座圣殿（白狼/青羊/金鹰）仅实际入队的我方账号(party_all)投票（默认 .潜行，支持 vars.shrine_action 切换 .斩哨，放宽等待超时兼容路人90秒慢投票）-> 圣女追杀阶段队长尝试 .诱敌 并写入 lure_actor，若被路人抢发 .诱敌 则不误中止 -> 以鼎收兽阶段按 lure_actor_count 与 joined_members_count 互斥分流（队长诱敌成功仅 joined_members 出招，路人抢诱敌或无人诱敌时含队长在内的 party_all 正常参与，0小号入队且队长已诱敌时静候结算；兼容3-5动态回合与气势归0提前收兽，自动识别遁地->.封地 / 扑击->.闪避 / 低鸣->.稳心，未知动作回退 vars.default_beast_action）-> 等待【天澜草原】收兽而归结算。常规5人满5回合41条玩家消息（静态容量评估含诱敌失败补位分支最坏46条、单号最多10条），建议在后台「系统设置 → 发送限流」调高单群与全局限流（如 >=50 或 0 不限）并同群错峰单开。",
       "group_name": "修仙",
       "bot_identifier": "hantianzun*_bot",
       "trigger_type": "manual",
@@ -26,7 +26,7 @@
       "quota_week_start_day": 1,
       "is_active": true,
       "exclusive_lock": true,
-      "max_lock_ttl_seconds": 900,
+      "max_lock_ttl_seconds": 1200,
       "cancel_queued_conflict_tasks": false,
       "vars": {
         "shrine_action": ".潜行",
@@ -58,7 +58,7 @@
             "only_idle": true,
             "limit": 4
           },
-          "min_count": 4
+          "min_count": 2
         }
       },
       "steps": [
@@ -109,22 +109,19 @@
           "type": "send_command",
           "target_role": "members",
           "execution_mode": "sequential",
-          "require_all_targets": true,
+          "min_success": 1,
           "delay_between_members": [
             1.5,
             3.0
           ],
           "command": ".同行",
+          "save_success_accounts_to": "joined_members",
           "append_success_accounts_to": "party_all",
           "wait_reply": {
             "timeout_seconds": 25,
             "poll_interval_seconds": 1.0,
             "reply_match_mode": "direct_or_mention",
             "keep_reply_for_wait": true,
-            "allow_broadcast_keywords": [
-              "一行进了草原",
-              "【天澜草原·第1站】"
-            ],
             "quota_exhausted_scope": "account",
             "quota_exhausted_keywords": [
               "本周次数已满",
@@ -139,9 +136,7 @@
             "success_keywords": [
               "你加入了队伍",
               "加入了队伍",
-              "人已满",
-              "一行进了草原",
-              "【天澜草原·第1站】"
+              "人已满"
             ],
             "failure_keywords": [
               "同一主魂",
@@ -150,6 +145,11 @@
               "未达元婴",
               "队伍已满",
               "人数已满",
+              "已满员",
+              "已启程",
+              "已经启程",
+              "已出发",
+              "无法加入",
               "没有进行中",
               "无人",
               "没有队伍",
@@ -160,7 +160,7 @@
               "失败"
             ]
           },
-          "on_error": "abort"
+          "on_error": "continue"
         },
         {
           "id": "sanitize_shrine_action",
@@ -246,7 +246,7 @@
               "type": "wait",
               "mode": "bot_keyword_or_timeout",
               "observer_role": "leader",
-              "duration_seconds": 90,
+              "duration_seconds": 180,
               "poll_interval_seconds": 1.0,
               "cursor_mode": "continue",
               "ignore_replies_to_others": true,
@@ -271,6 +271,7 @@
                 "副本失败",
                 "被迫撤退",
                 "折戟草原",
+                "人数不足",
                 "队伍解散",
                 "已解散"
               ],
@@ -287,10 +288,7 @@
                 "var": "ctx.ended_early",
                 "op": "not_exists"
               },
-              "target_roles": [
-                "leader",
-                "members"
-              ],
+              "target_group": "party_all",
               "execution_mode": "sequential",
               "require_all_targets": true,
               "delay_between_members": [
@@ -353,7 +351,7 @@
           },
           "mode": "bot_keyword_or_timeout",
           "observer_role": "leader",
-          "duration_seconds": 90,
+          "duration_seconds": 150,
           "poll_interval_seconds": 1.0,
           "cursor_mode": "continue",
           "ignore_replies_to_others": true,
@@ -396,6 +394,7 @@
           "target_role": "leader",
           "execution_mode": "single",
           "command": ".诱敌",
+          "save_success_accounts_to": "lure_actor",
           "deadline_window": "lure_window",
           "batch_timeout_seconds": 60,
           "on_deadline_exceeded": "fail",
@@ -404,17 +403,11 @@
             "poll_interval_seconds": 0.5,
             "reply_match_mode": "direct_or_mention",
             "keep_reply_for_wait": true,
-            "allow_broadcast_keywords": [
-              "【诱敌】",
-              "化作一道遁光",
-              "以鼎收兽·第1/"
-            ],
             "success_keywords": [
               "你引开了两位仙师",
               "引开了两位仙师",
               "【诱敌】",
-              "化作一道遁光",
-              "以鼎收兽·第1/"
+              "化作一道遁光"
             ],
             "failure_keywords": [
               "不在队伍",
@@ -422,13 +415,16 @@
               "无效",
               "超时",
               "已有人诱敌",
+              "已有道友诱敌",
+              "不在诱敌",
+              "已进入收兽",
               "全军覆没",
               "挑战失败",
               "副本失败",
               "失败"
             ]
           },
-          "on_error": "abort"
+          "on_error": "continue"
         },
         {
           "id": "beast_loop",
@@ -457,7 +453,7 @@
               "type": "wait",
               "mode": "bot_keyword_or_timeout",
               "observer_role": "leader",
-              "duration_seconds": 90,
+              "duration_seconds": 120,
               "poll_interval_seconds": 0.5,
               "cursor_mode": "continue",
               "ignore_replies_to_others": true,
@@ -587,10 +583,85 @@
               "id": "members_beast_action",
               "type": "send_command",
               "when": {
-                "var": "ctx.ended_early",
-                "op": "not_exists"
+                "all": [
+                  {
+                    "var": "ctx.ended_early",
+                    "op": "not_exists"
+                  },
+                  {
+                    "var": "ctx.lure_actor_count",
+                    "op": "exists"
+                  },
+                  {
+                    "var": "ctx.joined_members_count",
+                    "op": "exists"
+                  }
+                ]
               },
-              "target_role": "members",
+              "target_group": "joined_members",
+              "execution_mode": "sequential",
+              "require_all_targets": true,
+              "delay_between_members": [
+                1.5,
+                2.5
+              ],
+              "command": "{{ctx.beast_action}}",
+              "deadline_window": "beast_window",
+              "batch_timeout_seconds": 60,
+              "on_deadline_exceeded": "fail",
+              "wait_reply": {
+                "timeout_seconds": 20,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "keep_reply_for_wait": true,
+                "allow_broadcast_keywords": [
+                  "应对得当",
+                  "以鼎收兽·第",
+                  "收兽而归"
+                ],
+                "success_keywords": [
+                  "你准备封地",
+                  "你准备闪避",
+                  "你准备稳心",
+                  "准备封地",
+                  "准备闪避",
+                  "准备稳心",
+                  "应对得当",
+                  "以鼎收兽·第",
+                  "收兽而归"
+                ],
+                "failure_keywords": [
+                  "不在队伍",
+                  "已诱敌",
+                  "已离队",
+                  "已结束",
+                  "无效",
+                  "超时",
+                  "全军覆没",
+                  "挑战失败",
+                  "副本失败",
+                  "阵脚溃散",
+                  "失败"
+                ]
+              },
+              "on_error": "abort"
+            },
+            {
+              "id": "party_beast_action",
+              "type": "send_command",
+              "when": {
+                "all": [
+                  {
+                    "var": "ctx.ended_early",
+                    "op": "not_exists"
+                  },
+                  {
+                    "var": "ctx.lure_actor_count",
+                    "op": "not_exists"
+                  }
+                ]
+              },
+              "target_group": "party_all",
               "execution_mode": "sequential",
               "require_all_targets": true,
               "delay_between_members": [
@@ -671,7 +742,7 @@
           },
           "mode": "bot_keyword_or_timeout",
           "observer_role": "leader",
-          "duration_seconds": 60,
+          "duration_seconds": 120,
           "poll_interval_seconds": 1.0,
           "cursor_mode": "continue",
           "ignore_replies_to_others": true,
