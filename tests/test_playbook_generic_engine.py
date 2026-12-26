@@ -986,6 +986,7 @@ async def test_ac04_legacy_compat_validation_template_roundtrip_and_column_width
     async with raw_factory() as db:
         db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
         db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+        db.add(Group(id=2, owner_user_id=1, chat_id=-1002, name="修仙", is_active=True))
         db.add_all(
             [
                 Account(id=1, owner_user_id=1, name="A1", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),
@@ -3016,6 +3017,7 @@ async def test_cr_code_06_real_templates_full_roundtrip_and_typed_run_vars(monke
     async with raw_factory() as db:
         db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
         db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+        db.add(Group(id=2, owner_user_id=1, chat_id=-1002, name="修仙", is_active=True))
         db.add_all(
             [
                 Account(id=1, owner_user_id=1, name="大号", is_active=True, status=AccountStatus.ACTIVE, tags_json='["大号"]'),

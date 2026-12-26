@@ -557,6 +557,17 @@ async def test_ac05_command_set_v1_compat_roundtrip_and_template():
         assert by_code["activity_chuhai_lieyao"].quota_week_start_day == 1
 
         async with sf() as db:
+            db.add(
+                Group(
+                    owner_user_id=user.id,
+                    name="修仙",
+                    chat_id="-100999002",
+                    is_active=True,
+                )
+            )
+            await db.commit()
+
+        async with sf() as db:
             await CommandSetService.import_bundle(db, user.id, tpl_bundle, dry_run=False)
             exported = await CommandSetService.export_bundle(db, user.id, pack_name="roundtrip")
             exp_bundle = CommandSetBundleV1.model_validate(exported)

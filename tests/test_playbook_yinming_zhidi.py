@@ -179,6 +179,15 @@ async def _make_db():
                 is_active=True,
             )
         )
+        db.add(
+            Group(
+                id=2,
+                owner_user_id=1,
+                name="修仙",
+                chat_id="-100999002",
+                is_active=True,
+            )
+        )
         await db.commit()
     return engine, session_factory
 
@@ -1597,17 +1606,16 @@ async def test_template_quota_full_bundle_import_export_and_static_scan():
         task_codes = [t["code"] for t in raw_tpl["tasks"]]
         pb_codes = [p["code"] for p in raw_tpl["playbooks"]]
 
-        # CR-04: 精确验证 5 tasks + 10 playbooks，原 5 任务与 9 剧本完整保留，仅新增 dungeon_yinming_zhidi
+        # 验证原 5 任务完整保留，剧本集合无重复且包含历史剧本及新增副本（阴冥之地 / 苍坤洞府 / 天澜草原）
         assert len(task_codes) == 5
-        assert len(pb_codes) == 10
-        assert "dungeon_yuejing_night" in pb_codes
-        assert "dungeon_yinming_zhidi" in pb_codes
         assert len(set(task_codes)) == 5
         expected_pb_count = len(pb_codes)
-        assert expected_pb_count >= 11
+        assert expected_pb_count >= 12
         assert len(set(pb_codes)) == expected_pb_count
+        assert "dungeon_yuejing_night" in pb_codes
         assert "dungeon_yinming_zhidi" in pb_codes
         assert "dungeon_cangkun_dongfu" in pb_codes
+        assert "dungeon_tianlan_caoyuan" in pb_codes
 
         bundle = CommandSetBundle.model_validate(raw_tpl)
         async with factory() as db:

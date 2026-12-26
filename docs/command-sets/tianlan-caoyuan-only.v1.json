@@ -1,0 +1,703 @@
+{
+  "schema_version": "1.0",
+  "pack_name": "凡人修仙助手·仅天澜草原更新包",
+  "defaults": {
+    "group_name": "修仙",
+    "bot_identifier": "hantianzun*_bot",
+    "normalize_dot_prefix": true,
+    "human_verify_keywords": [
+      "自证",
+      "验证码",
+      "举报机器人"
+    ]
+  },
+  "tasks": [],
+  "playbooks": [
+    {
+      "code": "dungeon_tianlan_caoyuan",
+      "name": "天澜草原（5人圣殿潜行+队长诱敌+圣兽收鼎）",
+      "description": "5人跨主魂周常副本（每主魂每周2次有奖，元婴以上）：队长（大号）发 .天澜草原 集结 -> 4名副本小号依次 .同行（满5人25秒后自动启程）-> 三座圣殿（白狼/青羊/金鹰）全员5人投票（默认全程 .潜行，支持通过 vars.shrine_action 调整为 .斩哨）-> 圣女追杀阶段由队长独占 .诱敌 引开两位仙师 -> 以鼎收兽阶段由其余4名队员独占参与（兼容3-5动态回合与气势归0提前收兽，自动识别遁地->.封地 / 扑击->.闪避 / 低鸣->.稳心，未知动作回退 vars.default_beast_action）-> 等待【天澜草原】收兽而归结算。5人满5回合最多约41条玩家消息（常规3-4回合约33-37条），建议在后台「系统设置 → 发送限流」适当调高单群与全局限流（如 >=45 或 0 不限）并同群错峰单开。",
+      "group_name": "修仙",
+      "bot_identifier": "hantianzun*_bot",
+      "trigger_type": "manual",
+      "quota_period": "weekly",
+      "quota_max_runs": 2,
+      "quota_reset_time": "00:00",
+      "quota_week_start_day": 1,
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 900,
+      "cancel_queued_conflict_tasks": false,
+      "vars": {
+        "shrine_action": ".潜行",
+        "default_beast_action": ".闪避"
+      },
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": [
+              "大号"
+            ],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": [
+              "副本小号"
+            ],
+            "exclude_tags": [
+              "休眠"
+            ],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 4
+          },
+          "min_count": 4
+        }
+      },
+      "steps": [
+        {
+          "id": "open_tianlan",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".天澜草原",
+          "save_success_accounts_to": "party_all",
+          "wait_reply": {
+            "timeout_seconds": 25,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "quota_exhausted_scope": "account",
+            "quota_exhausted_keywords": [
+              "本周次数已满",
+              "本周已达上限",
+              "已打满",
+              "本周 2/2",
+              "本周天澜草原次数已满",
+              "本周有奖次数已用完",
+              "次数已用完",
+              "次数已满"
+            ],
+            "success_keywords": [
+              "要横穿天澜草原",
+              "发 .同行 加入",
+              "集结中队长可"
+            ],
+            "failure_keywords": [
+              "冷却",
+              "境界不足",
+              "未达元婴",
+              "正在闭关",
+              "已有队伍",
+              "已在队伍",
+              "已在副本",
+              "无法发起",
+              "无法进入",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "require_all_targets": true,
+          "delay_between_members": [
+            1.5,
+            3.0
+          ],
+          "command": ".同行",
+          "append_success_accounts_to": "party_all",
+          "wait_reply": {
+            "timeout_seconds": 25,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "一行进了草原",
+              "【天澜草原·第1站】"
+            ],
+            "quota_exhausted_scope": "account",
+            "quota_exhausted_keywords": [
+              "本周次数已满",
+              "本周已达上限",
+              "已打满",
+              "本周 2/2",
+              "本周天澜草原次数已满",
+              "本周有奖次数已用完",
+              "次数已用完",
+              "次数已满"
+            ],
+            "success_keywords": [
+              "你加入了队伍",
+              "加入了队伍",
+              "人已满",
+              "一行进了草原",
+              "【天澜草原·第1站】"
+            ],
+            "failure_keywords": [
+              "同一主魂",
+              "同主魂",
+              "境界不足",
+              "未达元婴",
+              "队伍已满",
+              "人数已满",
+              "没有进行中",
+              "无人",
+              "没有队伍",
+              "已在队伍",
+              "已在副本",
+              "正在闭关",
+              "冷却",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "sanitize_shrine_action",
+          "type": "map_var",
+          "source_var": "vars.shrine_action",
+          "target_var": "safe_shrine_action",
+          "rules": [
+            {
+              "match_type": "equals",
+              "patterns": [
+                ".潜行",
+                "潜行"
+              ],
+              "value": ".潜行"
+            },
+            {
+              "match_type": "equals",
+              "patterns": [
+                ".斩哨",
+                "斩哨"
+              ],
+              "value": ".斩哨"
+            }
+          ],
+          "default_value": ".潜行",
+          "on_unmatched": "use_default",
+          "on_error": "abort"
+        },
+        {
+          "id": "sanitize_default_beast_action",
+          "type": "map_var",
+          "source_var": "vars.default_beast_action",
+          "target_var": "safe_default_beast_action",
+          "rules": [
+            {
+              "match_type": "equals",
+              "patterns": [
+                ".闪避",
+                "闪避"
+              ],
+              "value": ".闪避"
+            },
+            {
+              "match_type": "equals",
+              "patterns": [
+                ".稳心",
+                "稳心"
+              ],
+              "value": ".稳心"
+            },
+            {
+              "match_type": "equals",
+              "patterns": [
+                ".封地",
+                "封地"
+              ],
+              "value": ".封地"
+            }
+          ],
+          "default_value": ".闪避",
+          "on_unmatched": "use_default",
+          "on_error": "abort"
+        },
+        {
+          "id": "shrine_loop",
+          "type": "loop",
+          "max_iterations": 3,
+          "index_var": "shrine_index",
+          "start_index": 1,
+          "reset_vars": [
+            "shrine_prompt"
+          ],
+          "reset_windows": [
+            "shrine_window"
+          ],
+          "break_when": {
+            "var": "ctx.ended_early",
+            "op": "exists"
+          },
+          "steps": [
+            {
+              "id": "wait_shrine_prompt",
+              "type": "wait",
+              "mode": "bot_keyword_or_timeout",
+              "observer_role": "leader",
+              "duration_seconds": 90,
+              "poll_interval_seconds": 1.0,
+              "cursor_mode": "continue",
+              "ignore_replies_to_others": true,
+              "match_contains": "第{{ctx.shrine_index}}站",
+              "keywords": [
+                "天澜草原·第",
+                "90 秒内投票",
+                ".潜行",
+                "圣殿"
+              ],
+              "extract_vars": {
+                "shrine_prompt": "([\\s\\S]+)"
+              },
+              "required_vars": [
+                "shrine_prompt"
+              ],
+              "early_exit_keywords": [
+                "收兽而归",
+                "全军覆没",
+                "挑战失败",
+                "探险失败",
+                "副本失败",
+                "被迫撤退",
+                "折戟草原",
+                "队伍解散",
+                "已解散"
+              ],
+              "early_exit_var": "ended_early",
+              "start_window_name": "shrine_window",
+              "start_window_seconds": 90,
+              "on_timeout": "fail",
+              "on_error": "abort"
+            },
+            {
+              "id": "vote_shrine",
+              "type": "send_command",
+              "when": {
+                "var": "ctx.ended_early",
+                "op": "not_exists"
+              },
+              "target_roles": [
+                "leader",
+                "members"
+              ],
+              "execution_mode": "sequential",
+              "require_all_targets": true,
+              "delay_between_members": [
+                1.5,
+                2.5
+              ],
+              "command": "{{ctx.safe_shrine_action}}",
+              "deadline_window": "shrine_window",
+              "batch_timeout_seconds": 90,
+              "on_deadline_exceeded": "fail",
+              "wait_reply": {
+                "timeout_seconds": 20,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "keep_reply_for_wait": true,
+                "allow_broadcast_keywords": [
+                  "【天澜草原·第2站】",
+                  "【天澜草原·第3站】",
+                  "【天澜草原·圣女追杀】",
+                  "白狼圣殿·",
+                  "青羊圣殿·",
+                  "金鹰圣殿·"
+                ],
+                "success_keywords": [
+                  "你主张潜行",
+                  "你主张斩哨",
+                  "主张潜行",
+                  "主张斩哨",
+                  "白狼圣殿·",
+                  "青羊圣殿·",
+                  "金鹰圣殿·",
+                  "【天澜草原·第2站】",
+                  "【天澜草原·第3站】",
+                  "【天澜草原·圣女追杀】"
+                ],
+                "failure_keywords": [
+                  "不在队伍",
+                  "已结束",
+                  "无效",
+                  "超时",
+                  "已投过",
+                  "重复投票",
+                  "全军覆没",
+                  "挑战失败",
+                  "副本失败",
+                  "失败"
+                ]
+              },
+              "on_error": "abort"
+            }
+          ],
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_saintess_pursuit",
+          "type": "wait",
+          "when": {
+            "var": "ctx.ended_early",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 90,
+          "poll_interval_seconds": 1.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": [
+            "【天澜草原·圣女追杀】",
+            "天澜草原·圣女追杀",
+            "圣女追杀",
+            ".诱敌"
+          ],
+          "extract_vars": {
+            "pursuit_prompt": "([\\s\\S]+)"
+          },
+          "required_vars": [
+            "pursuit_prompt"
+          ],
+          "early_exit_keywords": [
+            "收兽而归",
+            "全军覆没",
+            "挑战失败",
+            "探险失败",
+            "副本失败",
+            "被迫撤退",
+            "折戟草原",
+            "队伍解散",
+            "已解散"
+          ],
+          "early_exit_var": "ended_early",
+          "start_window_name": "lure_window",
+          "start_window_seconds": 60,
+          "on_timeout": "fail",
+          "on_error": "abort"
+        },
+        {
+          "id": "leader_lure",
+          "type": "send_command",
+          "when": {
+            "var": "ctx.ended_early",
+            "op": "not_exists"
+          },
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".诱敌",
+          "deadline_window": "lure_window",
+          "batch_timeout_seconds": 60,
+          "on_deadline_exceeded": "fail",
+          "wait_reply": {
+            "timeout_seconds": 20,
+            "poll_interval_seconds": 0.5,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【诱敌】",
+              "化作一道遁光",
+              "以鼎收兽·第1/"
+            ],
+            "success_keywords": [
+              "你引开了两位仙师",
+              "引开了两位仙师",
+              "【诱敌】",
+              "化作一道遁光",
+              "以鼎收兽·第1/"
+            ],
+            "failure_keywords": [
+              "不在队伍",
+              "已结束",
+              "无效",
+              "超时",
+              "已有人诱敌",
+              "全军覆没",
+              "挑战失败",
+              "副本失败",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "beast_loop",
+          "type": "loop",
+          "max_iterations": 5,
+          "index_var": "beast_round",
+          "start_index": 1,
+          "when": {
+            "var": "ctx.ended_early",
+            "op": "not_exists"
+          },
+          "reset_vars": [
+            "beast_prompt",
+            "beast_action"
+          ],
+          "reset_windows": [
+            "beast_window"
+          ],
+          "break_when": {
+            "var": "ctx.ended_early",
+            "op": "exists"
+          },
+          "steps": [
+            {
+              "id": "wait_beast_prompt",
+              "type": "wait",
+              "mode": "bot_keyword_or_timeout",
+              "observer_role": "leader",
+              "duration_seconds": 90,
+              "poll_interval_seconds": 0.5,
+              "cursor_mode": "continue",
+              "ignore_replies_to_others": true,
+              "match_contains": "以鼎收兽·第{{ctx.beast_round}}/",
+              "keywords": [
+                "以鼎收兽·第",
+                ".闪避",
+                ".稳心",
+                ".封地"
+              ],
+              "extract_vars": {
+                "beast_prompt": "([\\s\\S]+)"
+              },
+              "required_vars": [
+                "beast_prompt"
+              ],
+              "early_exit_keywords": [
+                "收兽而归",
+                "全军覆没",
+                "挑战失败",
+                "探险失败",
+                "副本失败",
+                "阵脚溃散",
+                "被迫撤退",
+                "折戟草原",
+                "队伍解散",
+                "已解散"
+              ],
+              "early_exit_var": "ended_early",
+              "start_window_name": "beast_window",
+              "start_window_seconds": 60,
+              "on_timeout": "fail",
+              "on_error": "abort"
+            },
+            {
+              "id": "map_beast_action",
+              "type": "map_var",
+              "when": {
+                "var": "ctx.ended_early",
+                "op": "not_exists"
+              },
+              "source_var": "ctx.beast_prompt",
+              "target_var": "beast_action",
+              "rules": [
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "前爪刨土",
+                    "往地底钻去",
+                    "地底钻",
+                    "钻入地底",
+                    "遁地"
+                  ],
+                  "value": ".封地"
+                },
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "伏低前身",
+                    "四爪扣进草皮",
+                    "拉满的弓",
+                    "扑击"
+                  ],
+                  "value": ".闪避"
+                },
+                {
+                  "match_type": "contains",
+                  "patterns": [
+                    "闷雷似的低鸣",
+                    "嗡嗡作响",
+                    "喉间滚出",
+                    "低鸣",
+                    "音波",
+                    "神魂震荡"
+                  ],
+                  "value": ".稳心"
+                }
+              ],
+              "on_unmatched": "skip",
+              "on_error": "abort"
+            },
+            {
+              "id": "fallback_beast_action",
+              "type": "map_var",
+              "when": {
+                "all": [
+                  {
+                    "var": "ctx.ended_early",
+                    "op": "not_exists"
+                  },
+                  {
+                    "var": "ctx.beast_action",
+                    "op": "not_exists"
+                  }
+                ]
+              },
+              "source_var": "ctx.safe_default_beast_action",
+              "target_var": "beast_action",
+              "rules": [
+                {
+                  "match_type": "equals",
+                  "patterns": [
+                    ".闪避"
+                  ],
+                  "value": ".闪避"
+                },
+                {
+                  "match_type": "equals",
+                  "patterns": [
+                    ".稳心"
+                  ],
+                  "value": ".稳心"
+                },
+                {
+                  "match_type": "equals",
+                  "patterns": [
+                    ".封地"
+                  ],
+                  "value": ".封地"
+                }
+              ],
+              "default_value": ".闪避",
+              "on_unmatched": "use_default",
+              "on_error": "abort"
+            },
+            {
+              "id": "members_beast_action",
+              "type": "send_command",
+              "when": {
+                "var": "ctx.ended_early",
+                "op": "not_exists"
+              },
+              "target_role": "members",
+              "execution_mode": "sequential",
+              "require_all_targets": true,
+              "delay_between_members": [
+                1.5,
+                2.5
+              ],
+              "command": "{{ctx.beast_action}}",
+              "deadline_window": "beast_window",
+              "batch_timeout_seconds": 60,
+              "on_deadline_exceeded": "fail",
+              "wait_reply": {
+                "timeout_seconds": 20,
+                "poll_interval_seconds": 0.5,
+                "reply_match_mode": "direct_or_mention",
+                "keep_reply_for_wait": true,
+                "allow_broadcast_keywords": [
+                  "应对得当",
+                  "以鼎收兽·第",
+                  "收兽而归"
+                ],
+                "success_keywords": [
+                  "你准备封地",
+                  "你准备闪避",
+                  "你准备稳心",
+                  "准备封地",
+                  "准备闪避",
+                  "准备稳心",
+                  "应对得当",
+                  "以鼎收兽·第",
+                  "收兽而归"
+                ],
+                "failure_keywords": [
+                  "不在队伍",
+                  "已诱敌",
+                  "已离队",
+                  "已结束",
+                  "无效",
+                  "超时",
+                  "全军覆没",
+                  "挑战失败",
+                  "副本失败",
+                  "阵脚溃散",
+                  "失败"
+                ]
+              },
+              "on_error": "abort"
+            }
+          ],
+          "on_error": "abort"
+        },
+        {
+          "id": "verify_early_exit",
+          "type": "map_var",
+          "when": {
+            "var": "ctx.ended_early",
+            "op": "exists"
+          },
+          "source_var": "ctx.ended_early",
+          "target_var": "early_exit_verified",
+          "rules": [
+            {
+              "match_type": "contains",
+              "patterns": [
+                "收兽而归"
+              ],
+              "value": "settled"
+            }
+          ],
+          "on_unmatched": "fail",
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_final_settle",
+          "type": "wait",
+          "when": {
+            "var": "ctx.ended_early",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 60,
+          "poll_interval_seconds": 1.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": [
+            "【天澜草原】收兽而归",
+            "收兽而归"
+          ],
+          "failure_keywords": [
+            "全军覆没",
+            "挑战失败",
+            "探险失败",
+            "副本失败",
+            "阵脚溃散",
+            "被迫撤退",
+            "折戟草原",
+            "队伍解散",
+            "已解散"
+          ],
+          "extract_vars": {
+            "settle_text": "([\\s\\S]+)"
+          },
+          "on_timeout": "fail",
+          "on_error": "abort"
+        }
+      ],
+      "on_failure_steps": []
+    }
+  ]
+}
