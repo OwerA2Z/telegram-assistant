@@ -2521,6 +2521,569 @@
         }
       ],
       "on_failure_steps": []
+    },
+    {
+      "code": "dungeon_cangkun_dongfu",
+      "name": "苍坤上人洞府（5人固化流程）",
+      "description": "5人苍坤上人洞府全流程固化剧本：队长消耗【苍坤残图】发 .开启苍坤洞府 提取房间ID -> 4名队员依次 .加入苍坤洞府 <ID> 满员 -> 队长 .进入苍坤洞府 -> 第一幕队长 .苍坤抉择（默认 1 匿踪潜行，自动触发第二幕共破太妙神禁）-> 第三幕队长 .苍坤抉择（默认 1）-> 第四幕玉机阁反目表态（默认 2 夺图背盟，队长+2名核心队员共3人表态满3/3即刻进入第五幕，自动跳过其余2人；若将 vars.act4_choice 改为 1 守契护人则自动补齐5人全员表态）-> 第五幕队长 .苍坤抉择（默认 2 夺图先遁）-> 脱身成功结算。所有抉择选项均可在 vars（act1_choice/act3_choice/act4_choice/act5_choice）中自由调整。",
+      "trigger_type": "manual",
+      "quota_period": "none",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 900,
+      "cancel_queued_conflict_tasks": false,
+      "vars": {
+        "act1_choice": "1",
+        "act3_choice": "1",
+        "act4_choice": "2",
+        "act5_choice": "2"
+      },
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": [
+              "大号"
+            ],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members_vote": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": [
+              "副本小号"
+            ],
+            "exclude_tags": [
+              "休眠"
+            ],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 2
+          },
+          "min_count": 2
+        },
+        "members_rest": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": [
+              "副本小号"
+            ],
+            "exclude_tags": [
+              "休眠"
+            ],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 2
+          },
+          "min_count": 2
+        }
+      },
+      "steps": [
+        {
+          "id": "open_room",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".开启苍坤洞府",
+          "save_success_accounts_to": "party_all",
+          "wait_reply": {
+            "timeout_seconds": 25,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "extract_vars": {
+              "room_id": "(?:房间ID|房间号|加入苍坤洞府)[：:\\s#`]+([A-Za-z0-9_-]+)"
+            },
+            "required_vars": [
+              "room_id"
+            ],
+            "quota_exhausted_scope": "account",
+            "quota_exhausted_keywords": [
+              "次数已用完",
+              "本周次数已用完",
+              "今日次数已用完",
+              "已达上限",
+              "次数已满"
+            ],
+            "success_keywords": [
+              "苍坤上人洞府",
+              "集结",
+              "房间ID",
+              "加入苍坤洞府"
+            ],
+            "failure_keywords": [
+              "冷却",
+              "苍坤残图不足",
+              "没有苍坤残图",
+              "不足",
+              "已在副本",
+              "已有队伍",
+              "已在队伍",
+              "正在闭关",
+              "境界不足",
+              "无法开启",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_roles": [
+            "members_vote",
+            "members_rest"
+          ],
+          "execution_mode": "sequential",
+          "require_all_targets": true,
+          "delay_between_members": [
+            1.5,
+            3.0
+          ],
+          "command": ".加入苍坤洞府 {{ctx.room_id}}",
+          "append_success_accounts_to": "party_all",
+          "wait_reply": {
+            "timeout_seconds": 25,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "quota_exhausted_scope": "account",
+            "quota_exhausted_keywords": [
+              "次数已用完",
+              "本周次数已用完",
+              "今日次数已用完",
+              "已达上限",
+              "次数已满"
+            ],
+            "success_keywords": [
+              "已加入苍坤上人洞府队伍",
+              "已加入",
+              "加入成功",
+              "当前队伍"
+            ],
+            "failure_keywords": [
+              "已满",
+              "队伍已满",
+              "人数已满",
+              "不存在",
+              "未找到",
+              "已在副本",
+              "已在队伍",
+              "正在闭关",
+              "冷却",
+              "境界不足",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "enter_dungeon",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".进入苍坤洞府",
+          "wait_reply": {
+            "timeout_seconds": 25,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【苍坤上人洞府·第一幕】",
+              "苍坤上人洞府·第一幕",
+              "第一幕",
+              "苍坤抉择"
+            ],
+            "extract_vars": {
+              "entered_dungeon": "(【苍坤上人洞府·第一幕】|第一幕|苍坤抉择)"
+            },
+            "success_keywords": [
+              "【苍坤上人洞府·第一幕】",
+              "第一幕",
+              "请队长使用",
+              "苍坤抉择"
+            ],
+            "failure_keywords": [
+              "人数不足",
+              "未满",
+              "没有队伍",
+              "未发起",
+              "无法进入",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "pause_before_act1",
+          "type": "wait",
+          "mode": "fixed",
+          "duration_seconds": 2.0,
+          "on_error": "continue"
+        },
+        {
+          "id": "act1_decision",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".苍坤抉择 {{vars.act1_choice}}",
+          "wait_reply": {
+            "timeout_seconds": 30,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【第一幕结果】",
+              "【第二幕",
+              "【第三幕",
+              "苍坤抉择"
+            ],
+            "success_keywords": [
+              "【第一幕结果】",
+              "第一幕结果",
+              "【第二幕",
+              "【第三幕",
+              "苍坤抉择"
+            ],
+            "failure_keywords": [
+              "不在队伍",
+              "已结束",
+              "无效",
+              "不是队长",
+              "仅队长",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "pause_before_act3",
+          "type": "wait",
+          "mode": "fixed",
+          "duration_seconds": 2.0,
+          "on_error": "continue"
+        },
+        {
+          "id": "act3_decision",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".苍坤抉择 {{vars.act3_choice}}",
+          "wait_reply": {
+            "timeout_seconds": 30,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【第三幕结果】",
+              "【第四幕",
+              "玉机阁反目",
+              "全员表态"
+            ],
+            "extract_vars": {
+              "act4_ready": "(【第四幕|玉机阁反目|全员表态)"
+            },
+            "success_keywords": [
+              "【第三幕结果】",
+              "第三幕结果",
+              "【第四幕",
+              "玉机阁反目",
+              "全员表态"
+            ],
+            "failure_keywords": [
+              "不在队伍",
+              "已结束",
+              "无效",
+              "不是队长",
+              "仅队长",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "pause_before_act4",
+          "type": "wait",
+          "mode": "fixed",
+          "duration_seconds": 2.0,
+          "on_error": "continue"
+        },
+        {
+          "id": "act4_leader_vote",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".苍坤抉择 {{vars.act4_choice}}",
+          "wait_reply": {
+            "timeout_seconds": 25,
+            "poll_interval_seconds": 0.5,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【第四幕前夜",
+              "【第五幕",
+              "分宝脱身"
+            ],
+            "extract_vars": {
+              "act5_ready": "(【第五幕|分宝脱身|【第四幕前夜)"
+            },
+            "success_keywords": [
+              "已选择",
+              "守契护人",
+              "夺图背盟",
+              "当前已表态",
+              "意图夺图者",
+              "【第四幕前夜",
+              "【第五幕",
+              "分宝脱身"
+            ],
+            "failure_keywords": [
+              "不在队伍",
+              "已结束",
+              "无效",
+              "已经表态",
+              "重复表态",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "act4_core_vote",
+          "type": "send_command",
+          "when": {
+            "var": "ctx.act5_ready",
+            "op": "not_exists"
+          },
+          "target_role": "members_vote",
+          "execution_mode": "sequential",
+          "require_all_targets": true,
+          "delay_between_members": [
+            1.5,
+            2.5
+          ],
+          "command": ".苍坤抉择 {{vars.act4_choice}}",
+          "wait_reply": {
+            "timeout_seconds": 25,
+            "poll_interval_seconds": 0.5,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【第四幕前夜",
+              "【第五幕",
+              "分宝脱身"
+            ],
+            "extract_vars": {
+              "act5_ready": "(【第五幕|分宝脱身|【第四幕前夜)"
+            },
+            "success_keywords": [
+              "已选择",
+              "守契护人",
+              "夺图背盟",
+              "当前已表态",
+              "意图夺图者",
+              "【第四幕前夜",
+              "【第五幕",
+              "分宝脱身"
+            ],
+            "failure_keywords": [
+              "不在队伍",
+              "已结束",
+              "无效",
+              "已经表态",
+              "重复表态",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "act4_rest_vote",
+          "type": "send_command",
+          "when": {
+            "var": "ctx.act5_ready",
+            "op": "not_exists"
+          },
+          "target_role": "members_rest",
+          "execution_mode": "sequential",
+          "require_all_targets": true,
+          "delay_between_members": [
+            1.5,
+            2.5
+          ],
+          "command": ".苍坤抉择 {{vars.act4_choice}}",
+          "wait_reply": {
+            "timeout_seconds": 25,
+            "poll_interval_seconds": 0.5,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【第四幕前夜",
+              "【第五幕",
+              "分宝脱身"
+            ],
+            "extract_vars": {
+              "act5_ready": "(【第五幕|分宝脱身|【第四幕前夜)"
+            },
+            "success_keywords": [
+              "已选择",
+              "守契护人",
+              "夺图背盟",
+              "当前已表态",
+              "意图夺图者",
+              "【第四幕前夜",
+              "【第五幕",
+              "分宝脱身"
+            ],
+            "failure_keywords": [
+              "不在队伍",
+              "已结束",
+              "无效",
+              "已经表态",
+              "重复表态",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_act5_prompt",
+          "type": "wait",
+          "when": {
+            "var": "ctx.act5_ready",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 30,
+          "poll_interval_seconds": 1.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": [
+            "【第五幕",
+            "分宝脱身",
+            "【第四幕前夜"
+          ],
+          "extract_vars": {
+            "act5_ready": "(【第五幕|分宝脱身|【第四幕前夜)"
+          },
+          "required_vars": [
+            "act5_ready"
+          ],
+          "early_exit_keywords": [
+            "【苍坤上人洞府·脱身成功】",
+            "脱身成功",
+            "全军覆没",
+            "挑战失败",
+            "探险失败"
+          ],
+          "early_exit_var": "dungeon_settled",
+          "on_timeout": "fail",
+          "on_error": "abort"
+        },
+        {
+          "id": "pause_before_act5",
+          "type": "wait",
+          "when": {
+            "var": "ctx.dungeon_settled",
+            "op": "not_exists"
+          },
+          "mode": "fixed",
+          "duration_seconds": 2.0,
+          "on_error": "continue"
+        },
+        {
+          "id": "act5_decision",
+          "type": "send_command",
+          "when": {
+            "var": "ctx.dungeon_settled",
+            "op": "not_exists"
+          },
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".苍坤抉择 {{vars.act5_choice}}",
+          "wait_reply": {
+            "timeout_seconds": 30,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【苍坤上人洞府·脱身成功】",
+              "脱身成功",
+              "通关保底",
+              "最终禁制裂隙",
+              "全军覆没",
+              "苍坤上人洞府·"
+            ],
+            "extract_vars": {
+              "dungeon_settled": "(【苍坤上人洞府·脱身成功】|脱身成功|通关保底|最终禁制裂隙|全军覆没|挑战失败|探险失败)"
+            },
+            "success_keywords": [
+              "【苍坤上人洞府·脱身成功】",
+              "脱身成功",
+              "通关保底",
+              "最终禁制裂隙",
+              "已选择",
+              "分宝",
+              "脱身"
+            ],
+            "failure_keywords": [
+              "不在队伍",
+              "已结束",
+              "无效",
+              "不是队长",
+              "仅队长",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_final_settle",
+          "type": "wait",
+          "when": {
+            "var": "ctx.dungeon_settled",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 60,
+          "poll_interval_seconds": 1.5,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": [
+            "【苍坤上人洞府·脱身成功】",
+            "脱身成功",
+            "通关保底",
+            "最终禁制裂隙",
+            "全军覆没",
+            "挑战失败",
+            "探险失败"
+          ],
+          "extract_vars": {
+            "dungeon_settled": "([\\s\\S]+)"
+          },
+          "on_timeout": "fail",
+          "on_error": "abort"
+        }
+      ],
+      "on_failure_steps": [
+        {
+          "id": "disband_on_fail",
+          "type": "send_command",
+          "when": {
+            "var": "ctx.entered_dungeon",
+            "op": "not_exists"
+          },
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".解散苍坤洞府",
+          "wait_reply": null,
+          "on_error": "continue"
+        }
+      ]
     }
   ]
 }

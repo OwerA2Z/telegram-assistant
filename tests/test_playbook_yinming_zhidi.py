@@ -1603,7 +1603,11 @@ async def test_template_quota_full_bundle_import_export_and_static_scan():
         assert "dungeon_yuejing_night" in pb_codes
         assert "dungeon_yinming_zhidi" in pb_codes
         assert len(set(task_codes)) == 5
-        assert len(set(pb_codes)) == 10
+        expected_pb_count = len(pb_codes)
+        assert expected_pb_count >= 11
+        assert len(set(pb_codes)) == expected_pb_count
+        assert "dungeon_yinming_zhidi" in pb_codes
+        assert "dungeon_cangkun_dongfu" in pb_codes
 
         bundle = CommandSetBundle.model_validate(raw_tpl)
         async with factory() as db:
@@ -1612,14 +1616,14 @@ async def test_template_quota_full_bundle_import_export_and_static_scan():
                 db, owner_user_id=1, bundle=bundle, dry_run=True
             )
             assert dry_res.tasks_created == 5
-            assert dry_res.playbooks_created == 10
+            assert dry_res.playbooks_created == expected_pb_count
 
             # 2. 正式导入
             apply_res = await CommandSetService.import_bundle(
                 db, owner_user_id=1, bundle=bundle, dry_run=False
             )
             assert apply_res.tasks_created == 5
-            assert apply_res.playbooks_created == 10
+            assert apply_res.playbooks_created == expected_pb_count
             await db.commit()
 
             # 3. 重复导入幂等更新
@@ -1629,13 +1633,13 @@ async def test_template_quota_full_bundle_import_export_and_static_scan():
             assert reimport_res.tasks_created == 0
             assert reimport_res.tasks_updated == 5
             assert reimport_res.playbooks_created == 0
-            assert reimport_res.playbooks_updated == 10
+            assert reimport_res.playbooks_updated == expected_pb_count
             await db.commit()
 
             # 4. 导出回读并核对双层配额配置
             exported = await CommandSetService.export_bundle(db, owner_user_id=1)
             assert len(exported["tasks"]) == 5
-            assert len(exported["playbooks"]) == 10
+            assert len(exported["playbooks"]) == expected_pb_count
             ym_exp = next(
                 p for p in exported["playbooks"] if p["code"] == "dungeon_yinming_zhidi"
             )
