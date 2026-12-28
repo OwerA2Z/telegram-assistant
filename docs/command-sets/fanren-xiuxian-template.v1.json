@@ -3087,8 +3087,8 @@
     },
     {
       "code": "dungeon_tianlan_caoyuan",
-      "name": "天澜草原（3-5人动态组队+蹭车兼容+圣殿潜行+收兽）",
-      "description": "3-5人跨主魂周常副本（每主魂每周2次有奖，元婴以上），支持动态组队与我方开团允许群内路人 .同行 蹭车：队长（大号）发 .天澜草原 集结 -> 我方副本小号（默认 min_count=2、limit=4，按需可调至 1 支持2号带路人）依次 .同行 并将实际入队账号写入 joined_members/party_all（防路人抢坑致末尾小号入队失败误中止；未满5人等120秒自动启程，满5人25秒自动启程）-> 三座圣殿（白狼/青羊/金鹰）仅实际入队的我方账号(party_all)投票（默认 .潜行，支持 vars.shrine_action 切换 .斩哨，放宽等待超时兼容路人90秒慢投票）-> 圣女追杀阶段队长尝试 .诱敌 并写入 lure_actor，若被路人抢发 .诱敌 则不误中止 -> 以鼎收兽阶段按 lure_actor_count 与 joined_members_count 互斥分流（队长诱敌成功仅 joined_members 出招，路人抢诱敌或无人诱敌时含队长在内的 party_all 正常参与，0小号入队且队长已诱敌时静候结算；兼容3-5动态回合与气势归0提前收兽，自动识别遁地->.封地 / 扑击->.闪避 / 低鸣->.稳心，未知动作回退 vars.default_beast_action）-> 等待【天澜草原】收兽而归结算。常规5人满5回合41条玩家消息（静态容量评估含诱敌失败补位分支最坏46条、单号最多10条），建议在后台「系统设置 → 发送限流」调高单群与全局限流（如 >=50 或 0 不限）并同群错峰单开。",
+      "name": "天澜草原（3-5人动态组队+蹭车兼容+弱哨自动斩哨+收兽）",
+      "description": "3-5人跨主魂周常副本（每主魂每周2次有奖，元婴以上），支持动态组队与我方开团允许群内路人 .同行 蹭车：队长（大号）发 .天澜草原 集结（wait_reply=45s 兼容开团双回复延迟，精准识别「天澜草原有奖次数已用完」冷却单号）-> 我方副本小号（默认 min_count=2、limit=4，按需可调至 1 支持2号带路人）依次 .同行（wait_reply=40s）并将实际入队账号写入 joined_members/party_all（防路人抢坑致末尾小号入队失败误中止；未满5人等120秒自动启程，满5人约25-30秒自动启程）-> 三座圣殿（白狼/青羊/金鹰）仅实际入队的我方账号(party_all)投票：默认 vars.shrine_action=auto，严格按完整已验证题面识别真弱哨「前方是白狼/青羊/金鹰圣殿。殿前只拴着两匹马，炊烟也淡。」发 .斩哨（踪迹+0并搜刮灵石），念经强哨陷阱/马蹄印/钟声及任何未知/共享前缀变体统一稳妥 .潜行，亦支持显式覆写 .潜行/.斩哨，放宽窗口与等待超时（wait_shrine_prompt=210s、shrine_window/batch=120s、vote_shrine.wait_reply=40s）兼容90秒满倒计时与迟读抖动 -> 圣女追杀阶段（wait_saintess_pursuit=180s、lure_window/batch=90s）队长尝试 .诱敌（wait_reply=80s 覆盖60s满倒计时播报+冗余）并写入 lure_actor，若被路人抢发 .诱敌 则不误中止且由 wait_beast_prompt 无损接住第1回合 -> 以鼎收兽阶段（wait_beast_prompt=150s、beast_window/batch=90s、出招 wait_reply=40s）按 lure_actor_count 与 joined_members_count 互斥分流（队长诱敌成功仅 joined_members 出招，路人抢诱敌或无人诱敌时含队长在内的 party_all 正常参与，0小号入队且队长已诱敌时静候结算；兼容3-5动态回合、气势归0提前收兽及「阵脚散了」「败退而归」即时早退判失败，自动识别遁地->.封地 / 扑击->.闪避 / 长啸低鸣->.稳心，未知动作回退 vars.default_beast_action）-> 等待【天澜草原】收兽而归结算（wait_final_settle=150s，互斥锁 TTL 1500s）。常规5人满5回合41条玩家消息（静态容量评估含诱敌失败补位分支最坏46条、单号最多10条），建议在后台「系统设置 → 发送限流」调高单群与全局限流（如 >=50 或 0 不限）并同群错峰单开。",
       "group_name": "修仙",
       "bot_identifier": "hantianzun*_bot",
       "trigger_type": "manual",
@@ -3098,10 +3098,10 @@
       "quota_week_start_day": 1,
       "is_active": true,
       "exclusive_lock": true,
-      "max_lock_ttl_seconds": 1200,
+      "max_lock_ttl_seconds": 1500,
       "cancel_queued_conflict_tasks": false,
       "vars": {
-        "shrine_action": ".潜行",
+        "shrine_action": "auto",
         "default_beast_action": ".闪避"
       },
       "roles": {
@@ -3142,11 +3142,13 @@
           "command": ".天澜草原",
           "save_success_accounts_to": "party_all",
           "wait_reply": {
-            "timeout_seconds": 25,
+            "timeout_seconds": 45,
             "poll_interval_seconds": 1.0,
             "reply_match_mode": "direct_or_mention",
             "quota_exhausted_scope": "account",
             "quota_exhausted_keywords": [
+              "天澜草原有奖次数已用完",
+              "有奖次数已用完",
               "本周次数已满",
               "本周已达上限",
               "已打满",
@@ -3190,12 +3192,14 @@
           "save_success_accounts_to": "joined_members",
           "append_success_accounts_to": "party_all",
           "wait_reply": {
-            "timeout_seconds": 25,
+            "timeout_seconds": 40,
             "poll_interval_seconds": 1.0,
             "reply_match_mode": "direct_or_mention",
             "keep_reply_for_wait": true,
             "quota_exhausted_scope": "account",
             "quota_exhausted_keywords": [
+              "天澜草原有奖次数已用完",
+              "有奖次数已用完",
               "本周次数已满",
               "本周已达上限",
               "已打满",
@@ -3240,6 +3244,14 @@
           "source_var": "vars.shrine_action",
           "target_var": "safe_shrine_action",
           "rules": [
+            {
+              "match_type": "equals",
+              "patterns": [
+                "auto",
+                "自动"
+              ],
+              "value": "auto"
+            },
             {
               "match_type": "equals",
               "patterns": [
@@ -3303,7 +3315,8 @@
           "index_var": "shrine_index",
           "start_index": 1,
           "reset_vars": [
-            "shrine_prompt"
+            "shrine_prompt",
+            "shrine_vote_cmd"
           ],
           "reset_windows": [
             "shrine_window"
@@ -3318,7 +3331,7 @@
               "type": "wait",
               "mode": "bot_keyword_or_timeout",
               "observer_role": "leader",
-              "duration_seconds": 180,
+              "duration_seconds": 210,
               "poll_interval_seconds": 1.0,
               "cursor_mode": "continue",
               "ignore_replies_to_others": true,
@@ -3337,6 +3350,8 @@
               ],
               "early_exit_keywords": [
                 "收兽而归",
+                "败退而归",
+                "阵脚散了",
                 "全军覆没",
                 "挑战失败",
                 "探险失败",
@@ -3349,8 +3364,77 @@
               ],
               "early_exit_var": "ended_early",
               "start_window_name": "shrine_window",
-              "start_window_seconds": 90,
+              "start_window_seconds": 120,
               "on_timeout": "fail",
+              "on_error": "abort"
+            },
+            {
+              "id": "resolve_shrine_action_auto",
+              "type": "map_var",
+              "when": {
+                "all": [
+                  {
+                    "var": "ctx.ended_early",
+                    "op": "not_exists"
+                  },
+                  {
+                    "var": "ctx.safe_shrine_action",
+                    "op": "eq",
+                    "value": "auto"
+                  }
+                ]
+              },
+              "source_var": "ctx.shrine_prompt",
+              "target_var": "shrine_vote_cmd",
+              "rules": [
+                {
+                  "match_type": "regex",
+                  "patterns": [
+                    "前方是(?:白狼|青羊|金鹰)圣殿。殿前只拴着两匹马，炊烟也淡。\\s*90\\s*秒内投票"
+                  ],
+                  "value": ".斩哨"
+                }
+              ],
+              "default_value": ".潜行",
+              "on_unmatched": "use_default",
+              "on_error": "abort"
+            },
+            {
+              "id": "resolve_shrine_action_fixed",
+              "type": "map_var",
+              "when": {
+                "all": [
+                  {
+                    "var": "ctx.ended_early",
+                    "op": "not_exists"
+                  },
+                  {
+                    "var": "ctx.safe_shrine_action",
+                    "op": "ne",
+                    "value": "auto"
+                  }
+                ]
+              },
+              "source_var": "ctx.safe_shrine_action",
+              "target_var": "shrine_vote_cmd",
+              "rules": [
+                {
+                  "match_type": "equals",
+                  "patterns": [
+                    ".潜行"
+                  ],
+                  "value": ".潜行"
+                },
+                {
+                  "match_type": "equals",
+                  "patterns": [
+                    ".斩哨"
+                  ],
+                  "value": ".斩哨"
+                }
+              ],
+              "default_value": ".潜行",
+              "on_unmatched": "use_default",
               "on_error": "abort"
             },
             {
@@ -3367,12 +3451,12 @@
                 1.5,
                 2.5
               ],
-              "command": "{{ctx.safe_shrine_action}}",
+              "command": "{{ctx.shrine_vote_cmd}}",
               "deadline_window": "shrine_window",
-              "batch_timeout_seconds": 90,
+              "batch_timeout_seconds": 120,
               "on_deadline_exceeded": "fail",
               "wait_reply": {
-                "timeout_seconds": 20,
+                "timeout_seconds": 40,
                 "poll_interval_seconds": 0.5,
                 "reply_match_mode": "direct_or_mention",
                 "keep_reply_for_wait": true,
@@ -3403,6 +3487,8 @@
                   "超时",
                   "已投过",
                   "重复投票",
+                  "败退而归",
+                  "阵脚散了",
                   "全军覆没",
                   "挑战失败",
                   "副本失败",
@@ -3423,7 +3509,7 @@
           },
           "mode": "bot_keyword_or_timeout",
           "observer_role": "leader",
-          "duration_seconds": 150,
+          "duration_seconds": 180,
           "poll_interval_seconds": 1.0,
           "cursor_mode": "continue",
           "ignore_replies_to_others": true,
@@ -3441,6 +3527,8 @@
           ],
           "early_exit_keywords": [
             "收兽而归",
+            "败退而归",
+            "阵脚散了",
             "全军覆没",
             "挑战失败",
             "探险失败",
@@ -3452,7 +3540,7 @@
           ],
           "early_exit_var": "ended_early",
           "start_window_name": "lure_window",
-          "start_window_seconds": 60,
+          "start_window_seconds": 90,
           "on_timeout": "fail",
           "on_error": "abort"
         },
@@ -3468,10 +3556,10 @@
           "command": ".诱敌",
           "save_success_accounts_to": "lure_actor",
           "deadline_window": "lure_window",
-          "batch_timeout_seconds": 60,
+          "batch_timeout_seconds": 90,
           "on_deadline_exceeded": "fail",
           "wait_reply": {
-            "timeout_seconds": 20,
+            "timeout_seconds": 80,
             "poll_interval_seconds": 0.5,
             "reply_match_mode": "direct_or_mention",
             "keep_reply_for_wait": true,
@@ -3525,7 +3613,7 @@
               "type": "wait",
               "mode": "bot_keyword_or_timeout",
               "observer_role": "leader",
-              "duration_seconds": 120,
+              "duration_seconds": 150,
               "poll_interval_seconds": 0.5,
               "cursor_mode": "continue",
               "ignore_replies_to_others": true,
@@ -3544,6 +3632,8 @@
               ],
               "early_exit_keywords": [
                 "收兽而归",
+                "败退而归",
+                "阵脚散了",
                 "全军覆没",
                 "挑战失败",
                 "探险失败",
@@ -3556,7 +3646,7 @@
               ],
               "early_exit_var": "ended_early",
               "start_window_name": "beast_window",
-              "start_window_seconds": 60,
+              "start_window_seconds": 90,
               "on_timeout": "fail",
               "on_error": "abort"
             },
@@ -3598,6 +3688,7 @@
                     "嗡嗡作响",
                     "喉间滚出",
                     "低鸣",
+                    "长啸",
                     "音波",
                     "神魂震荡"
                   ],
@@ -3679,10 +3770,10 @@
               ],
               "command": "{{ctx.beast_action}}",
               "deadline_window": "beast_window",
-              "batch_timeout_seconds": 60,
+              "batch_timeout_seconds": 90,
               "on_deadline_exceeded": "fail",
               "wait_reply": {
-                "timeout_seconds": 20,
+                "timeout_seconds": 40,
                 "poll_interval_seconds": 0.5,
                 "reply_match_mode": "direct_or_mention",
                 "keep_reply_for_wait": true,
@@ -3709,6 +3800,8 @@
                   "已结束",
                   "无效",
                   "超时",
+                  "败退而归",
+                  "阵脚散了",
                   "全军覆没",
                   "挑战失败",
                   "副本失败",
@@ -3742,10 +3835,10 @@
               ],
               "command": "{{ctx.beast_action}}",
               "deadline_window": "beast_window",
-              "batch_timeout_seconds": 60,
+              "batch_timeout_seconds": 90,
               "on_deadline_exceeded": "fail",
               "wait_reply": {
-                "timeout_seconds": 20,
+                "timeout_seconds": 40,
                 "poll_interval_seconds": 0.5,
                 "reply_match_mode": "direct_or_mention",
                 "keep_reply_for_wait": true,
@@ -3772,6 +3865,8 @@
                   "已结束",
                   "无效",
                   "超时",
+                  "败退而归",
+                  "阵脚散了",
                   "全军覆没",
                   "挑战失败",
                   "副本失败",
@@ -3814,7 +3909,7 @@
           },
           "mode": "bot_keyword_or_timeout",
           "observer_role": "leader",
-          "duration_seconds": 120,
+          "duration_seconds": 150,
           "poll_interval_seconds": 1.0,
           "cursor_mode": "continue",
           "ignore_replies_to_others": true,
@@ -3823,6 +3918,8 @@
             "收兽而归"
           ],
           "failure_keywords": [
+            "败退而归",
+            "阵脚散了",
             "全军覆没",
             "挑战失败",
             "探险失败",
