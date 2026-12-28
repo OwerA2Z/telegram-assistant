@@ -497,6 +497,8 @@ async def test_schema_validation_exclusive_keys_and_legacy_zero_pollution():
         "constraint_rules": [{"pattern": "x", "op": "at", "entity": "a", "slots": ["L"]}],
         "tie_breaker": "highest_frequency",
         "on_unsatisfiable": "use_default",
+        "entity_costs": {"a": 0, "b": 1},
+        "exclude_slots_var": "tried_slots",
     }
     for base in legacy_steps:
         for k, v in bind_samples.items():
@@ -890,6 +892,53 @@ def test_schema_validation_solve_permutation_rules_and_defaults():
                 ],
             )
         )
+
+    # entity_costs 与 exclude_slots_var 正反例校验 + _clean_step_dict 无损保序/未配零污染
+    cleaned_base = _clean_step_dict(PlaybookStepSchema.model_validate(valid_solve).model_dump())
+    assert "entity_costs" not in cleaned_base
+    assert "exclude_slots_var" not in cleaned_base
+
+    valid_with_ext = dict(
+        valid_solve,
+        entity_costs={"E3": 0, "E1": 1, "E2": 2.5},
+        exclude_slots_var="tried_slots",
+    )
+    parsed_ext = PlaybookStepSchema.model_validate(valid_with_ext)
+    PlaybookService.validate_playbook_config(
+        code="ok_sp_ext",
+        trigger_type="manual",
+        trigger_config="{}",
+        roles=base_roles,
+        steps=[valid_with_ext],
+        on_failure_steps=[],
+    )
+    cleaned_ext = _clean_step_dict(parsed_ext.model_dump())
+    assert cleaned_ext["entity_costs"] == {"E3": 0.0, "E1": 1.0, "E2": 2.5}
+    assert cleaned_ext["exclude_slots_var"] == "tried_slots"
+
+    bad_ext_cases = [
+        dict(valid_solve, entity_costs={}),
+        dict(valid_solve, entity_costs={"UNKNOWN": 1}),
+        dict(valid_solve, entity_costs={"E1": True}),
+        dict(valid_solve, entity_costs={"E1": -0.5}),
+        dict(valid_solve, entity_costs={"E1": float("inf")}),
+        dict(valid_solve, entity_costs={"E1": "1"}),
+        dict(valid_solve, exclude_slots_var=""),
+        dict(valid_solve, exclude_slots_var="123bad"),
+        dict(valid_solve, exclude_slots_var="ans"),  # 与 target_var 同名冲突
+    ]
+    for bad_case in bad_ext_cases:
+        with pytest.raises(ValueError):
+            PlaybookStepSchema.model_validate(bad_case)
+        with pytest.raises(ValueError):
+            PlaybookService.validate_playbook_config(
+                code="bad_sp_ext",
+                trigger_type="manual",
+                trigger_config="{}",
+                roles=base_roles,
+                steps=[bad_case],
+                on_failure_steps=[],
+            )
 
 
 # ==============================================================================
@@ -1353,9 +1402,24 @@ async def test_bind_group_identity_tiers_collision_and_fallback():
 
 
 def test_capacity_cr02_all_six_scenarios():
-    # 1. dungeon_yinming_zhidi 全流程：精确输出 group=11, account=10, unknown=[]
+    # 1. dungeon_yinming_zhidi 全流程（外层 6 步 × 内层最多 3 次试错最坏预算）：group=23, account=22, unknown=[]
     ym_pb = _load_yinming_playbook_dict()
     cap_ym = PlaybookService.estimate_rate_capacity(
+        roles=ym_pb["roles"],
+        steps=ym_pb["steps"],
+        vars_map=ym_pb["vars"],
+        rate_limit_enabled=True,
+        group_rate_limit=25,
+        global_rate_limit=50,
+        account_rate_limit=25,
+        rate_window_seconds=60,
+    )
+    assert cap_ym.count_unknown_roles == []
+    assert cap_ym.estimated_peak_group_messages == 23
+    assert cap_ym.estimated_peak_account_messages == 22
+    assert cap_ym.is_sufficient is True
+
+    cap_ym_tight = PlaybookService.estimate_rate_capacity(
         roles=ym_pb["roles"],
         steps=ym_pb["steps"],
         vars_map=ym_pb["vars"],
@@ -1365,10 +1429,7 @@ def test_capacity_cr02_all_six_scenarios():
         account_rate_limit=15,
         rate_window_seconds=60,
     )
-    assert cap_ym.count_unknown_roles == []
-    assert cap_ym.estimated_peak_group_messages == 11
-    assert cap_ym.estimated_peak_account_messages == 10
-    assert cap_ym.is_sufficient is True
+    assert cap_ym_tight.is_sufficient is False
 
     # 2. 动态首人反例：同窗 B 已发 2 条 + 池 [A, B] + min=1, max=None + single 再发 1 条 => 账号峰值 3
     roles_ab = {
@@ -1710,6 +1771,22 @@ async def test_template_quota_risk_guards_and_boss_12_patterns():
     )
     assert res_join["matched_status"] == "success"
 
+    # 新增官方配额词「不可再开局」「不可再加入」命中 quota_exhausted，且不误伤正常开局原文
+    res_open_ex = evaluate_reply_text(
+        "【阴冥之地】本周有奖次数已达上限，不可再开局。",
+        success_keywords=open_st["wait_reply"]["success_keywords"],
+        failure_keywords=open_st["wait_reply"]["failure_keywords"],
+        quota_exhausted_keywords=open_st["wait_reply"]["quota_exhausted_keywords"],
+    )
+    assert res_open_ex["matched_status"] == "quota_exhausted"
+    res_join_ex = evaluate_reply_text(
+        "【阴冥之地】本周次数已满，不可再加入。",
+        success_keywords=join_st["wait_reply"]["success_keywords"],
+        failure_keywords=join_st["wait_reply"]["failure_keywords"],
+        quota_exhausted_keywords=join_st["wait_reply"]["quota_exhausted_keywords"],
+    )
+    assert res_join_ex["matched_status"] == "quota_exhausted"
+
     # RISK-02 & RISK-03: 暴风山全部 12 句式 + 连续两轮（命中 -> 未知）经 reset_vars 无残留 + 恶意 vars 零注入
     boss_loop = next(s for s in ym_pb["steps"] if s["id"] == "boss_loop")
     sanitize_step = next(s for s in ym_pb["steps"] if s["id"] == "sanitize_default_boss_action")
@@ -1853,8 +1930,10 @@ async def test_template_quota_risk_guards_and_boss_12_patterns():
 
         # 恶意 default_direction 在 solve_mist_path 零命中时必须被拒绝并回退 slots[0]="左"
         mist_loop = next(s for s in ym_pb["steps"] if s["id"] == "mist_loop")
-        solve_mist = next(s for s in mist_loop["steps"] if s["id"] == "solve_mist_path")
+        mist_retry_loop = next(s for s in mist_loop["steps"] if s["id"] == "mist_retry_loop")
+        solve_mist = next(s for s in mist_retry_loop["steps"] if s["id"] == "solve_mist_path")
         ctx["mist_prompt"] = "完全未知的迷雾描述"
+        ctx.pop("tried_directions", None)
         s_res = await executor._execute_solve_permutation_step(
             step=solve_mist,
             step_index=53,
@@ -2826,3 +2905,951 @@ async def test_e2e_cr_c04_boss_consecutive_rounds_real_reset_and_sanitized_fallb
         assert json.loads(r2_fb.extracted_vars_json or "{}").get("boss_action") == ".应招 下压"
     finally:
         await res["engine"].dispose()
+
+
+# ==============================================================================
+# V07: 广义左右语义、entity_costs 最小期望风险、excluded_slots 排除重试与三图连贯实录 E2E
+# ==============================================================================
+
+
+def test_solver_entity_costs_and_excluded_slots_all_combinations():
+    slots = ["左", "中", "右"]
+    entities = ["dead", "ghost", "safe"]
+    costs = {"safe": 0, "dead": 1, "ghost": 2}
+
+    # 1. 三图实录核心错例：死路在阴魂左手边(before) + 阴魂在两侧(in_slots 左/右)
+    # 合法排列仅 2 个：(dead=左, safe=中, ghost=右) 与 (safe=左, dead=中, ghost=右)
+    # 首次选左（期望耗阳 0.5, 0% 阴魂，绝不选右），踩死路排除左后二次 100% 选中
+    c_screenshot = [
+        {"op": "before", "entity": "dead", "ref_entity": "ghost", "pattern": "dead_before_ghost"},
+        {"op": "in_slots", "entity": "ghost", "slots": ["左", "右"], "pattern": "ghost_sides"},
+    ]
+    r_first = solve_permutation_constraints(
+        slots=slots,
+        entities=entities,
+        query_entity="safe",
+        active_constraints=c_screenshot,
+        entity_costs=costs,
+    )
+    assert r_first["valid_permutations_count"] == 2
+    assert r_first["slot_frequencies"] == {"左": 1, "中": 1, "右": 0}
+    assert r_first["slot_expected_costs"] == {"左": 0.5, "中": 0.5, "右": 2.0}
+    assert r_first["chosen_slot"] == "左"
+    assert r_first["chosen_slot"] != "右"
+
+    r_retry = solve_permutation_constraints(
+        slots=slots,
+        entities=entities,
+        query_entity="safe",
+        active_constraints=c_screenshot,
+        entity_costs=costs,
+        excluded_slots=["左"],
+    )
+    assert r_retry["valid_permutations_count"] == 1
+    assert r_retry["chosen_slot"] == "中"
+    assert r_retry["confidence"] == 1.0
+    assert r_retry["excluded_slots"] == ["左"]
+    assert r_retry["slot_expected_costs"] == {"左": 1.0, "中": 0.0, "右": 2.0}
+
+    # 2. 全部 4 组 before/after + 两侧 对称组合（首次避开 0% 活路高危槽，踩错排除后必中唯一活路）
+    symmetric_cases = [
+        (
+            [
+                {"op": "before", "entity": "dead", "ref_entity": "ghost"},
+                {"op": "in_slots", "entity": "ghost", "slots": ["左", "右"]},
+            ],
+            "左",
+            "中",
+            "右",
+        ),
+        (
+            [
+                {"op": "after", "entity": "dead", "ref_entity": "ghost"},
+                {"op": "in_slots", "entity": "ghost", "slots": ["左", "右"]},
+            ],
+            "中",
+            "右",
+            "左",
+        ),
+        (
+            [
+                {"op": "before", "entity": "ghost", "ref_entity": "dead"},
+                {"op": "in_slots", "entity": "dead", "slots": ["左", "右"]},
+            ],
+            "左",
+            "中",
+            "右",
+        ),
+        (
+            [
+                {"op": "after", "entity": "ghost", "ref_entity": "dead"},
+                {"op": "in_slots", "entity": "dead", "slots": ["左", "右"]},
+            ],
+            "中",
+            "右",
+            "左",
+        ),
+    ]
+    for constraints, exp_first, exp_second, forbidden_slot in symmetric_cases:
+        res1 = solve_permutation_constraints(
+            slots=slots,
+            entities=entities,
+            query_entity="safe",
+            active_constraints=constraints,
+            entity_costs=costs,
+        )
+        assert res1["chosen_slot"] == exp_first
+        assert res1["chosen_slot"] != forbidden_slot
+        res2 = solve_permutation_constraints(
+            slots=slots,
+            entities=entities,
+            query_entity="safe",
+            active_constraints=constraints,
+            entity_costs=costs,
+            excluded_slots=[exp_first],
+        )
+        assert res2["chosen_slot"] == exp_second
+        assert res2["confidence"] == 1.0
+
+    # 3. 期望代价风险规避：单线索 ghost before dead 时，未配 entity_costs 平票取左（66.7% 阴魂, E=1.3333），
+    #    配置 entity_costs 后改选右（0% 阴魂, E=0.6667）
+    c_ghost_before_dead = [{"op": "before", "entity": "ghost", "ref_entity": "dead"}]
+    res_legacy = solve_permutation_constraints(
+        slots=slots,
+        entities=entities,
+        query_entity="safe",
+        active_constraints=c_ghost_before_dead,
+    )
+    assert res_legacy["chosen_slot"] == "左"
+    assert res_legacy["slot_expected_costs"] is None
+
+    res_cost = solve_permutation_constraints(
+        slots=slots,
+        entities=entities,
+        query_entity="safe",
+        active_constraints=c_ghost_before_dead,
+        entity_costs=costs,
+    )
+    assert res_cost["chosen_slot"] == "右"
+    assert res_cost["slot_expected_costs"] == {"左": 1.3333, "中": 1.0, "右": 0.6667}
+
+    # 4. 全部 6 组多解平票单线索/双线索高危组合验证：传入 entity_costs 始终选期望耗阳最小槽位
+    #    且当其他实体代价也为 0 时，绝不重选已被 excluded_slots 排除的槽位
+    high_risk_pairs = [
+        [{"op": "before", "entity": "ghost", "ref_entity": "dead"}],  # E: 左 1.333, 中 1.0, 右 0.667 -> 右
+        [{"op": "after", "entity": "dead", "ref_entity": "ghost"}],   # 等价 -> 右
+        [{"op": "before", "entity": "dead", "ref_entity": "ghost"}],  # E: 左 0.667, 中 1.0, 右 1.333 -> 左
+        [{"op": "after", "entity": "ghost", "ref_entity": "dead"}],   # 等价 -> 左
+        [{"op": "in_slots", "entity": "ghost", "slots": ["左", "中"]}],  # E: 左 1.5, 中 1.5, 右 0.5 -> 右
+        [{"op": "in_slots", "entity": "ghost", "slots": ["左", "右"]}],  # E: 左 1.5, 中 0.5, 右 1.5 -> 中
+        [{"op": "not_at", "entity": "ghost", "slots": ["右"]}],       # E: 左 1.5, 中 1.5, 右 0.5 -> 右
+        [{"op": "not_at", "entity": "ghost", "slots": ["中"]}],       # E: 左 1.5, 中 0.5, 右 1.5 -> 中
+        [
+            {"op": "not_at", "entity": "dead", "slots": ["左"]},
+            {"op": "in_slots", "entity": "ghost", "slots": ["左", "中"]},
+        ],  # valid: (dead=中,ghost=左,safe=右), (dead=右,ghost=左,safe=中), (dead=右,ghost=中,safe=左) -> E(右)=0.667, E(中)=1.0, E(左)=1.333 -> 右
+        [
+            {"op": "not_at", "entity": "dead", "slots": ["中"]},
+            {"op": "in_slots", "entity": "ghost", "slots": ["左", "中"]},
+        ],  # valid: (dead=左,ghost=中,safe=右), (dead=右,ghost=左,safe=中), (dead=右,ghost=中,safe=左) -> E(右)=0.667 -> 右
+    ]
+    for cs in high_risk_pairs:
+        res_c = solve_permutation_constraints(
+            slots=slots,
+            entities=entities,
+            query_entity="safe",
+            active_constraints=cs,
+            entity_costs=costs,
+        )
+        ec = res_c["slot_expected_costs"]
+        assert ec is not None
+        min_cost = min(ec.values())
+        assert ec[res_c["chosen_slot"]] == min_cost
+
+    # 5. excluded_slots 边界：零成本干扰实体不重选已排除槽 + 非法白名单外排除项忽略 + 零命中回退避开已排除槽 + 全排除无解回退/失败
+    r_zero_cost_guard = solve_permutation_constraints(
+        slots=slots,
+        entities=entities,
+        query_entity="safe",
+        active_constraints=c_screenshot,
+        entity_costs={"safe": 0, "dead": 0, "ghost": 2},
+        excluded_slots=["左", "非法槽位", 123],  # type: ignore[list-item]
+    )
+    assert r_zero_cost_guard["chosen_slot"] == "中"
+    assert r_zero_cost_guard["excluded_slots"] == ["左"]
+
+    r_no_rule_ex = solve_permutation_constraints(
+        slots=slots,
+        entities=entities,
+        query_entity="safe",
+        active_constraints=[],
+        default_value="中",
+        excluded_slots=["中"],
+    )
+    assert r_no_rule_ex["fallback_used"] is True
+    assert r_no_rule_ex["fallback_reason"] == "no_rules_matched"
+    assert r_no_rule_ex["chosen_slot"] == "左"
+
+    r_all_ex = solve_permutation_constraints(
+        slots=slots,
+        entities=entities,
+        query_entity="safe",
+        active_constraints=c_screenshot,
+        default_value="中",
+        excluded_slots=["左", "中"],
+        on_unsatisfiable="use_default",
+    )
+    assert r_all_ex["fallback_used"] is True
+    assert r_all_ex["fallback_reason"] == "unsatisfiable"
+    assert r_all_ex["chosen_slot"] == "右"
+
+    with pytest.raises(ValueError, match="冲突"):
+        solve_permutation_constraints(
+            slots=slots,
+            entities=entities,
+            query_entity="safe",
+            active_constraints=c_screenshot,
+            excluded_slots=["左", "中"],
+            on_unsatisfiable="fail",
+        )
+
+
+@pytest.mark.asyncio
+async def test_yinming_template_all_clue_patterns_and_no_false_positives():
+    """验证阴冥模板全部 30 条正则规则：涵盖省的/省手、两两区间、不在两侧、对称相邻，且单点规则绝不误命中两两区间。"""
+    ym_pb = _load_yinming_playbook_dict()
+    mist_loop = next(s for s in ym_pb["steps"] if s["id"] == "mist_loop")
+    mist_retry_loop = next(s for s in mist_loop["steps"] if s["id"] == "mist_retry_loop")
+    solve_mist = next(s for s in mist_retry_loop["steps"] if s["id"] == "solve_mist_path")
+    rules = solve_mist["constraint_rules"]
+    patterns = [r["pattern"] for r in rules]
+
+    async def _run_rules(prompt_text: str, excluded: Optional[list[str]] = None) -> dict[str, Any]:
+        ok, hits, err = await batch_search_patterns_in_subprocess(prompt_text, patterns)
+        assert ok is True and err is None
+        matched = [dict(r) for r, h in zip(rules, hits) if h]
+        return solve_permutation_constraints(
+            slots=solve_mist["slots"],
+            entities=solve_mist["entities"],
+            query_entity=solve_mist["query_entity"],
+            active_constraints=matched,
+            tie_breaker=solve_mist["tie_breaker"],
+            entity_costs=solve_mist["entity_costs"],
+            excluded_slots=excluded,
+        )
+
+    # 1. 省"的"/省"手"变体 + 两侧
+    r_short = await _run_rules("辨路者：死路在阴魂左边。感魂者：阴魂在两侧。")
+    assert r_short["fallback_used"] is False
+    assert r_short["valid_permutations_count"] == 2
+    assert r_short["chosen_slot"] == "左"
+    r_short_2 = await _run_rules("辨路者：死路在阴魂左手边。感魂者：阴魂在两侧。", excluded=["左"])
+    assert r_short_2["chosen_slot"] == "中"
+    assert r_short_2["confidence"] == 1.0
+
+    # 2. 两两区间绝不被单点 at 误命中（若误命中会与后续规则冲突或错误缩减为 1 解）
+    r_pair1 = await _run_rules("辨路者：死路在左边或正中。感魂者：阴魂守在右边。")
+    assert r_pair1["fallback_used"] is False
+    assert r_pair1["valid_permutations_count"] == 2
+    assert r_pair1["slot_frequencies"] == {"左": 1, "中": 1, "右": 0}
+    assert not any("at:" in mr for mr in r_pair1["matched_rules"])
+    assert len(r_pair1["matched_rules"]) == 2
+
+    r_pair2 = await _run_rules("辨路者：死路在正中或右边。感魂者：阴魂在左、中。")
+    assert r_pair2["fallback_used"] is False
+    assert len(r_pair2["matched_rules"]) == 2
+    # valid: (dead=中,ghost=左,safe=右), (dead=右,ghost=左,safe=中), (dead=右,ghost=中,safe=左) -> E(右)=0.6667 最优
+    assert r_pair2["chosen_slot"] == "右"
+
+    r_pair3 = await _run_rules("辨路者：死路在左或右。感魂者：阴魂不在两侧。")
+    assert r_pair3["fallback_used"] is False
+    assert r_pair3["valid_permutations_count"] == 2
+    assert r_pair3["slot_frequencies"] == {"左": 1, "中": 0, "右": 1}
+
+    # 3. 阴魂为主语的相邻 / 不相邻 + 不在两侧
+    r_adj = await _run_rules("辨路者：死路不在两侧。感魂者：阴魂与死路相邻。")
+    assert r_adj["fallback_used"] is False
+    assert r_adj["valid_permutations_count"] == 2
+    assert r_adj["slot_frequencies"] == {"左": 1, "中": 0, "右": 1}
+
+    r_nadj = await _run_rules("辨路者：死路守在左边。感魂者：阴魂和死路不相邻。")
+    assert r_nadj["fallback_used"] is False
+    assert r_nadj["chosen_slot"] == "中"
+    assert r_nadj["confidence"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_e2e_yinming_three_screenshots_retry_and_ghost_mist_exit(monkeypatch):
+    """三图连贯实录 E2E：第 5/6 步踩死路回 ...... 并留步重发 -> 自动排除左 100% 选中通关；另验被鬼雾送出判 FAILED 不扣配额。"""
+    _patch_fast_runtime(monkeypatch)
+    engine, raw_factory = await _make_db()
+    tracker = _TrackingSessionFactory(raw_factory)
+    try:
+        ym_pb = _load_yinming_playbook_dict()
+        ym_pb["steps"] = _shorten_step_delays(ym_pb["steps"])
+        ym_pb["roles"]["leader"]["selector"] = {"mode": "explicit", "account_ids": [1]}
+        ym_pb["roles"]["partner"]["selector"] = {"mode": "explicit", "account_ids": [2]}
+
+        async with raw_factory() as db:
+            db.add_all(
+                [
+                    Account(
+                        id=1,
+                        owner_user_id=1,
+                        name="韩立",
+                        phone="+8613800000101",
+                        session_data="sess1",
+                        status=AccountStatus.ACTIVE,
+                        account_type=AccountType.USER,
+                        custom_vars_json=json.dumps({"username": "ccahen"}),
+                    ),
+                    Account(
+                        id=2,
+                        owner_user_id=1,
+                        name="南宫婉",
+                        phone="+8613800000102",
+                        session_data="sess2",
+                        status=AccountStatus.ACTIVE,
+                        account_type=AccountType.USER,
+                        custom_vars_json=json.dumps({"username": "wanglaoban12139"}),
+                    ),
+                ]
+            )
+            await db.commit()
+            pb = await PlaybookService.create(
+                db,
+                owner_user_id=1,
+                group_id=1,
+                bot_identifier="@hantianzun_bot",
+                sync_scheduler=False,
+                **ym_pb,
+            )
+            await db.commit()
+            pb_id = pb.id
+
+        # 场景 A：完整三图实录回放（第 5/6 步真实布局：左=死路, 中=活路, 右=阴魂）
+        screenshot_step5_prompt_8 = (
+            "【阴冥 第5/6步】一头小兽从你袖中钻出，冲着雾里的阴兽低吼——阴兽的精魂被它一口吞下。\n"
+            "辨路者：死路在阴魂的左手边。感魂者：阴魂在两侧的某一条路上。\n"
+            "阳气 8/8 120 秒内 .往 左/中/右"
+        )
+        screenshot_step5_prompt_7 = (
+            "【阴冥 第5/6步】一头小兽从你袖中钻出，冲着雾里的阴兽低吼——阴兽的精魂被它一口吞下。\n"
+            "辨路者：死路在阴魂的左手边。感魂者：阴魂在两侧的某一条路上。\n"
+            "阳气 7/8 120 秒内 .往 左/中/右"
+        )
+        prompts_a = list(REAL_MIST_PROMPTS)
+        prompts_a[4] = screenshot_step5_prompt_8
+
+        bus_a = _YinmingFakeBus(tracker=tracker)
+        bus_a.register_account(1, 1001, "ccahen", "韩立")
+        bus_a.register_account(2, 1002, "wanglaoban12139", "南宫婉")
+        st_a = {"mist_step": 1, "boss_idx": 0, "step5_attempts": 0}
+
+        def _on_send_a(b: _YinmingFakeBus, aid: int, mid: int, txt: str):
+            if txt == ".阴冥之地":
+                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+            elif txt == ".同入阴冥":
+                b.post_bot_message(REAL_JOIN_REPLY, reply_to_msg_id=mid)
+                b.post_bot_message(REAL_INTRO_BROADCAST_LEADER_SOUL)
+                b.post_bot_message(prompts_a[0])
+            elif txt.startswith(".往 "):
+                chosen = txt.split(" ", 1)[1].strip()
+                cur_step = st_a["mist_step"]
+                if cur_step == 5:
+                    st_a["step5_attempts"] += 1
+                    assert chosen != "右", "绝不能在第 5/6 步误选阴魂所在槽位『右』"
+                    if chosen == "左":
+                        # 踩死路：Bot 直回 ...... 并留在第 5/6 步重发 7/8 阳气题面
+                        b.post_bot_message("......", reply_to_msg_id=mid)
+                        b.post_bot_message("@ccahen 选了左边——前面是死路，阳气 -1（剩 7/8）。")
+                        b.post_bot_message(screenshot_step5_prompt_7)
+                        return
+                    assert chosen == "中"
+                b.post_bot_message("你迈步走了过去。", reply_to_msg_id=mid)
+                if cur_step < 6:
+                    b.post_bot_message(f"@ccahen 选了{chosen}边——雾气渐淡，路是通的。")
+                    st_a["mist_step"] += 1
+                    b.post_bot_message(prompts_a[cur_step])
+                else:
+                    b.post_bot_message(
+                        f"@ccahen 选了{chosen}边——雾气渐淡，路是通的。\n"
+                        "雾散了一角，前面就是暴风山。山顶站着一个人：温天仁。"
+                    )
+                    b.post_bot_message(REAL_BOSS_PROMPTS[0])
+            elif txt.startswith(".应招 "):
+                cur_b = st_a["boss_idx"]
+                st_a["boss_idx"] += 1
+                if cur_b < 2:
+                    b.post_bot_message("你接下了这一招。", reply_to_msg_id=mid)
+                    b.post_bot_message(REAL_BOSS_PROMPTS[cur_b + 1])
+                else:
+                    b.post_bot_message("温天仁倒下了。", reply_to_msg_id=mid)
+                    b.post_bot_message(REAL_SETTLE_BROADCAST)
+
+        bus_a.on_send = _on_send_a
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s, b=bus_a: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+        )
+
+        run_a = await PlaybookExecutor().trigger_run(pb_id, 1, tracker, wait_completion=True)
+        assert run_a is not None
+        assert run_a.status == PlaybookRunStatus.COMPLETED
+        assert st_a["step5_attempts"] == 2
+        assert [(aid, txt) for aid, _mid, txt in bus_a.sent_log] == [
+            (1, ".阴冥之地"),
+            (2, ".同入阴冥"),
+            (1, ".往 左"),  # 第 1 步
+            (1, ".往 左"),  # 第 2 步
+            (1, ".往 中"),  # 第 3 步
+            (1, ".往 中"),  # 第 4 步
+            (1, ".往 左"),  # 第 5 步第 1 次（50/50 0%阴魂 -> 踩死路 -1）
+            (1, ".往 中"),  # 第 5 步第 2 次（自动排除左 -> 100% 选中通关）
+            (1, ".往 中"),  # 第 6 步（重置 tried_directions 后一次通关）
+            (1, ".应招 下压"),
+            (1, ".应招 不动"),
+            (1, ".应招 下压"),
+        ]
+
+        # 核对第 5 步两次求解与第 6 步重置后的审计字段
+        async with raw_factory() as db:
+            step_rows = (
+                await db.execute(
+                    select(PlaybookRunStep)
+                    .where(
+                        PlaybookRunStep.run_id == run_a.id,
+                        PlaybookRunStep.step_type == "solve_permutation",
+                    )
+                    .order_by(PlaybookRunStep.id.asc())
+                )
+            ).scalars().all()
+            assert len(step_rows) == 7
+            step5_a1 = json.loads(step_rows[4].extracted_vars_json or "{}")
+            step5_a2 = json.loads(step_rows[5].extracted_vars_json or "{}")
+            step6_a1 = json.loads(step_rows[6].extracted_vars_json or "{}")
+            assert step5_a1["chosen_direction"] == "左"
+            assert step5_a1["excluded_slots"] == []
+            assert step5_a1["slot_expected_costs"] == {"左": 0.5, "中": 0.5, "右": 2.0}
+            assert step5_a2["chosen_direction"] == "中"
+            assert step5_a2["excluded_slots"] == ["左"]
+            assert step5_a2["confidence"] == 1.0
+            assert step5_a2["slot_expected_costs"] == {"左": 1.0, "中": 0.0, "右": 2.0}
+            assert step6_a1["chosen_direction"] == "中"
+            assert step6_a1["excluded_slots"] == []
+
+        # 场景 B：踩错直接阳气耗尽「被鬼雾送出」-> early_exit 捕获并判 FAILED，不扣本地周配额
+        bus_b = _YinmingFakeBus(tracker=tracker)
+        bus_b.register_account(1, 1001, "ccahen", "韩立")
+        bus_b.register_account(2, 1002, "wanglaoban12139", "南宫婉")
+
+        def _on_send_b(b: _YinmingFakeBus, aid: int, mid: int, txt: str):
+            if txt == ".阴冥之地":
+                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+            elif txt == ".同入阴冥":
+                b.post_bot_message(REAL_JOIN_REPLY, reply_to_msg_id=mid)
+                b.post_bot_message(REAL_INTRO_BROADCAST_LEADER_SOUL)
+                b.post_bot_message(screenshot_step5_prompt_8.replace("第5/6步", "第1/6步"))
+            elif txt.startswith(".往 "):
+                b.post_bot_message("......", reply_to_msg_id=mid)
+                b.post_bot_message("【阴冥之地】阳气归零，你们被鬼雾送出了荒原。")
+
+        bus_b.on_send = _on_send_b
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s, b=bus_b: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+        )
+
+        run_b = await PlaybookExecutor().trigger_run(pb_id, 1, tracker, wait_completion=True)
+        assert run_b is not None
+        assert run_b.status == PlaybookRunStatus.FAILED
+        async with raw_factory() as db:
+            pb_db = (await db.execute(select(Playbook).where(Playbook.id == pb_id))).scalar_one()
+            q_after = await get_playbook_quota_status(db, pb_db)
+            # 仅场景 A COMPLETED 计 1 次，场景 B FAILED 不扣周配额
+            assert q_after.used_count == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_e2e_ym_r1_r2_prompt_only_retry_and_step_advance_and_real_failure(monkeypatch):
+    """YM-R1 & YM-R2 退修回归：仅收含否定线索重发题面不误判 failure；仅收下一步题面精准过关并清空试错；真实拒绝语仍触发 failure 中止。"""
+    ym_pb_raw = _load_yinming_playbook_dict()
+    mist_loop = next(s for s in ym_pb_raw["steps"] if s["id"] == "mist_loop")
+    mist_retry_loop = next(s for s in mist_loop["steps"] if s["id"] == "mist_retry_loop")
+    send_mist = next(s for s in mist_retry_loop["steps"] if s["id"] == "send_mist_move")
+    wr = send_mist["wait_reply"]
+
+    # 1. YM-R1 单元测试：含「不在」否定线索的重发题面绝不误判 failure，准确提取 mist_reply_step_no
+    r_neg_retry = evaluate_reply_text(
+        "【阴冥 第5/6步】辨路者：死路不在左边。感魂者：阴魂在两侧。阳气 7/8",
+        extract_vars=wr["extract_vars"],
+        success_keywords=wr["success_keywords"],
+        failure_keywords=wr["failure_keywords"],
+    )
+    assert r_neg_retry["matched_status"] == "success"
+    assert r_neg_retry["extracted_vars"] == {"mist_reply_step_no": "5"}
+
+    # 1b. YM-R2 单元测试：仅收到第 6 步题面同样准确提取 mist_reply_step_no="6"，不误提取 mist_step_passed
+    r_next_only = evaluate_reply_text(
+        "【阴冥 第6/6步】死路在左边。阴魂在右边。阳气 7/8",
+        extract_vars=wr["extract_vars"],
+        success_keywords=wr["success_keywords"],
+        failure_keywords=wr["failure_keywords"],
+    )
+    assert r_next_only["matched_status"] == "success"
+    assert r_next_only["extracted_vars"] == {"mist_reply_step_no": "6"}
+
+    # 1c. YM-R1 真实失败保护：明确业务拒绝语仍命中 failure
+    for real_fail_txt in (
+        "你当前不在副本中，无法移动。",
+        "你不在阴冥之地。",
+        "当前不在队伍中。",
+        "副本已结束。",
+        "该指令无效。",
+        "你不是感魂者，无法带路。",
+        "本步已超时。",
+    ):
+        r_fail = evaluate_reply_text(
+            real_fail_txt,
+            extract_vars=wr["extract_vars"],
+            success_keywords=wr["success_keywords"],
+            failure_keywords=wr["failure_keywords"],
+        )
+        assert r_fail["matched_status"] == "failure", f"真实失败文案未命中 failure: {real_fail_txt}"
+
+    # 2. E2E 完整验证：
+    #    - 第 5 步第 1 次踩错：无直回、无扣阳播报，仅重发含否定线索的「【阴冥 第5/6步】死路不在左边...」-> 不误 abort，留在第 5 步排除重选
+    #    - 第 5 步第 2 次走对：无直回、无通关播报，仅发「【阴冥 第6/6步】死路在左边。阴魂在右边。阳气 7/8」-> 立即推进第 6 步、保留第 6 步题面、清空试错、无重复发令
+    #    - 真实失败 E2E：回复「你不在副本中」-> 准确 abort 判 FAILED
+    _patch_fast_runtime(monkeypatch)
+    engine, raw_factory = await _make_db()
+    tracker = _TrackingSessionFactory(raw_factory)
+    try:
+        ym_pb = _load_yinming_playbook_dict()
+        ym_pb["steps"] = _shorten_step_delays(ym_pb["steps"])
+        ym_pb["roles"]["leader"]["selector"] = {"mode": "explicit", "account_ids": [1]}
+        ym_pb["roles"]["partner"]["selector"] = {"mode": "explicit", "account_ids": [2]}
+
+        async with raw_factory() as db:
+            db.add_all(
+                [
+                    Account(
+                        id=1,
+                        owner_user_id=1,
+                        name="韩立",
+                        phone="+8613800000201",
+                        session_data="sess1",
+                        status=AccountStatus.ACTIVE,
+                        account_type=AccountType.USER,
+                        custom_vars_json=json.dumps({"username": "ccahen"}),
+                    ),
+                    Account(
+                        id=2,
+                        owner_user_id=1,
+                        name="南宫婉",
+                        phone="+8613800000202",
+                        session_data="sess2",
+                        status=AccountStatus.ACTIVE,
+                        account_type=AccountType.USER,
+                        custom_vars_json=json.dumps({"username": "wanglaoban12139"}),
+                    ),
+                ]
+            )
+            await db.commit()
+            pb = await PlaybookService.create(
+                db,
+                owner_user_id=1,
+                group_id=1,
+                bot_identifier="@hantianzun_bot",
+                sync_scheduler=False,
+                **ym_pb,
+            )
+            await db.commit()
+            pb_id = pb.id
+
+        step5_neg_prompt_8 = (
+            "【阴冥 第5/6步】辨路者：死路不在左边。感魂者：阴魂在两侧。\n"
+            "阳气 8/8 120 秒内 .往 左/中/右"
+        )
+        step5_neg_prompt_7 = (
+            "【阴冥 第5/6步】辨路者：死路不在左边。感魂者：阴魂在两侧。\n"
+            "阳气 7/8 120 秒内 .往 左/中/右"
+        )
+        step6_prompt_only = (
+            "【阴冥 第6/6步】辨路者：死路在左边。感魂者：阴魂在右边。\n"
+            "阳气 7/8 120 秒内 .往 左/中/右"
+        )
+
+        prompts_r12 = list(REAL_MIST_PROMPTS)
+        prompts_r12[4] = step5_neg_prompt_8
+        prompts_r12[5] = step6_prompt_only
+
+        bus_ok = _YinmingFakeBus(tracker=tracker)
+        bus_ok.register_account(1, 1001, "ccahen", "韩立")
+        bus_ok.register_account(2, 1002, "wanglaoban12139", "南宫婉")
+        st_ok = {"mist_step": 1, "boss_idx": 0, "step5_calls": 0, "step6_calls": 0}
+
+        def _on_send_ok(b: _YinmingFakeBus, aid: int, mid: int, txt: str):
+            if txt == ".阴冥之地":
+                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+            elif txt == ".同入阴冥":
+                b.post_bot_message(REAL_JOIN_REPLY, reply_to_msg_id=mid)
+                b.post_bot_message(REAL_INTRO_BROADCAST_LEADER_SOUL)
+                b.post_bot_message(prompts_r12[0])
+            elif txt.startswith(".往 "):
+                chosen = txt.split(" ", 1)[1].strip()
+                cur_step = st_ok["mist_step"]
+                if cur_step == 5:
+                    st_ok["step5_calls"] += 1
+                    if st_ok["step5_calls"] == 1:
+                        # 仅发含「不在」否定线索的重发题面广播（无直回、无扣阳播报）
+                        assert chosen == "中"
+                        b.post_bot_message(step5_neg_prompt_7)
+                        return
+                    # 第 5 步第 2 次选「左」走对：无直回、无通关播报，仅发第 6 步题面广播
+                    assert chosen == "左"
+                    st_ok["mist_step"] = 6
+                    b.post_bot_message(step6_prompt_only)
+                    return
+                if cur_step == 6:
+                    st_ok["step6_calls"] += 1
+                    assert chosen == "中"
+                    # 第 6 步直接仅发暴风山首招广播（同样无直回、无通关播报）
+                    b.post_bot_message(REAL_BOSS_PROMPTS[0])
+                    return
+                b.post_bot_message("你迈步走了过去。", reply_to_msg_id=mid)
+                b.post_bot_message(f"@ccahen 选了{chosen}边——雾气渐淡，路是通的。")
+                st_ok["mist_step"] += 1
+                b.post_bot_message(prompts_r12[cur_step])
+            elif txt.startswith(".应招 "):
+                cur_b = st_ok["boss_idx"]
+                st_ok["boss_idx"] += 1
+                if cur_b < 2:
+                    b.post_bot_message("你接下了这一招。", reply_to_msg_id=mid)
+                    b.post_bot_message(REAL_BOSS_PROMPTS[cur_b + 1])
+                else:
+                    b.post_bot_message("温天仁倒下了。", reply_to_msg_id=mid)
+                    b.post_bot_message(REAL_SETTLE_BROADCAST)
+
+        bus_ok.on_send = _on_send_ok
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s, b=bus_ok: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+        )
+
+        run_ok = await PlaybookExecutor().trigger_run(pb_id, 1, tracker, wait_completion=True)
+        assert run_ok is not None
+        assert run_ok.status == PlaybookRunStatus.COMPLETED
+        assert st_ok["step5_calls"] == 2
+        assert st_ok["step6_calls"] == 1
+        assert [(aid, txt) for aid, _mid, txt in bus_ok.sent_log] == [
+            (1, ".阴冥之地"),
+            (2, ".同入阴冥"),
+            (1, ".往 左"),  # 第 1 步
+            (1, ".往 左"),  # 第 2 步
+            (1, ".往 中"),  # 第 3 步
+            (1, ".往 中"),  # 第 4 步
+            (1, ".往 中"),  # 第 5 步第 1 次（仅收含「不在」重发题面）
+            (1, ".往 左"),  # 第 5 步第 2 次（排除中 -> 仅收第 6 步题面广播，无直回/无通关播报）
+            (1, ".往 中"),  # 第 6 步（保留题面、清空试错、无重复发令）
+            (1, ".应招 下压"),
+            (1, ".应招 不动"),
+            (1, ".应招 下压"),
+        ]
+
+        # 核对第 5 步两次与第 6 步审计记录（确认第 5 步第 1 次 mark_mist_advanced SKIPPED，第 2 次 SUCCESS 置位推进，第 6 步清空试错）
+        async with raw_factory() as db:
+            all_steps = (
+                await db.execute(
+                    select(PlaybookRunStep)
+                    .where(PlaybookRunStep.run_id == run_ok.id)
+                    .order_by(PlaybookRunStep.id.asc())
+                )
+            ).scalars().all()
+            by_id = {s.step_id: s for s in all_steps}
+            assert by_id["mist_loop[5]/mist_retry_loop[1]/mark_mist_advanced"].status == PlaybookStepStatus.SKIPPED
+            assert by_id["mist_loop[5]/mist_retry_loop[2]/mark_mist_advanced"].status == PlaybookStepStatus.SUCCESS
+            assert "mist_loop[5]/mist_retry_loop[3]/wait_mist_prompt" not in by_id
+            s5_a2 = json.loads(by_id["mist_loop[5]/mist_retry_loop[2]/solve_mist_path"].extracted_vars_json or "{}")
+            s6_a1 = json.loads(by_id["mist_loop[6]/mist_retry_loop[1]/solve_mist_path"].extracted_vars_json or "{}")
+            assert s5_a2["excluded_slots"] == ["中"]
+            assert s5_a2["chosen_direction"] == "左"
+            assert s6_a1["excluded_slots"] == []
+            assert s6_a1["chosen_direction"] == "中"
+            assert s6_a1["confidence"] == 1.0
+
+        # 3. 真实失败保护 E2E：回复「你当前不在副本中」必须中止判 FAILED
+        bus_fail = _YinmingFakeBus(tracker=tracker)
+        bus_fail.register_account(1, 1001, "ccahen", "韩立")
+        bus_fail.register_account(2, 1002, "wanglaoban12139", "南宫婉")
+
+        def _on_send_fail(b: _YinmingFakeBus, aid: int, mid: int, txt: str):
+            if txt == ".阴冥之地":
+                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+            elif txt == ".同入阴冥":
+                b.post_bot_message(REAL_JOIN_REPLY, reply_to_msg_id=mid)
+                b.post_bot_message(REAL_INTRO_BROADCAST_LEADER_SOUL)
+                b.post_bot_message(REAL_MIST_PROMPTS[0])
+            elif txt.startswith(".往 "):
+                b.post_bot_message("你当前不在副本中，无法行动。", reply_to_msg_id=mid)
+
+        bus_fail.on_send = _on_send_fail
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s, b=bus_fail: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+        )
+
+        run_fail = await PlaybookExecutor().trigger_run(pb_id, 1, tracker, wait_completion=True)
+        assert run_fail is not None
+        assert run_fail.status == PlaybookRunStatus.FAILED
+        assert len([1 for _aid, _mid, txt in bus_fail.sent_log if txt.startswith(".往 ")]) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_official_rules_boss_variants_mist_two_sides_early_exit_and_only_pack(monkeypatch):
+    """官方规则完善回归：迷雾两路正反变体、暴风山两式之一全变体与拒绝词收窄、两阶段阳气耗尽秒退、单副本包同步一致性。"""
+    ym_pb = _load_yinming_playbook_dict()
+    mist_loop = next(s for s in ym_pb["steps"] if s["id"] == "mist_loop")
+    mist_retry_loop = next(s for s in mist_loop["steps"] if s["id"] == "mist_retry_loop")
+    solve_step = next(s for s in mist_retry_loop["steps"] if s["id"] == "solve_mist_path")
+    send_mist = next(s for s in mist_retry_loop["steps"] if s["id"] == "send_mist_move")
+    boss_loop = next(s for s in ym_pb["steps"] if s["id"] == "boss_loop")
+    map_boss = next(s for s in boss_loop["steps"] if s["id"] == "map_boss_action")
+    send_boss = next(s for s in boss_loop["steps"] if s["id"] == "send_boss_action")
+    wait_settle = next(s for s in ym_pb["steps"] if s["id"] == "wait_final_settle")
+
+    # 1. 迷雾「哪两边之一」正反顺序与最左/中间/左路等变体，单点 at 不误抢
+    mist_variant_cases = [
+        ("辨路者：死路在中间或最左。感魂者：阴魂在右路。", "左", 0.5),  # dead in {左,中}, ghost=右 => 左/中 50/50 均 0% 阴魂
+        ("辨路者：死路在右路或中路。感魂者：阴魂在最左。", "中", 0.5),  # dead in {中,右}, ghost=左 => 中/右 50/50 均 0% 阴魂
+        ("辨路者：死路在右、左之一。感魂者：阴魂在右路或中路。", "左", 0.3333),  # 3解各1次活路，左 0% 踩阴魂(E=0.6667)最优
+        ("辨路者：死路不在最左。感魂者：阴魂不在最左。", "左", 1.0),
+        ("辨路者：死路守在左路或右路。感魂者：阴魂在左路与右路之间。", "中", 1.0),
+    ]
+    for prompt_txt, exp_slot, exp_conf in mist_variant_cases:
+        matched_rules = [
+            r for r in solve_step["constraint_rules"] if re.search(r["pattern"], prompt_txt)
+        ]
+        assert matched_rules, f"未命中任何规则: {prompt_txt}"
+        # 两路句子不应误触单点 at
+        if any(sep in prompt_txt for sep in ("或", "、", "与")):
+            for r in matched_rules:
+                if r["op"] == "at":
+                    # 允许另一半句是单点（如 阴魂在右路 / 阴魂在最左）
+                    assert ("阴魂在右路" in prompt_txt and r["entity"] == "ghost") or (
+                        "阴魂在最左" in prompt_txt and r["entity"] == "ghost"
+                    ), f"两路句误触单点 at: {prompt_txt} -> {r}"
+        res = solve_permutation_constraints(
+            slots=solve_step["slots"],
+            entities=solve_step["entities"],
+            query_entity=solve_step["query_entity"],
+            active_constraints=matched_rules,
+            entity_costs=solve_step["entity_costs"],
+            tie_breaker=solve_step["tie_breaker"],
+            default_value="中",
+            on_unsatisfiable=solve_step["on_unsatisfiable"],
+        )
+        assert res["chosen_slot"] == exp_slot, f"{prompt_txt} => {res}"
+        assert res["confidence"] == exp_conf, f"{prompt_txt} => {res}"
+
+    # 2. 暴风山「两式之一」与单招/排除无引号/或/还是等全部变体
+    boss_variant_cases = [
+        ("「沉肩」或「扫腿」", ".应招 下压"),
+        ("沉肩还是扫腿", ".应招 下压"),
+        ("不是沉肩就是扫腿", ".应招 下压"),
+        ("「扫腿」或「虚晃」之一", ".应招 不动"),
+        ("像是扫腿，又像是虚晃", ".应招 不动"),
+        ("虚晃、沉肩之一", ".应招 下压"),
+        ("是沉肩", ".应招 下压"),
+        ("是扫腿", ".应招 不动"),
+        ("是虚晃", ".应招 侧闪"),
+        ("并非沉肩", ".应招 不动"),
+        ("排除扫腿", ".应招 下压"),
+        ("不是虚晃", ".应招 下压"),
+    ]
+    engine, raw_factory = await _make_db()
+    try:
+        async with raw_factory() as db:
+            pb = Playbook(
+                owner_user_id=1,
+                code="boss_variants_check",
+                name="boss_variants",
+                group_id=1,
+                roles_json="{}",
+                steps_json="[]",
+                on_failure_steps_json="[]",
+            )
+            db.add(pb)
+            await db.flush()
+            run = PlaybookRun(
+                playbook_id=pb.id,
+                owner_user_id=1,
+                status=PlaybookRunStatus.RUNNING,
+                execution_token="tok-bv",
+                snapshot_json="{}",
+            )
+            db.add(run)
+            await db.commit()
+            run_id = run.id
+
+        executor = PlaybookExecutor()
+        for idx, (clue_txt, expected_action) in enumerate(boss_variant_cases):
+            ctx = {"boss_clue": clue_txt}
+            res = await executor._execute_map_var_step(
+                step=map_boss,
+                step_index=idx,
+                step_path=f"boss_var_{idx}",
+                phase="main",
+                run_id=run_id,
+                execution_token="tok-bv",
+                context_vars=ctx,
+                playbook_vars={},
+                db_factory=raw_factory,
+            )
+            assert res["status"] == "completed"
+            assert ctx.get("boss_action") == expected_action, f"{clue_txt} -> {ctx.get('boss_action')}"
+
+        # 3. send_boss_action 拒绝词收窄与阳气耗尽直出 ended_early
+        b_wr = send_boss["wait_reply"]
+        r_boss_ok = evaluate_reply_text(
+            "你接下了这一招，这等拳脚全然不在话下。",
+            extract_vars=b_wr["extract_vars"],
+            success_keywords=b_wr["success_keywords"],
+            failure_keywords=b_wr["failure_keywords"],
+        )
+        assert r_boss_ok["matched_status"] == "success"
+        assert "ended_early" not in r_boss_ok["extracted_vars"]
+
+        r_boss_dead = evaluate_reply_text(
+            "你结结实实挨了一下，阳气耗尽，已被鬼雾送出阴冥之地。",
+            extract_vars=b_wr["extract_vars"],
+            success_keywords=b_wr["success_keywords"],
+            failure_keywords=b_wr["failure_keywords"],
+        )
+        assert r_boss_dead["matched_status"] == "success"
+        assert r_boss_dead["extracted_vars"].get("ended_early") in ("阳气耗尽", "被鬼雾送出")
+
+        r_mist_dead = evaluate_reply_text(
+            "阴魂扑面而来，阳气耗尽，你们被鬼雾送出。",
+            extract_vars=send_mist["wait_reply"]["extract_vars"],
+            success_keywords=send_mist["wait_reply"]["success_keywords"],
+            failure_keywords=send_mist["wait_reply"]["failure_keywords"],
+        )
+        assert r_mist_dead["matched_status"] == "success"
+        assert r_mist_dead["extracted_vars"].get("ended_early") in ("阳气耗尽", "被鬼雾送出")
+
+        for real_boss_fail in ("你不在暴风山中。", "你不在副本内。", "不是感魂者，不能应招。"):
+            r_bf = evaluate_reply_text(
+                real_boss_fail,
+                extract_vars=b_wr["extract_vars"],
+                success_keywords=b_wr["success_keywords"],
+                failure_keywords=b_wr["failure_keywords"],
+            )
+            assert r_bf["matched_status"] == "failure"
+
+        # wait_final_settle 收到鬼雾送出时直接命中 failure_keywords
+        r_settle_dead = evaluate_reply_text(
+            "阳气耗尽，你们被鬼雾送出阴冥之地。",
+            success_keywords=wait_settle["keywords"],
+            failure_keywords=wait_settle["failure_keywords"],
+        )
+        assert r_settle_dead["matched_status"] == "failure"
+
+        # 4. E2E：暴风山第 1 招挨打后阳气耗尽被鬼雾送出，应立刻 FAILED 且不再发第 2/3 招
+        _patch_fast_runtime(monkeypatch)
+        tracker = _TrackingSessionFactory(raw_factory)
+        ym_run_pb = _load_yinming_playbook_dict()
+        ym_run_pb["steps"] = _shorten_step_delays(ym_run_pb["steps"])
+        ym_run_pb["roles"]["leader"]["selector"] = {"mode": "explicit", "account_ids": [1]}
+        ym_run_pb["roles"]["partner"]["selector"] = {"mode": "explicit", "account_ids": [2]}
+
+        async with raw_factory() as db:
+            db.add_all(
+                [
+                    Account(
+                        id=1,
+                        owner_user_id=1,
+                        name="韩立",
+                        phone="+8613800000301",
+                        session_data="sess1",
+                        status=AccountStatus.ACTIVE,
+                        account_type=AccountType.USER,
+                        custom_vars_json=json.dumps({"username": "ccahen"}),
+                    ),
+                    Account(
+                        id=2,
+                        owner_user_id=1,
+                        name="南宫婉",
+                        phone="+8613800000302",
+                        session_data="sess2",
+                        status=AccountStatus.ACTIVE,
+                        account_type=AccountType.USER,
+                        custom_vars_json=json.dumps({"username": "wanglaoban12139"}),
+                    ),
+                ]
+            )
+            await db.commit()
+            pb_e2e = await PlaybookService.create(
+                db,
+                owner_user_id=1,
+                group_id=1,
+                bot_identifier="@hantianzun_bot",
+                sync_scheduler=False,
+                **ym_run_pb,
+            )
+            await db.commit()
+            pb_e2e_id = pb_e2e.id
+
+        bus_dead = _YinmingFakeBus(tracker=tracker)
+        bus_dead.register_account(1, 1001, "ccahen", "韩立")
+        bus_dead.register_account(2, 1002, "wanglaoban12139", "南宫婉")
+        st_dead = {"mist_idx": 0}
+
+        def _on_send_dead(b: _YinmingFakeBus, aid: int, mid: int, txt: str):
+            if txt == ".阴冥之地":
+                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+            elif txt == ".同入阴冥":
+                b.post_bot_message(REAL_JOIN_REPLY, reply_to_msg_id=mid)
+                b.post_bot_message(REAL_INTRO_BROADCAST_LEADER_SOUL)
+                b.post_bot_message(REAL_MIST_PROMPTS[0])
+            elif txt.startswith(".往 "):
+                idx = st_dead["mist_idx"]
+                st_dead["mist_idx"] += 1
+                b.post_bot_message("你迈步走了过去。", reply_to_msg_id=mid)
+                if idx < 5:
+                    b.post_bot_message(REAL_MIST_PROMPTS[idx + 1])
+                else:
+                    b.post_bot_message(REAL_BOSS_PROMPTS[0])
+            elif txt.startswith(".应招 "):
+                b.post_bot_message("你结结实实挨了一下，阳气耗尽，已被鬼雾送出。")
+
+        bus_dead.on_send = _on_send_dead
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s, b=bus_dead: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+        )
+        run_dead = await PlaybookExecutor().trigger_run(pb_e2e_id, 1, tracker, wait_completion=True)
+        assert run_dead is not None
+        assert run_dead.status == PlaybookRunStatus.FAILED
+        assert len([1 for _aid, _mid, txt in bus_dead.sent_log if txt.startswith(".应招 ")]) == 1
+
+        # 5. 若本地存在单副本更新包 yinming-zhidi-only.v1.json，校验其合法且与主模板完全一致
+        only_path = REPO_ROOT / "docs/command-sets/yinming-zhidi-only.v1.json"
+        if only_path.exists():
+            only_raw = json.loads(only_path.read_text(encoding="utf-8"))
+            only_bundle = CommandSetBundle.model_validate(only_raw)
+            assert only_bundle.defaults.group_name == "修仙"
+            assert only_bundle.defaults.bot_identifier == "hantianzun*_bot"
+            assert len(only_raw["playbooks"]) == 1
+            assert only_raw["playbooks"][0] == ym_pb
+    finally:
+        await engine.dispose()

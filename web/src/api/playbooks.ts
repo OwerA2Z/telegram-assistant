@@ -179,6 +179,8 @@ export interface PlaybookStep {
   constraint_rules?: PermutationConstraintRule[] | null;
   tie_breaker?: "highest_frequency" | "first_slot" | null;
   on_unsatisfiable?: "use_default" | "fail" | null;
+  entity_costs?: Record<string, number> | null;
+  exclude_slots_var?: string | null;
 
   // loop
   max_iterations?: number;

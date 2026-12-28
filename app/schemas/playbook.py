@@ -73,6 +73,8 @@ SOLVE_PERMUTATION_EXCLUSIVE_KEYS = frozenset(
         "constraint_rules",
         "tie_breaker",
         "on_unsatisfiable",
+        "entity_costs",
+        "exclude_slots_var",
     }
 )
 ASSIGN_OUTPUT_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,59}$")
@@ -543,13 +545,15 @@ class PlaybookStepSchema(BaseModel):
     max_matched: Optional[int] = None
     fallback_policy: Optional[Literal["fail", "keep_first"]] = None
 
-    # solve_permutation 6 个专用字段（默认全部为 None，非 solve_permutation 序列化自动剥离）
+    # solve_permutation 8 个专用字段（默认全部为 None，非 solve_permutation 序列化自动剥离）
     slots: Optional[list[str]] = None
     entities: Optional[list[str]] = None
     query_entity: Optional[str] = None
     constraint_rules: Optional[list[PermutationConstraintRuleSchema]] = None
     tie_breaker: Optional[Literal["highest_frequency", "first_slot"]] = None
     on_unsatisfiable: Optional[Literal["use_default", "fail"]] = None
+    entity_costs: Optional[dict[str, float]] = None
+    exclude_slots_var: Optional[str] = None
 
     # loop fields
     max_iterations: int = Field(default=1, ge=1)
@@ -602,7 +606,7 @@ class PlaybookStepSchema(BaseModel):
     def validate_bind_matched_raw(cls, v: Any, info: Any) -> Optional[int]:
         return _validate_strict_int(v, field_name=str(info.field_name), min_val=1, max_val=50)
 
-    @field_validator("extract_regex", "output_group", "query_entity", mode="before")
+    @field_validator("extract_regex", "output_group", "query_entity", "exclude_slots_var", mode="before")
     @classmethod
     def validate_new_primitive_str_raw(cls, v: Any, info: Any) -> Optional[str]:
         if v is None:
@@ -610,6 +614,28 @@ class PlaybookStepSchema(BaseModel):
         if type(v) is not str:
             raise ValueError(f"{info.field_name} 必须为字符串")
         return v
+
+    @field_validator("entity_costs", mode="before")
+    @classmethod
+    def validate_entity_costs_raw(cls, v: Any) -> Optional[dict[str, float]]:
+        if v is None:
+            return None
+        if not isinstance(v, dict) or len(v) == 0:
+            raise ValueError("entity_costs 必须为非空字典")
+        normalized: dict[str, float] = {}
+        for raw_k, raw_v in v.items():
+            if type(raw_k) is not str or not raw_k.strip():
+                raise ValueError("entity_costs 的键必须为非空字符串")
+            ck = raw_k.strip()
+            if ck in normalized:
+                raise ValueError(f"entity_costs 包含重复实体键 '{ck}'")
+            if type(raw_v) not in (int, float):
+                raise ValueError(f"entity_costs['{ck}'] 必须为有限非负数字（严禁布尔值或字符串）")
+            fv = float(raw_v)
+            if not math.isfinite(fv) or fv < 0.0:
+                raise ValueError(f"entity_costs['{ck}'] 必须为有限非负数字")
+            normalized[ck] = fv
+        return normalized
 
     @field_validator("slots", "entities", mode="before")
     @classmethod
@@ -939,6 +965,22 @@ class PlaybookStepSchema(BaseModel):
                             raise ValueError(
                                 f"步骤 {self.id} 约束规则 #{r_idx + 1}: 谓词 '{rule.op}' 不允许配置 offset"
                             )
+                if self.entity_costs is not None:
+                    for ec_ent in self.entity_costs:
+                        if ec_ent not in entity_set:
+                            raise ValueError(
+                                f"步骤 {self.id}: entity_costs 中的实体 '{ec_ent}' 不在 entities 中"
+                            )
+                if self.exclude_slots_var is not None:
+                    ex_var = self.exclude_slots_var.strip()
+                    if not ex_var or not ASSIGN_OUTPUT_VAR_RE.match(ex_var):
+                        raise ValueError(
+                            f"步骤 {self.id}: solve_permutation exclude_slots_var 必须匹配 [A-Za-z_][A-Za-z0-9_]{{0,59}}"
+                        )
+                    if ex_var == self.target_var.strip():
+                        raise ValueError(
+                            f"步骤 {self.id}: exclude_slots_var 不能与 target_var 同名 '{ex_var}'"
+                        )
                 if self.default_value is not None:
                     dv = self.default_value.strip()
                     if "{{" not in dv and "}}" not in dv and dv not in slot_set:

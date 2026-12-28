@@ -6261,6 +6261,27 @@ class PlaybookExecutor:
         tie_breaker = str(step.get("tie_breaker") or "highest_frequency")
         default_value = step.get("default_value")
         on_unsatisfiable = str(step.get("on_unsatisfiable") or "use_default")
+        entity_costs = step.get("entity_costs")
+        raw_ex_var = step.get("exclude_slots_var")
+        exclude_slots_var = (
+            raw_ex_var.strip()
+            if isinstance(raw_ex_var, str) and raw_ex_var.strip()
+            else None
+        )
+
+        # 读取当前步骤上下文中已试错槽位列表（仅保留 slots 白名单项并去重保序）
+        slot_whitelist = set(slots)
+        excluded_slots: list[str] = []
+        if exclude_slots_var is not None:
+            raw_excluded = context_vars.get(exclude_slots_var)
+            if isinstance(raw_excluded, list):
+                seen_ex: set[str] = set()
+                for item in raw_excluded:
+                    if type(item) is str:
+                        cleaned_item = item.strip()
+                        if cleaned_item in slot_whitelist and cleaned_item not in seen_ex:
+                            seen_ex.add(cleaned_item)
+                            excluded_slots.append(cleaned_item)
 
         found, raw_val = _resolve_var_ref(
             source_var, context_vars=context_vars, playbook_vars=playbook_vars
@@ -6344,6 +6365,8 @@ class PlaybookExecutor:
                 tie_breaker=tie_breaker,  # type: ignore[arg-type]
                 default_value=rendered_default,
                 on_unsatisfiable=on_unsatisfiable,  # type: ignore[arg-type]
+                entity_costs=entity_costs,
+                excluded_slots=excluded_slots if exclude_slots_var is not None else None,
             )
         except ValueError as exc:
             return await _fail_solve(f"步骤 {step_id}: {exc}")
@@ -6351,9 +6374,21 @@ class PlaybookExecutor:
         chosen_slot = str(solve_res["chosen_slot"])
         context_vars[target_var] = chosen_slot
 
+        # 若配置 exclude_slots_var，将本次选中的槽位去重保序追加写回上下文，供后续重试排除
+        if exclude_slots_var is not None:
+            updated_excluded = list(solve_res["excluded_slots"])
+            if chosen_slot not in updated_excluded:
+                updated_excluded.append(chosen_slot)
+            context_vars[exclude_slots_var] = updated_excluded
+
         summary_text = (
             f"{target_var}={chosen_slot} "
             f"(conf={solve_res['confidence']}, valid={solve_res['valid_permutations_count']}"
+            + (
+                f", excluded={solve_res['excluded_slots']}"
+                if solve_res.get("excluded_slots")
+                else ""
+            )
             + (f", fallback={solve_res['fallback_reason']}" if solve_res["fallback_used"] else "")
             + (
                 ", default_rejected=true"
@@ -6367,6 +6402,8 @@ class PlaybookExecutor:
             "matched_rules": solve_res["matched_rules"],
             "valid_permutations_count": solve_res["valid_permutations_count"],
             "slot_frequencies": solve_res["slot_frequencies"],
+            "slot_expected_costs": solve_res["slot_expected_costs"],
+            "excluded_slots": solve_res["excluded_slots"],
             "confidence": solve_res["confidence"],
             "fallback_used": solve_res["fallback_used"],
             "fallback_reason": solve_res["fallback_reason"],

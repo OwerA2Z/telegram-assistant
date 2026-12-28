@@ -173,6 +173,8 @@ const KNOWN_STEP_KEYS = new Set([
   "constraint_rules",
   "tie_breaker",
   "on_unsatisfiable",
+  "entity_costs",
+  "exclude_slots_var",
   "max_iterations",
   "iterations_var",
   "index_var",

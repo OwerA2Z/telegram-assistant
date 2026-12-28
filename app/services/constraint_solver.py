@@ -4,7 +4,7 @@
 用于 Playbook `solve_permutation` 步骤原语：
 - 给定 N 个有序槽位（2 <= N <= 6）与 N 个互斥实体，枚举全部 N! 个排列；
 - 使用 9 种声明式原子谓词过滤满足所有命中约束的合法排列集合；
-- 按 tie_breaker（最高频次优先或最前槽位优先）输出 query_entity 的最优槽位及置信度审计信息；
+- 支持可选的通用实体代价表（entity_costs）按最小期望代价择优，以及可选的已排除槽位（excluded_slots）避免重复命中已试错槽位；
 - 不变量：任意正常返回的 chosen_slot 必然属于 slots 白名单，绝不向外泄漏非法或未受控字符串。
 """
 
@@ -43,16 +43,69 @@ def _resolve_safe_fallback_slot(
     default_value: Optional[str],
     slots: list[str],
     slot_to_idx: dict[str, int],
+    excluded_set: Optional[set[str]] = None,
 ) -> tuple[str, bool]:
-    """将默认值收口到 slots 白名单，非法默认值强制拒绝并回退至 slots[0]。"""
+    """将默认值收口到 slots 白名单，非法默认值强制拒绝并回退至 slots[0]（优先避开 excluded_set）。"""
+    ex = excluded_set or set()
+    remaining = [s for s in slots if s not in ex]
+    fallback_first = remaining[0] if remaining else slots[0]
     if default_value is None:
-        return slots[0], False
+        return fallback_first, False
     if type(default_value) is not str:
-        return slots[0], True
+        return fallback_first, True
     cleaned = default_value.strip()
     if cleaned in slot_to_idx:
+        if cleaned in ex and remaining:
+            return remaining[0], False
         return cleaned, False
-    return slots[0], True
+    return fallback_first, True
+
+
+def _normalize_entity_costs(
+    entity_costs: Optional[dict[str, float]],
+    clean_entities: list[str],
+    seen_entities: set[str],
+) -> Optional[list[float]]:
+    """校验并规范化实体代价向量（按 clean_entities 顺序）；未传入时返回 None。"""
+    if entity_costs is None:
+        return None
+    if not isinstance(entity_costs, dict) or not entity_costs:
+        raise ValueError("entity_costs 必须为非空字典")
+    parsed: dict[str, float] = {}
+    for raw_k, raw_v in entity_costs.items():
+        if type(raw_k) is not str or not raw_k.strip():
+            raise ValueError("entity_costs 的键必须为非空字符串")
+        ck = raw_k.strip()
+        if ck not in seen_entities:
+            raise ValueError(f"entity_costs 中的实体 '{ck}' 不在 entities 中")
+        if ck in parsed:
+            raise ValueError(f"entity_costs 包含重复实体键 '{ck}'")
+        if type(raw_v) not in (int, float):
+            raise ValueError(f"entity_costs['{ck}'] 必须为有限非负数字（严禁布尔值或字符串）")
+        fv = float(raw_v)
+        if not math.isfinite(fv) or fv < 0.0:
+            raise ValueError(f"entity_costs['{ck}'] 必须为有限非负数字")
+        parsed[ck] = fv
+    return [parsed.get(ent, 0.0) for ent in clean_entities]
+
+
+def _normalize_excluded_slots(
+    excluded_slots: Optional[list[str]],
+    slot_to_idx: dict[str, int],
+) -> list[str]:
+    """将待排除槽位收口到 slots 白名单并去重保序，忽略非法或越界项。"""
+    if not excluded_slots or not isinstance(excluded_slots, list):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in excluded_slots:
+        if type(raw) is not str:
+            continue
+        cs = raw.strip()
+        if cs in slot_to_idx and cs not in seen:
+            seen.add(cs)
+            result.append(cs)
+    return result
 
 
 def _eval_constraint(
@@ -97,6 +150,8 @@ def solve_permutation_constraints(
     tie_breaker: Literal["highest_frequency", "first_slot"] = "highest_frequency",
     default_value: Optional[str] = None,
     on_unsatisfiable: Literal["use_default", "fail"] = "use_default",
+    entity_costs: Optional[dict[str, float]] = None,
+    excluded_slots: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     在有限域全排列上求解满足全部 active_constraints 的最优槽位。
@@ -106,6 +161,8 @@ def solve_permutation_constraints(
     - matched_rules: list[str]
     - valid_permutations_count: int
     - slot_frequencies: dict[str, int]
+    - slot_expected_costs: Optional[dict[str, float]]
+    - excluded_slots: list[str]
     - confidence: float
     - fallback_used: bool
     - fallback_reason: Optional[str] ("no_rules_matched" | "unsatisfiable" | None)
@@ -155,6 +212,11 @@ def solve_permutation_constraints(
     n = len(clean_slots)
     slot_to_idx = {s: i for i, s in enumerate(clean_slots)}
 
+    cost_vec = _normalize_entity_costs(entity_costs, clean_entities, seen_entities)
+    clean_excluded = _normalize_excluded_slots(excluded_slots, slot_to_idx)
+    excluded_set = set(clean_excluded)
+    excluded_indices = {slot_to_idx[s] for s in clean_excluded}
+
     normalized_constraints: list[dict[str, Any]] = []
     matched_rules: list[str] = []
     for c in active_constraints or []:
@@ -201,27 +263,32 @@ def solve_permutation_constraints(
         else:
             matched_rules.append(f"{op}:{ent}")
 
-    # 零规则命中分支
+    # 零规则命中分支（若有已排除槽位，回退时优先避开已试错槽位）
     if not normalized_constraints:
         if on_unsatisfiable == "fail":
             raise ValueError("未命中任何约束规则且 on_unsatisfiable='fail'")
         chosen, dv_rejected = _resolve_safe_fallback_slot(
-            default_value, clean_slots, slot_to_idx
+            default_value, clean_slots, slot_to_idx, excluded_set=excluded_set
         )
         return {
             "chosen_slot": chosen,
             "matched_rules": [],
             "valid_permutations_count": math.factorial(n),
             "slot_frequencies": {s: 0 for s in clean_slots},
+            "slot_expected_costs": None,
+            "excluded_slots": clean_excluded,
             "confidence": 0.0,
             "fallback_used": True,
             "fallback_reason": "no_rules_matched",
             "default_value_rejected": dv_rejected,
         }
 
-    # 枚举全部 N! 排列并过滤
+    # 枚举全部 N! 排列并过滤（附加已排除槽位约束：目标实体不能落入已试错槽位）
+    q_idx = clean_entities.index(q_entity)
     valid_perms: list[tuple[int, ...]] = []
     for perm in itertools.permutations(range(n)):
+        if excluded_indices and perm[q_idx] in excluded_indices:
+            continue
         pos = {clean_entities[i]: perm[i] for i in range(n)}
         if all(_eval_constraint(pos, c, slot_to_idx) for c in normalized_constraints):
             valid_perms.append(perm)
@@ -231,29 +298,48 @@ def solve_permutation_constraints(
         if on_unsatisfiable == "fail":
             raise ValueError("约束条件相互冲突，无满足全部约束的排列解")
         chosen, dv_rejected = _resolve_safe_fallback_slot(
-            default_value, clean_slots, slot_to_idx
+            default_value, clean_slots, slot_to_idx, excluded_set=excluded_set
         )
         return {
             "chosen_slot": chosen,
             "matched_rules": matched_rules,
             "valid_permutations_count": 0,
             "slot_frequencies": {s: 0 for s in clean_slots},
+            "slot_expected_costs": None,
+            "excluded_slots": clean_excluded,
             "confidence": 0.0,
             "fallback_used": True,
             "fallback_reason": "unsatisfiable",
             "default_value_rejected": dv_rejected,
         }
 
-    # 统计目标实体在各槽位的出现频次并择优
-    q_idx = clean_entities.index(q_entity)
+    # 统计目标实体在各槽位的出现频次与可选期望代价，并在未排除候选槽位中择优
     counts = [0] * n
+    cost_sums: Optional[list[float]] = [0.0] * n if cost_vec is not None else None
     for perm in valid_perms:
         counts[perm[q_idx]] += 1
+        if cost_vec is not None and cost_sums is not None:
+            for ent_i, slot_i in enumerate(perm):
+                cost_sums[slot_i] += cost_vec[ent_i]
 
+    slot_expected_costs: Optional[dict[str, float]] = None
+    if cost_sums is not None:
+        total_perms = len(valid_perms)
+        slot_expected_costs = {
+            clean_slots[i]: round(cost_sums[i] / total_perms, 4) for i in range(n)
+        }
+
+    candidate_indices = [i for i in range(n) if i not in excluded_indices]
     if tie_breaker == "first_slot":
-        best_idx = next(i for i in range(n) if counts[i] > 0)
+        best_idx = next(i for i in candidate_indices if counts[i] > 0)
+    elif cost_sums is not None:
+        # 传入 entity_costs 时按 (期望代价升序, 目标实体频次降序, 槽位序号升序) 确定性择优
+        best_idx = min(
+            candidate_indices,
+            key=lambda i: (cost_sums[i], -counts[i], i),
+        )
     else:
-        best_idx = max(range(n), key=lambda i: counts[i])
+        best_idx = max(candidate_indices, key=lambda i: counts[i])
 
     chosen = clean_slots[best_idx]
     confidence = round(counts[best_idx] / len(valid_perms), 4)
@@ -262,6 +348,8 @@ def solve_permutation_constraints(
         "matched_rules": matched_rules,
         "valid_permutations_count": len(valid_perms),
         "slot_frequencies": {clean_slots[i]: counts[i] for i in range(n)},
+        "slot_expected_costs": slot_expected_costs,
+        "excluded_slots": clean_excluded,
         "confidence": confidence,
         "fallback_used": False,
         "fallback_reason": None,

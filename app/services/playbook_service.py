@@ -427,6 +427,14 @@ def _clean_step_dict(step: Any) -> dict[str, Any]:
             cleaned_rules.append(item)
         out["constraint_rules"] = cleaned_rules
         out["tie_breaker"] = s.get("tie_breaker") or "highest_frequency"
+        if s.get("entity_costs") is not None:
+            raw_ec = s.get("entity_costs") or {}
+            out["entity_costs"] = {
+                str(k).strip(): float(v) for k, v in raw_ec.items()
+            }
+        ex_var = s.get("exclude_slots_var")
+        if isinstance(ex_var, str) and ex_var.strip():
+            out["exclude_slots_var"] = ex_var.strip()
         if s.get("default_value") is not None:
             out["default_value"] = s["default_value"]
         out["on_unsatisfiable"] = s.get("on_unsatisfiable") or "use_default"
@@ -1854,6 +1862,46 @@ class PlaybookService:
                                 raise ValueError(
                                     f"步骤 {step_path} 约束规则 #{r_idx + 1}: 谓词 '{op}' 不允许配置 offset"
                                 )
+
+                    raw_ec = s_dict.get("entity_costs")
+                    if raw_ec is not None:
+                        if not isinstance(raw_ec, dict) or len(raw_ec) == 0:
+                            raise ValueError(
+                                f"步骤 {step_path}: entity_costs 必须为非空字典"
+                            )
+                        seen_ec: set[str] = set()
+                        for raw_k, raw_v in raw_ec.items():
+                            if type(raw_k) is not str or not raw_k.strip():
+                                raise ValueError(
+                                    f"步骤 {step_path}: entity_costs 的键必须为非空字符串"
+                                )
+                            ck = raw_k.strip()
+                            if ck not in entity_set:
+                                raise ValueError(
+                                    f"步骤 {step_path}: entity_costs 中的实体 '{ck}' 不在 entities 中"
+                                )
+                            if ck in seen_ec:
+                                raise ValueError(
+                                    f"步骤 {step_path}: entity_costs 包含重复实体键 '{ck}'"
+                                )
+                            seen_ec.add(ck)
+                            if type(raw_v) not in (int, float) or not math.isfinite(float(raw_v)) or float(raw_v) < 0.0:
+                                raise ValueError(
+                                    f"步骤 {step_path}: entity_costs['{ck}'] 必须为有限非负数字（严禁布尔值或字符串）"
+                                )
+
+                    raw_ex_var = s_dict.get("exclude_slots_var")
+                    if raw_ex_var is not None:
+                        if type(raw_ex_var) is not str or not ASSIGN_OUTPUT_VAR_RE.match(
+                            raw_ex_var.strip()
+                        ):
+                            raise ValueError(
+                                f"步骤 {step_path}: solve_permutation exclude_slots_var 必须匹配 [A-Za-z_][A-Za-z0-9_]{{0,59}}"
+                            )
+                        if raw_ex_var.strip() == tgt_var.strip():
+                            raise ValueError(
+                                f"步骤 {step_path}: exclude_slots_var 不能与 target_var 同名 '{raw_ex_var.strip()}'"
+                            )
 
                     def_val = s_dict.get("default_value")
                     if def_val is not None:
