@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.account import Account
 from app.models.account_exclusive_lock import AccountExclusiveLock
+from app.models.task import ConflictPolicy
 from app.models.task_queue_item import TaskQueueItem, TaskQueueStatus
 
 # 进程内按运行事件循环 + account_id / task_set_id / task_id 分片的互斥锁：
@@ -154,6 +155,7 @@ class AccountLockService:
         ttl_seconds: int = 600,
         lock_mode: str = "playbook",
         require_active: bool = True,
+        preexisting_conflict_ids_out: Optional[list[int]] = None,
     ) -> tuple[bool, Optional[str], str]:
         sorted_ids = sorted({int(aid) for aid in account_ids if aid is not None})
         if not sorted_ids:
@@ -227,7 +229,28 @@ class AccountLockService:
                         )
                     )
 
+                # CR-02：在同一加锁事务（已持 accounts FOR UPDATE）提交前快照既有冲突队列项 ID 集合，
+                # 仅在 commit() 成功后回填，杜绝加锁后新入队等待项被误取消。
+                captured_conflict_ids: Optional[list[int]] = None
+                if preexisting_conflict_ids_out is not None:
+                    conflict_q_res = await db.execute(
+                        select(TaskQueueItem.id)
+                        .where(
+                            TaskQueueItem.account_id.in_(sorted_ids),
+                            TaskQueueItem.conflict_policy == ConflictPolicy.BLOCK_WHEN_BUSY,
+                            TaskQueueItem.status.in_(
+                                (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+                            ),
+                        )
+                        .order_by(TaskQueueItem.id.asc())
+                    )
+                    captured_conflict_ids = [
+                        int(qid) for qid in conflict_q_res.scalars().all()
+                    ]
+
                 await db.commit()
+                if preexisting_conflict_ids_out is not None and captured_conflict_ids is not None:
+                    preexisting_conflict_ids_out[:] = captured_conflict_ids
                 return True, lock_token, ""
             except IntegrityError:
                 await db.rollback()

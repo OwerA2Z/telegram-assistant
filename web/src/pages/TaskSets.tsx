@@ -1542,7 +1542,7 @@ export function TaskSets() {
                         {it.normalize_dot_prefix && <Tag color="gold">。→.</Tag>}
                         {it.skip_duplicate_enqueue && <Tag color="green">去重</Tag>}
                         {it.conflict_policy === "block_when_busy" && (
-                          <Tag color="purple">互斥避让</Tag>
+                          <Tag color="purple">忙时排队等待</Tag>
                         )}
                         {it.capture_reply && <Tag color="cyan">回复捕获</Tag>}
                       </Space>
@@ -1841,7 +1841,7 @@ export function TaskSets() {
                       <Form.Item name="conflict_policy" label="互斥策略" style={{ flex: 1 }}>
                         <Select
                           options={[
-                            { label: "忙碌时避让（推荐）", value: "block_when_busy" },
+                            { label: "忙碌时排队等待（推荐）", value: "block_when_busy" },
                             { label: "忙碌时仍继续", value: "ignore_busy" },
                           ]}
                         />

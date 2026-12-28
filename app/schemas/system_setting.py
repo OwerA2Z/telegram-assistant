@@ -153,6 +153,7 @@ class WorkerConfigValues(BaseModel):
     queue_poll_interval_seconds: float = Field(default=1.0, ge=0.2, le=60.0)
     queue_max_concurrency: int = Field(default=20, ge=1, le=200)
     queue_shutdown_timeout_seconds: float = Field(default=30.0, ge=1.0, le=600.0)
+    queue_max_pending_per_account: int = Field(default=50, ge=0, le=1000)
     flood_wait_max_sleep_seconds: int = Field(default=60, ge=0, le=3600)
     rate_limit_max_deferrals: int = Field(default=6, ge=0, le=100)
 
@@ -164,6 +165,7 @@ class WorkerSettingsUpdate(BaseModel):
     queue_poll_interval_seconds: float = Field(ge=0.2, le=60.0)
     queue_max_concurrency: StrictInt = Field(ge=1, le=200)
     queue_shutdown_timeout_seconds: float = Field(ge=1.0, le=600.0)
+    queue_max_pending_per_account: Optional[StrictInt] = Field(default=None, ge=0, le=1000)
     flood_wait_max_sleep_seconds: StrictInt = Field(ge=0, le=3600)
     rate_limit_max_deferrals: StrictInt = Field(ge=0, le=100)
 
@@ -201,7 +203,7 @@ class PlaybookEngineConfigValues(BaseModel):
     playbook_poll_interval_seconds: float = Field(default=2.0, ge=0.2, le=60.0)
     playbook_heartbeat_interval_seconds: int = Field(default=15, ge=5, le=600)
     playbook_running_lease_seconds: int = Field(default=90, ge=15, le=3600)
-    playbook_drain_timeout_seconds: float = Field(default=15.0, ge=1.0, le=600.0)
+    playbook_drain_timeout_seconds: float = Field(default=30.0, ge=1.0, le=600.0)
     regex_test_timeout_seconds: float = Field(default=1.5, ge=0.2, le=30.0)
 
 

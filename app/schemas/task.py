@@ -190,6 +190,7 @@ class TaskExecuteResponse(BaseModel):
     queue_ids: list[int] = Field(default_factory=list)
     enqueued_count: int = 0
     skipped_count: int = 0
+    waiting_count: int = 0
 
 
 class TaskQueueItemOut(BaseModel):
@@ -206,6 +207,10 @@ class TaskQueueItemOut(BaseModel):
     status: str
     conflict_policy: str = "block_when_busy"
     rate_limit_deferrals: int = 0
+    waiting_for_playbook: bool = False
+    lock_holder_id: Optional[int] = None
+    lock_playbook_name: Optional[str] = None
+    waiting_reason: Optional[str] = None
     available_at: datetime
     attempts: int
     max_attempts: int

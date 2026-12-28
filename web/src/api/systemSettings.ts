@@ -54,6 +54,7 @@ export interface WorkerConfigValues {
   queue_poll_interval_seconds: number;
   queue_max_concurrency: number;
   queue_shutdown_timeout_seconds: number;
+  queue_max_pending_per_account: number;
   flood_wait_max_sleep_seconds: number;
   rate_limit_max_deferrals: number;
 }

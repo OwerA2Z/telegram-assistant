@@ -666,6 +666,9 @@ class PlaybookExecutor:
         async with db_factory() as db:
             released_locks += await AccountLockService.cleanup_expired_locks(db)
 
+        if released_locks > 0:
+            task_executor.notify_wakeup()
+
         if recovered_runs or recovered_batches or released_locks:
             logger.warning(
                 f"Playbook recovery finished: recovered_runs={recovered_runs}, "
@@ -2005,7 +2008,11 @@ class PlaybookExecutor:
                 run_cancel_evt.set()
         if lock_token_to_release:
             async with db_factory() as db:
-                await AccountLockService.release_locks_by_token(db, lock_token_to_release)
+                released = await AccountLockService.release_locks_by_token(
+                    db, lock_token_to_release
+                )
+            if released > 0:
+                task_executor.notify_wakeup()
 
         async with db_factory() as db:
             fresh = await db.get(
@@ -2096,7 +2103,11 @@ class PlaybookExecutor:
 
         if lock_token_to_release:
             async with db_factory() as db:
-                await AccountLockService.release_locks_by_token(db, lock_token_to_release)
+                released = await AccountLockService.release_locks_by_token(
+                    db, lock_token_to_release
+                )
+            if released > 0:
+                task_executor.notify_wakeup()
 
         async with db_factory() as db:
             fresh = await db.get(
@@ -2561,6 +2572,9 @@ class PlaybookExecutor:
 
             # 2. 独占加锁与在途队列排空（CR-02 / CR-C01）
             if exclusive_lock:
+                preexisting_conflict_ids: Optional[list[int]] = (
+                    [] if cancel_conflict_queued else None
+                )
                 async with db_factory() as db:
                     locked, token, lock_err = await AccountLockService.acquire_locks(
                         db,
@@ -2571,6 +2585,7 @@ class PlaybookExecutor:
                         ttl_seconds=max_lock_ttl,
                         lock_mode="playbook",
                         require_active=True,
+                        preexisting_conflict_ids_out=preexisting_conflict_ids,
                     )
                 if not locked or not token:
                     await self._conditional_update_run(
@@ -2616,10 +2631,12 @@ class PlaybookExecutor:
                     )
                 )
 
-                if cancel_conflict_queued:
+                if cancel_conflict_queued and preexisting_conflict_ids:
                     async with db_factory() as db:
                         await TaskQueueService.cancel_pending_conflict_for_accounts(
-                            db, all_account_ids
+                            db,
+                            all_account_ids,
+                            item_ids=preexisting_conflict_ids,
                         )
 
                 drained, drain_err = await AccountLockService.wait_accounts_drained(
@@ -2921,7 +2938,11 @@ class PlaybookExecutor:
             if lock_token:
                 try:
                     async with db_factory() as db:
-                        await AccountLockService.release_locks_by_token(db, lock_token)
+                        released = await AccountLockService.release_locks_by_token(
+                            db, lock_token
+                        )
+                    if released > 0:
+                        task_executor.notify_wakeup()
                 except Exception as exc:
                     logger.error(f"PlaybookRun {run_id} release lock error: {exc}")
             self._cancel_events.pop(run_id, None)

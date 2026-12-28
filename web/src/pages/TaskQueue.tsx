@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { PageHeader } from "../components/PageHeader";
-import { Button, Popconfirm, Select, Space, Table, Tag, Typography, message } from "antd";
+import { Button, Popconfirm, Select, Space, Table, Tag, Tooltip, Typography, message } from "antd";
 import { ReloadOutlined } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
@@ -95,10 +95,35 @@ export function TaskQueue() {
     {
       title: "排队状态",
       dataIndex: "status",
-      width: 105,
-      render: (value: string) => {
-        const item = statusLabels[value] ?? { text: value, color: "default" };
-        return <Tag color={item.color}>{item.text}</Tag>;
+      width: 155,
+      render: (value: string, item: TaskQueueItem) => {
+        const isWaitingPlaybook =
+          (value === "pending" || value === "delayed") && Boolean(item.waiting_for_playbook);
+        if (isWaitingPlaybook) {
+          const tip =
+            item.waiting_reason ||
+            (item.lock_playbook_name
+              ? `等待协同剧本「${item.lock_playbook_name}」完成`
+              : "等待协同剧本执行完成");
+          return (
+            <div>
+              <Tooltip title={tip}>
+                <Tag color="purple">等待剧本完成</Tag>
+              </Tooltip>
+              {item.lock_playbook_name && (
+                <Typography.Text
+                  type="secondary"
+                  ellipsis={{ tooltip: item.lock_playbook_name }}
+                  style={{ display: "block", fontSize: 12, maxWidth: 135, marginTop: 2 }}
+                >
+                  {item.lock_playbook_name}
+                </Typography.Text>
+              )}
+            </div>
+          );
+        }
+        const meta = statusLabels[value] ?? { text: value, color: "default" };
+        return <Tag color={meta.color}>{meta.text}</Tag>;
       },
     },
     {
@@ -113,10 +138,21 @@ export function TaskQueue() {
       render: (_: unknown, item: TaskQueueItem) => `${item.attempts}/${item.max_attempts}`,
     },
     {
-      title: "失败原因",
+      title: "状态说明 / 失败原因",
       dataIndex: "last_error",
-      render: (value?: string | null) =>
-        value ? <Typography.Text ellipsis={{ tooltip: value }}>{value}</Typography.Text> : "-",
+      render: (value: string | null | undefined, item: TaskQueueItem) => {
+        if (value) {
+          return <Typography.Text ellipsis={{ tooltip: value }}>{value}</Typography.Text>;
+        }
+        if (item.waiting_for_playbook && item.waiting_reason) {
+          return (
+            <Typography.Text type="secondary" ellipsis={{ tooltip: item.waiting_reason }}>
+              {item.waiting_reason}
+            </Typography.Text>
+          );
+        }
+        return "-";
+      },
     },
     {
       title: "操作",
@@ -160,7 +196,7 @@ export function TaskQueue() {
     <div>
       <PageHeader
         title="任务队列"
-        subtitle="同一账号按顺序逐条发送，避免消息拥堵；可按状态筛选，随时重试失败项或取消排队中的消息。"
+        subtitle="同一账号按顺序逐条发送；协同剧本优先独占执行，期间触发的单定时任务将自动排队等待，待剧本结束后按序发送。"
       />
       <Space style={{ marginBottom: 16 }} wrap>
         <Select
@@ -194,7 +230,7 @@ export function TaskQueue() {
             setPageSize(nextPageSize);
           },
         }}
-        scroll={{ x: 1180 }}
+        scroll={{ x: 1260 }}
       />
     </div>
   );

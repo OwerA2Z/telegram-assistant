@@ -2654,7 +2654,8 @@ export function Playbooks() {
                                       </Form.Item>
                                       <Form.Item
                                         name="cancel_queued_conflict_tasks"
-                                        label="执行时取消同账号冲突排队任务"
+                                        label="开跑前取消同账号既有冲突排队任务"
+                                        tooltip="默认关闭（冲突单任务将在剧本结束后自动继续发送）；开启后仅取消取得剧本锁前已排队的单任务，不取消执行期间新入队的等待项。"
                                         valuePropName="checked"
                                       >
                                         <Switch />

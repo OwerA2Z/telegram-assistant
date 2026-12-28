@@ -1,7 +1,7 @@
 import asyncio
 import random
-
-from typing import Literal
+from datetime import datetime, timezone
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
@@ -10,9 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import get_current_admin_user
 from app.db.session import async_session_factory, get_db, make_session_factory
 from app.models.account import Account
+from app.models.account_exclusive_lock import AccountExclusiveLock
 from app.models.admin_user import AdminUser
 from app.models.message_log import LogStatus
-from app.models.task import Task
+from app.models.playbook import Playbook
+from app.models.playbook_run import PlaybookRun
+from app.models.task import ConflictPolicy, Task
+from app.models.task_queue_item import TaskQueueStatus
 from app.models.task_set import TaskSet
 from app.schemas.task import (
     AccountSelectorSchema,
@@ -46,8 +50,22 @@ def _build_queue_item_out(
     item,
     *,
     task_set_names: dict[int, str] | None = None,
+    lock_info_map: dict[int, dict[str, Any]] | None = None,
 ) -> TaskQueueItemOut:
     managed_set_id = getattr(item, "managed_task_set_id", None)
+    effective_policy = (
+        getattr(item, "conflict_policy", ConflictPolicy.BLOCK_WHEN_BUSY)
+        or ConflictPolicy.BLOCK_WHEN_BUSY
+    )
+    lock_info = None
+    if (
+        lock_info_map
+        and item.account_id is not None
+        and item.status in (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+        and effective_policy == ConflictPolicy.BLOCK_WHEN_BUSY
+    ):
+        lock_info = lock_info_map.get(item.account_id)
+
     return TaskQueueItemOut(
         id=item.id,
         task_id=item.task_id,
@@ -68,8 +86,12 @@ def _build_queue_item_out(
         group_id=item.group_id,
         group_name=item.group.name if getattr(item, "group", None) else None,
         status=item.status,
-        conflict_policy=getattr(item, "conflict_policy", "block_when_busy") or "block_when_busy",
+        conflict_policy=effective_policy,
         rate_limit_deferrals=int(getattr(item, "rate_limit_deferrals", 0) or 0),
+        waiting_for_playbook=bool(lock_info),
+        lock_holder_id=lock_info["lock_holder_id"] if lock_info else None,
+        lock_playbook_name=lock_info["lock_playbook_name"] if lock_info else None,
+        waiting_reason=lock_info["waiting_reason"] if lock_info else None,
         available_at=item.available_at,
         attempts=item.attempts,
         max_attempts=item.max_attempts,
@@ -78,6 +100,87 @@ def _build_queue_item_out(
         completed_at=item.completed_at,
         created_at=item.created_at,
     )
+
+
+async def _load_queue_lock_info(
+    db: AsyncSession,
+    owner_user_id: int,
+    items: list,
+) -> dict[int, dict[str, Any]]:
+    """零 N+1 批量联查当前有效互斥锁及所属剧本名称（严格按 owner_user_id 隔离）。"""
+    account_ids = sorted(
+        {
+            int(item.account_id)
+            for item in items
+            if item is not None
+            and item.account_id is not None
+            and item.status in (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+            and (
+                getattr(item, "conflict_policy", ConflictPolicy.BLOCK_WHEN_BUSY)
+                or ConflictPolicy.BLOCK_WHEN_BUSY
+            )
+            == ConflictPolicy.BLOCK_WHEN_BUSY
+        }
+    )
+    if not account_ids:
+        return {}
+
+    now = datetime.now(timezone.utc)
+    locks = list(
+        (
+            await db.execute(
+                select(AccountExclusiveLock).where(
+                    AccountExclusiveLock.owner_user_id == owner_user_id,
+                    AccountExclusiveLock.account_id.in_(account_ids),
+                    AccountExclusiveLock.expires_at > now,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not locks:
+        return {}
+
+    run_ids = sorted(
+        {
+            int(lk.holder_id)
+            for lk in locks
+            if lk.holder_type == "playbook_run" and lk.holder_id is not None
+        }
+    )
+    playbook_names_by_run: dict[int, str | None] = {}
+    if run_ids:
+        rows = (
+            await db.execute(
+                select(PlaybookRun.id, Playbook.name)
+                .outerjoin(Playbook, PlaybookRun.playbook_id == Playbook.id)
+                .where(
+                    PlaybookRun.id.in_(run_ids),
+                    PlaybookRun.owner_user_id == owner_user_id,
+                )
+            )
+        ).all()
+        playbook_names_by_run = {int(rid): rname for rid, rname in rows}
+
+    info_map: dict[int, dict[str, Any]] = {}
+    for lk in locks:
+        if lk.holder_type == "playbook_run":
+            pb_name = playbook_names_by_run.get(int(lk.holder_id))
+            waiting_reason = (
+                f"等待协同剧本「{pb_name}」完成"
+                if pb_name
+                else "等待协同剧本执行完成"
+            )
+        else:
+            pb_name = None
+            waiting_reason = "等待账号互斥锁释放"
+        info_map[int(lk.account_id)] = {
+            "lock_holder_id": lk.holder_id,
+            "lock_playbook_name": pb_name,
+            "waiting_reason": waiting_reason,
+        }
+    return info_map
 
 
 async def _load_queue_set_names(db: AsyncSession, items: list) -> dict[int, str]:
@@ -147,9 +250,17 @@ async def list_task_queue(
         task_id=task_id,
     )
     set_names = await _load_queue_set_names(db, items)
+    lock_info_map = await _load_queue_lock_info(db, current_user.id, items)
     return success_response(
         TaskQueueListResponse(
-            items=[_build_queue_item_out(item, task_set_names=set_names) for item in items],
+            items=[
+                _build_queue_item_out(
+                    item,
+                    task_set_names=set_names,
+                    lock_info_map=lock_info_map,
+                )
+                for item in items
+            ],
             total=total,
         ).model_dump()
     )
@@ -180,7 +291,17 @@ async def retry_task_queue_item(
     if not ok:
         return error_response(msg)
     set_names = await _load_queue_set_names(db, [new_item] if new_item else [])
-    return success_response(_build_queue_item_out(new_item, task_set_names=set_names).model_dump(), message=msg)
+    lock_info_map = await _load_queue_lock_info(
+        db, current_user.id, [new_item] if new_item else []
+    )
+    return success_response(
+        _build_queue_item_out(
+            new_item,
+            task_set_names=set_names,
+            lock_info_map=lock_info_map,
+        ).model_dump(),
+        message=msg,
+    )
 
 
 # 静态路由 /stats 必须注册在 /{task_id} 之前
@@ -655,22 +776,38 @@ async def run_task_now(
     items = enq.get("items") or []
     enqueued_count = int(enq.get("enqueued_count", 0))
     skipped_count = int(enq.get("skipped_count", 0))
+    waiting_count = int(enq.get("waiting_count", 0))
     if enqueued_count == 0:
         reasons = enq.get("skipped_reasons") or ["没有可入队的账号"]
         return error_response("; ".join(reasons))
+
+    if waiting_count > 0:
+        if waiting_count == enqueued_count:
+            run_msg = (
+                f"账号正在执行协同剧本，已为 {enqueued_count} 个账号加入队列，将在剧本结束后自动发送"
+                + (f"（跳过 {skipped_count} 个）" if skipped_count else "")
+            )
+        else:
+            run_msg = (
+                f"已为 {enqueued_count} 个账号加入队列（其中 {waiting_count} 个正等待协同剧本完成"
+                + (f"，跳过 {skipped_count} 个" if skipped_count else "")
+                + "）"
+            )
+    else:
+        run_msg = f"已为 {enqueued_count} 个账号加入队列" + (
+            f"（跳过 {skipped_count} 个）" if skipped_count else ""
+        )
 
     queue_ids = [item.id for item in items]
     return success_response(
         TaskExecuteResponse(
             success=True,
-            message=(
-                f"已为 {enqueued_count} 个账号加入队列"
-                + (f"（跳过 {skipped_count} 个）" if skipped_count else "")
-            ),
+            message=run_msg,
             task_id=task.id,
             queue_id=queue_ids[0],
             queue_ids=queue_ids,
             enqueued_count=enqueued_count,
             skipped_count=skipped_count,
+            waiting_count=waiting_count,
         ).model_dump()
     )

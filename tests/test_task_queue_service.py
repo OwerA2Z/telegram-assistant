@@ -148,7 +148,11 @@ async def test_cancel_and_retry_queue_item_lifecycle():
             db.add_all([acc, grp])
             await db.flush()
             task = Task(owner_user_id=user1.id, name="定时任务", account_id=acc.id, group_id=grp.id)
-            db.add(task)
+            # CR-03 授权最小夹具隔离：将运行中记录挂到同账号独立任务，保留原取消/重试/计数全部断言
+            running_task = Task(
+                owner_user_id=user1.id, name="另一在途任务", account_id=acc.id, group_id=grp.id
+            )
+            db.add_all([task, running_task])
             await db.flush()
 
             pending_item = TaskQueueItem(
@@ -162,7 +166,7 @@ async def test_cancel_and_retry_queue_item_lifecycle():
                 messages_json=json.dumps([{"content": "hello", "delay_after_min": 0, "delay_after_max": 0}]),
             )
             running_item = TaskQueueItem(
-                task_id=task.id,
+                task_id=running_task.id,
                 owner_user_id=user1.id,
                 account_id=acc.id,
                 group_id=grp.id,

@@ -713,7 +713,8 @@ async def test_cr_c05_c06_barriers_defer_requeue_retry_dedup_reset_and_reconcile
             claimed3 = await TaskQueueService.claim(db, q3_id)
             await TaskQueueService.fail(db, q3_id, "sim fail", claimed3.execution_token)
 
-        # 持互斥锁时 retry_item 拒绝
+        # D06：持互斥锁时 retry_item 改为入队等待，持锁不可 claim，解锁后可正常 claim；
+        # 随后收口该等待项以隔离下方并发双击去重断言
         from app.services.account_lock_service import AccountLockService
 
         async with factory() as db:
@@ -722,10 +723,19 @@ async def test_cr_c05_c06_barriers_defer_requeue_retry_dedup_reset_and_reconcile
             )
             assert ok_lk and tok_lk
         async with factory() as db:
-            ok_rt_lk, msg_rt_lk, _ = await TaskQueueService.retry_item(db, q3_id, 1)
-            assert ok_rt_lk is False and "互斥锁" in msg_rt_lk
+            ok_rt_lk, msg_rt_lk, rt_item = await TaskQueueService.retry_item(db, q3_id, 1)
+            assert ok_rt_lk is True and "剧本" in msg_rt_lk and rt_item is not None
+            rt_item_id = rt_item.id
+        async with factory() as db:
+            assert await TaskQueueService.claim(db, rt_item_id) is None
         async with factory() as db:
             await AccountLockService.release_locks_by_token(db, tok_lk)
+        async with factory() as db:
+            claimed_after_unlock = await TaskQueueService.claim(db, rt_item_id)
+            assert claimed_after_unlock is not None
+            await TaskQueueService.complete(
+                db, rt_item_id, claimed_after_unlock.execution_token
+            )
 
         # 并发双击同一失败项 -> 仅一条成功、另一条去重拒绝
         async def do_retry():

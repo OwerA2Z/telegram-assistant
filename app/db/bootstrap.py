@@ -83,6 +83,8 @@ def _ensure_queue_columns(sync_conn) -> None:
             "random_delay_max": f"{float_type} NOT NULL DEFAULT 0",
             "max_retries": "INTEGER NOT NULL DEFAULT 0",
             "end_time": ts_type,
+            "daily_window_start": "VARCHAR(10)",
+            "daily_window_end": "VARCHAR(10)",
             "status": "VARCHAR(20) NOT NULL DEFAULT 'pending'",
             "available_at": ts_type if is_sqlite else f"{ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
             "attempts": "INTEGER NOT NULL DEFAULT 0",

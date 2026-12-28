@@ -273,6 +273,9 @@ async def force_release_account_lock(
     )
     if not ok:
         return error_response(msg)
+    from app.workers.task_executor import task_executor
+
+    task_executor.notify_wakeup()
     return success_response({"account_id": account_id}, message=msg)
 
 

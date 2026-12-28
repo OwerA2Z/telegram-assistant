@@ -532,7 +532,7 @@ export function Tasks() {
           </span>
           <Space size={4} wrap>
             <Tag color={record.conflict_policy === "block_when_busy" ? "purple" : "default"}>
-              {record.conflict_policy === "block_when_busy" ? "忙时自动避让" : "忽略忙碌直发"}
+              {record.conflict_policy === "block_when_busy" ? "忙时排队等待" : "忽略忙碌直发"}
             </Tag>
             {record.skip_duplicate_enqueue && <Tag color="green">防重复</Tag>}
             {record.normalize_dot_prefix && <Tag color="gold">。转.</Tag>}
@@ -1006,7 +1006,7 @@ export function Tasks() {
                       <Form.Item name="conflict_policy" label="账号忙碌处理方式" style={{ flex: 1 }}>
                         <Select
                           options={[
-                            { label: "账号忙碌时自动避让协同剧本", value: "block_when_busy" },
+                            { label: "账号忙碌时排队等待协同剧本（推荐）", value: "block_when_busy" },
                             { label: "忽略占用直接发送", value: "ignore_busy" },
                           ]}
                         />

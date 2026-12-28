@@ -67,6 +67,8 @@ class TaskQueueItem(Base, TimestampMixin):
     end_time: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    daily_window_start: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    daily_window_end: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
     status: Mapped[str] = mapped_column(
         String(20), default=TaskQueueStatus.PENDING, nullable=False, index=True
     )

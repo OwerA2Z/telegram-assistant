@@ -781,7 +781,9 @@ export function PlaybookCreateWizard({
                             }))
                           }
                         />
-                        <span style={{ fontSize: 12 }}>取消同账号冲突排队任务</span>
+                        <Tooltip title="默认关闭（冲突单任务将在剧本结束后自动继续发送）；开启后仅取消取得剧本锁前已排队的单任务，不取消执行期间新入队的等待项。">
+                          <span style={{ fontSize: 12 }}>开跑前取消同账号既有冲突排队任务</span>
+                        </Tooltip>
                       </Space>
                       <Space size={6}>
                         <Switch

@@ -1526,7 +1526,7 @@ def test_migration_alembic_single_head_roundtrip_and_bootstrap_idempotent(tmp_pa
     heads = _run("heads")
     assert heads.returncode == 0, heads.stderr
     head_ids = [line.split()[0].strip() for line in heads.stdout.splitlines() if line.strip()]
-    assert head_ids == ["20261226_transcript_capture"]
+    assert head_ids == ["20261228_queue_daily_window"]
     assert len(head_ids[0]) <= 32
 
     # 2) 先创建前置表并 stamp 至前驱版本，再执行 upgrade -> downgrade -> upgrade

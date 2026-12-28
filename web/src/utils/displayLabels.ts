@@ -32,7 +32,7 @@ export const SEND_STRATEGY_LABELS: Record<string, LabelMeta> = {
 };
 
 export const CONFLICT_POLICY_LABELS: Record<string, LabelMeta> = {
-  block_when_busy: { label: "账号忙碌时自动避让", color: "blue" },
+  block_when_busy: { label: "忙时排队等待", color: "blue" },
   ignore_busy: { label: "忽略忙碌直接发送", color: "orange" },
 };
 

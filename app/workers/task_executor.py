@@ -33,7 +33,11 @@ from app.services.message_log_service import MessageLogService
 from app.services.system_setting_service import SystemSettingService
 from app.services.task_queue_service import TaskQueueService
 from app.services.telethon_client import bind_telethon_db_factory
-from app.services.template_renderer import TemplateRenderError, render_template
+from app.services.template_renderer import (
+    TemplateRenderError,
+    is_within_daily_window,
+    render_template,
+)
 from app.workers.rate_limiter import bind_rate_limit_db_factory, rate_limiter
 
 settings = get_settings()
@@ -131,6 +135,7 @@ class TaskExecutor:
         self._running_tasks: set[asyncio.Task] = set()
         self._stopping = False
         self._stop_event = asyncio.Event()
+        self._wakeup_event = asyncio.Event()
         self._db_factory: Any = None
         # CR-03：记录本进程当前在途队列项绑定的 running_lease_seconds，防止热更新缩租误杀在途任务
         self._inflight_leases: dict[int, int] = {}
@@ -185,10 +190,17 @@ class TaskExecutor:
             ),
         }
 
+    def notify_wakeup(self) -> None:
+        """锁释放后单进程即时唤醒轮询循环（Best-Effort，轮询兜底）。"""
+        evt = getattr(self, "_wakeup_event", None)
+        if evt is not None:
+            evt.set()
+
     def start_worker(self) -> None:
         if self._worker_task is None or self._worker_task.done():
             self._stopping = False
             self._stop_event = asyncio.Event()
+            self._wakeup_event = asyncio.Event()
             self._worker_task = asyncio.create_task(self._worker_loop())
             logger.info("Task queue worker started")
 
@@ -223,17 +235,23 @@ class TaskExecutor:
         while not self._stopping:
             poll_interval = QUEUE_POLL_INTERVAL
             try:
+                if self._wakeup_event is not None:
+                    self._wakeup_event.clear()
                 db_factory = self._get_db_factory()
                 cfg = await self._resolve_worker_config(db_factory)
                 poll_interval = float(cfg["queue_poll_interval_seconds"])
                 await self._recover_stale_items(db_factory)
                 await self._dispatch_available_items(db_factory)
-                await self._interruptible_sleep(poll_interval, self._stop_event)
+                await self._interruptible_sleep(
+                    poll_interval, self._stop_event, self._wakeup_event
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.exception(f"Task queue polling error: {exc}")
-                await self._interruptible_sleep(poll_interval, self._stop_event)
+                await self._interruptible_sleep(
+                    poll_interval, self._stop_event, self._wakeup_event
+                )
 
     async def _recover_stale_items(self, db_factory: Any = None) -> int:
         effective_factory = self._get_db_factory(db_factory)
@@ -891,12 +909,35 @@ class TaskExecutor:
             random_delay_max = queue_item.random_delay_max
             max_retries = queue_item.max_retries
             end_time = queue_item.end_time
+            daily_window_start = queue_item.daily_window_start
+            daily_window_end = queue_item.daily_window_end
             capture_reply = bool(queue_item.capture_reply)
             bot_identifier = queue_item.bot_identifier
             pause_keywords = queue_item.pause_keywords
             normalize_dot_prefix = bool(queue_item.normalize_dot_prefix)
 
-        # CR-01 末端发信前检查闭包：覆盖连接、实体/主题解析之后及每次 FloodWait/异常重试等待之后
+        def _check_time_window_violation() -> str | None:
+            now_utc = datetime.now(timezone.utc)
+            end_time_utc = (
+                end_time.replace(tzinfo=timezone.utc)
+                if (end_time is not None and end_time.tzinfo is None)
+                else end_time
+            )
+            if end_time_utc and now_utc > end_time_utc:
+                return "等待或延迟期间已超过任务设定的结束时间窗口，已自动取消"
+            if (
+                daily_window_start
+                and daily_window_end
+                and not is_within_daily_window(
+                    daily_window_start, daily_window_end, now=now_utc
+                )
+            ):
+                return (
+                    f"等待或延迟期间已跨出任务每日活跃窗口（{daily_window_start}~{daily_window_end}），已自动取消"
+                )
+            return None
+
+        # CR-01 / CR-C03 末端发信前检查闭包：覆盖连接、实体/主题解析之后及每次 FloodWait/异常重试等待之后
         async def _before_send_check() -> str | None:
             if lock_lost_event and lock_lost_event.is_set():
                 return "发送前账号锁已丢失"
@@ -920,6 +961,9 @@ class TaskExecutor:
                 elif task_id is not None:
                     if await check_db.get(Task, task_id) is None:
                         return "关联任务已被删除，已中止发送"
+            time_err = _check_time_window_violation()
+            if time_err is not None:
+                return time_err
             return None
 
         # 无 DB 连接占用：执行任务级随机延迟，且能即时响应锁丢失或服务关停信号。
@@ -986,9 +1030,11 @@ class TaskExecutor:
                         any_failed = True
                         failure_reason = "发送期间账号锁已丢失"
                         break
-                    if end_time and datetime.now(timezone.utc) > end_time:
-                        any_failed = True
-                        failure_reason = "已超过任务设定的结束时间窗口"
+                    time_violation = _check_time_window_violation()
+                    if time_violation is not None:
+                        if not any_failed:
+                            return ExecutionOutcome(False, time_violation, cancelled=True)
+                        failure_reason = failure_reason or time_violation
                         break
 
                     # 渲染消息模板（CR-06：normalize_dot_prefix 默认 False，旧任务原文透传）
@@ -1219,11 +1265,18 @@ class TaskExecutor:
 
                         if is_aborted:
                             if not (lock_lost_event and lock_lost_event.is_set()):
-                                return ExecutionOutcome(
-                                    False,
-                                    inter_res.error or "发送前校验未通过，已中止发送",
-                                    cancelled=True,
+                                if not any_failed:
+                                    return ExecutionOutcome(
+                                        False,
+                                        inter_res.error or "发送前校验未通过，已中止发送",
+                                        cancelled=True,
+                                    )
+                                failure_reason = (
+                                    failure_reason
+                                    or inter_res.error
+                                    or "发送前校验未通过，已中止发送"
                                 )
+                                break
                             any_failed = True
                             failure_reason = inter_res.error or "发送前账号锁丢失"
                             break
@@ -1271,11 +1324,18 @@ class TaskExecutor:
 
                         if is_aborted:
                             if not (lock_lost_event and lock_lost_event.is_set()):
-                                return ExecutionOutcome(
-                                    False,
-                                    result.error or "发送前校验未通过，已中止发送",
-                                    cancelled=True,
+                                if not any_failed:
+                                    return ExecutionOutcome(
+                                        False,
+                                        result.error or "发送前校验未通过，已中止发送",
+                                        cancelled=True,
+                                    )
+                                failure_reason = (
+                                    failure_reason
+                                    or result.error
+                                    or "发送前校验未通过，已中止发送"
                                 )
+                                break
                             any_failed = True
                             failure_reason = result.error or "发送前账号锁丢失"
                             break

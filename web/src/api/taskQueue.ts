@@ -12,6 +12,12 @@ export interface TaskQueueItem {
   group_id?: number | null;
   group_name?: string | null;
   status: string;
+  conflict_policy?: string;
+  rate_limit_deferrals?: number;
+  waiting_for_playbook?: boolean;
+  lock_holder_id?: number | null;
+  lock_playbook_name?: string | null;
+  waiting_reason?: string | null;
   available_at: string;
   attempts: number;
   max_attempts: number;

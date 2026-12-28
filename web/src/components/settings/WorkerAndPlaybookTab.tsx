@@ -43,6 +43,7 @@ export function WorkerAndPlaybookTab() {
         queue_poll_interval_seconds: workerData.queue_poll_interval_seconds,
         queue_max_concurrency: workerData.queue_max_concurrency,
         queue_shutdown_timeout_seconds: workerData.queue_shutdown_timeout_seconds,
+        queue_max_pending_per_account: workerData.queue_max_pending_per_account,
         flood_wait_max_sleep_seconds: workerData.flood_wait_max_sleep_seconds,
         rate_limit_max_deferrals: workerData.rate_limit_max_deferrals,
       });
@@ -60,6 +61,7 @@ export function WorkerAndPlaybookTab() {
         queue_poll_interval_seconds: updated.queue_poll_interval_seconds,
         queue_max_concurrency: updated.queue_max_concurrency,
         queue_shutdown_timeout_seconds: updated.queue_shutdown_timeout_seconds,
+        queue_max_pending_per_account: updated.queue_max_pending_per_account,
         flood_wait_max_sleep_seconds: updated.flood_wait_max_sleep_seconds,
         rate_limit_max_deferrals: updated.rate_limit_max_deferrals,
       });
@@ -111,6 +113,7 @@ export function WorkerAndPlaybookTab() {
       queue_poll_interval_seconds: Number(values.queue_poll_interval_seconds),
       queue_max_concurrency: Math.trunc(Number(values.queue_max_concurrency)),
       queue_shutdown_timeout_seconds: Number(values.queue_shutdown_timeout_seconds),
+      queue_max_pending_per_account: Math.trunc(Number(values.queue_max_pending_per_account)),
       flood_wait_max_sleep_seconds: Math.trunc(Number(values.flood_wait_max_sleep_seconds)),
       rate_limit_max_deferrals: Math.trunc(Number(values.rate_limit_max_deferrals)),
     });
@@ -228,6 +231,14 @@ export function WorkerAndPlaybookTab() {
               <InputNumber min={1} max={600} step={1} style={{ width: 210 }} />
             </Form.Item>
             <Form.Item
+              name="queue_max_pending_per_account"
+              label="单账号待执行队列上限（条，0=不限）"
+              tooltip="防止剧本长时间占用账号期间高频任务队列无限积压，0 表示不限制（默认 50 条）"
+              rules={[{ required: true }]}
+            >
+              <InputNumber min={0} max={1000} precision={0} style={{ width: 210 }} />
+            </Form.Item>
+            <Form.Item
               name="flood_wait_max_sleep_seconds"
               label="遇到官方限流最长等待（秒，0~3600）"
               rules={[{ required: true }]}
@@ -249,7 +260,8 @@ export function WorkerAndPlaybookTab() {
               锁 TTL {workerData.env_defaults.queue_lock_ttl_seconds}s / 租期{" "}
               {workerData.env_defaults.queue_running_lease_seconds}s / 轮询{" "}
               {workerData.env_defaults.queue_poll_interval_seconds}s / 并发{" "}
-              {workerData.env_defaults.queue_max_concurrency} / FloodWait{" "}
+              {workerData.env_defaults.queue_max_concurrency} / 单账号排队上限{" "}
+              {workerData.env_defaults.queue_max_pending_per_account} 条 / FloodWait{" "}
               {workerData.env_defaults.flood_wait_max_sleep_seconds}s / 顺延{" "}
               {workerData.env_defaults.rate_limit_max_deferrals} 次
             </div>
@@ -317,7 +329,7 @@ export function WorkerAndPlaybookTab() {
             </Form.Item>
             <Form.Item
               name="playbook_drain_timeout_seconds"
-              label="开跑前等待其他任务结束时长（秒，1~600）"
+              label="开跑前等待其他任务结束时长（秒，1~600，默认 30s）"
               rules={[{ required: true }]}
             >
               <InputNumber min={1} max={600} step={1} style={{ width: 210 }} />

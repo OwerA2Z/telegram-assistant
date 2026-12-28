@@ -57,13 +57,14 @@ SAFE_QUEUE_HEARTBEAT_INTERVAL = 30
 SAFE_QUEUE_POLL_INTERVAL = 1.0
 SAFE_QUEUE_MAX_CONCURRENCY = 20
 SAFE_QUEUE_SHUTDOWN_TIMEOUT = 30.0
+SAFE_QUEUE_MAX_PENDING_PER_ACCOUNT = 50
 SAFE_FLOOD_WAIT_MAX_SLEEP = 60
 SAFE_RATE_LIMIT_MAX_DEFERRALS = 6
 
 SAFE_PLAYBOOK_POLL_INTERVAL = 2.0
 SAFE_PLAYBOOK_HEARTBEAT_INTERVAL = 15
 SAFE_PLAYBOOK_RUNNING_LEASE = 90
-SAFE_PLAYBOOK_DRAIN_TIMEOUT = 15.0
+SAFE_PLAYBOOK_DRAIN_TIMEOUT = 30.0
 SAFE_REGEX_TEST_TIMEOUT = 1.5
 
 SAFE_LOG_LEVEL = "INFO"
@@ -341,6 +342,7 @@ def _enforce_worker_lease_invariants(values: dict[str, Any]) -> WorkerConfigValu
         queue_poll_interval_seconds=float(values["queue_poll_interval_seconds"]),
         queue_max_concurrency=int(values["queue_max_concurrency"]),
         queue_shutdown_timeout_seconds=float(values["queue_shutdown_timeout_seconds"]),
+        queue_max_pending_per_account=int(values["queue_max_pending_per_account"]),
         flood_wait_max_sleep_seconds=int(values["flood_wait_max_sleep_seconds"]),
         rate_limit_max_deferrals=int(values["rate_limit_max_deferrals"]),
     )
@@ -389,6 +391,13 @@ def normalize_worker_from_env(env_cfg: Any) -> WorkerConfigValues:
             max_value=600.0,
             fallback=SAFE_QUEUE_SHUTDOWN_TIMEOUT,
             source="env.QUEUE_SHUTDOWN_TIMEOUT_SECONDS",
+        ),
+        "queue_max_pending_per_account": _normalize_bounded_int(
+            getattr(env_cfg, "QUEUE_MAX_PENDING_PER_ACCOUNT", SAFE_QUEUE_MAX_PENDING_PER_ACCOUNT),
+            min_value=0,
+            max_value=1000,
+            fallback=SAFE_QUEUE_MAX_PENDING_PER_ACCOUNT,
+            source="env.QUEUE_MAX_PENDING_PER_ACCOUNT",
         ),
         "flood_wait_max_sleep_seconds": _normalize_bounded_int(
             getattr(env_cfg, "FLOOD_WAIT_MAX_SLEEP_SECONDS", SAFE_FLOOD_WAIT_MAX_SLEEP),
@@ -553,6 +562,7 @@ class SystemSettingService:
     QUEUE_POLL_INTERVAL_SECONDS = "queue_poll_interval_seconds"
     QUEUE_MAX_CONCURRENCY = "queue_max_concurrency"
     QUEUE_SHUTDOWN_TIMEOUT_SECONDS = "queue_shutdown_timeout_seconds"
+    QUEUE_MAX_PENDING_PER_ACCOUNT = "queue_max_pending_per_account"
     FLOOD_WAIT_MAX_SLEEP_SECONDS = "flood_wait_max_sleep_seconds"
     RATE_LIMIT_MAX_DEFERRALS = "rate_limit_max_deferrals"
 
@@ -609,6 +619,7 @@ class SystemSettingService:
         QUEUE_POLL_INTERVAL_SECONDS,
         QUEUE_MAX_CONCURRENCY,
         QUEUE_SHUTDOWN_TIMEOUT_SECONDS,
+        QUEUE_MAX_PENDING_PER_ACCOUNT,
         FLOOD_WAIT_MAX_SLEEP_SECONDS,
         RATE_LIMIT_MAX_DEFERRALS,
     )
@@ -619,6 +630,7 @@ class SystemSettingService:
         QUEUE_POLL_INTERVAL_SECONDS: "任务队列轮询间隔（秒）",
         QUEUE_MAX_CONCURRENCY: "队列最大并发执行任务数",
         QUEUE_SHUTDOWN_TIMEOUT_SECONDS: "队列 Worker 停机排空超时（秒）",
+        QUEUE_MAX_PENDING_PER_ACCOUNT: "单账号待执行队列上限（条，0表示不限制）",
         FLOOD_WAIT_MAX_SLEEP_SECONDS: "遇到 Telegram FloodWait 自动等待重试上限（秒）",
         RATE_LIMIT_MAX_DEFERRALS: "触发群/全局限流时单任务最大顺延次数",
     }
@@ -724,6 +736,9 @@ class SystemSettingService:
             SystemSettingService.QUEUE_MAX_CONCURRENCY: str(env_defaults.queue_max_concurrency),
             SystemSettingService.QUEUE_SHUTDOWN_TIMEOUT_SECONDS: str(
                 env_defaults.queue_shutdown_timeout_seconds
+            ),
+            SystemSettingService.QUEUE_MAX_PENDING_PER_ACCOUNT: str(
+                env_defaults.queue_max_pending_per_account
             ),
             SystemSettingService.FLOOD_WAIT_MAX_SLEEP_SECONDS: str(
                 env_defaults.flood_wait_max_sleep_seconds
@@ -1286,6 +1301,14 @@ class SystemSettingService:
                 fallback=env_defaults.queue_shutdown_timeout_seconds,
                 source=f"db.{SystemSettingService.QUEUE_SHUTDOWN_TIMEOUT_SECONDS}",
             )
+        if SystemSettingService.QUEUE_MAX_PENDING_PER_ACCOUNT in rows:
+            overrides["queue_max_pending_per_account"] = _normalize_bounded_int(
+                rows[SystemSettingService.QUEUE_MAX_PENDING_PER_ACCOUNT],
+                min_value=0,
+                max_value=1000,
+                fallback=env_defaults.queue_max_pending_per_account,
+                source=f"db.{SystemSettingService.QUEUE_MAX_PENDING_PER_ACCOUNT}",
+            )
         if SystemSettingService.FLOOD_WAIT_MAX_SLEEP_SECONDS in rows:
             overrides["flood_wait_max_sleep_seconds"] = _normalize_bounded_int(
                 rows[SystemSettingService.FLOOD_WAIT_MAX_SLEEP_SECONDS],
@@ -1326,6 +1349,9 @@ class SystemSettingService:
             "queue_shutdown_timeout_seconds": overrides.get(
                 "queue_shutdown_timeout_seconds", env_defaults.queue_shutdown_timeout_seconds
             ),
+            "queue_max_pending_per_account": overrides.get(
+                "queue_max_pending_per_account", env_defaults.queue_max_pending_per_account
+            ),
             "flood_wait_max_sleep_seconds": overrides.get(
                 "flood_wait_max_sleep_seconds", env_defaults.flood_wait_max_sleep_seconds
             ),
@@ -1355,7 +1381,7 @@ class SystemSettingService:
             .order_by(SystemSetting.key)
             .with_for_update()
         )
-        ordered_values = (
+        ordered_values: list[tuple[str, str]] = [
             (SystemSettingService.QUEUE_LOCK_TTL_SECONDS, str(payload.queue_lock_ttl_seconds)),
             (
                 SystemSettingService.QUEUE_RUNNING_LEASE_SECONDS,
@@ -1379,7 +1405,15 @@ class SystemSettingService:
                 str(payload.flood_wait_max_sleep_seconds),
             ),
             (SystemSettingService.RATE_LIMIT_MAX_DEFERRALS, str(payload.rate_limit_max_deferrals)),
-        )
+        ]
+        if payload.queue_max_pending_per_account is not None:
+            ordered_values.append(
+                (
+                    SystemSettingService.QUEUE_MAX_PENDING_PER_ACCOUNT,
+                    str(payload.queue_max_pending_per_account),
+                )
+            )
+        ordered_values.sort(key=lambda pair: pair[0])
         for key, value in ordered_values:
             await db.execute(
                 update(SystemSetting)
@@ -1387,8 +1421,7 @@ class SystemSettingService:
                 .values(value=value)
             )
         await db.flush()
-        env_defaults = normalize_worker_from_env(get_settings())
-        return WorkerSettingsOut(**payload.model_dump(), env_defaults=env_defaults)
+        return await SystemSettingService.get_worker_settings(db)
 
     @staticmethod
     def invalidate_worker_cache() -> None:

@@ -3,7 +3,7 @@ import json
 import random
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from loguru import logger
 from sqlalchemy import and_, exists, func, or_, select, update
@@ -274,8 +274,8 @@ class TaskQueueService:
         1. 统一按三层锁序（Account -> TaskSet -> Task）串行化并叠加 DB FOR UPDATE；
         2. 校验活跃态、时间窗、一次性 date 过期收口、受管版本与全链路存活态；
         3. 解析单账号或 AccountSelector 多账号（强制 is_active==True）；
-        4. 先过滤互斥锁与活跃去重，再仅为实际入队账号按 send_strategy 选消息与推进 round_robin 游标；
-        5. 按 stagger_min/max_seconds 错峰落库并固化 managed_task_set_id / managed_version。
+        4. 先执行活跃去重与单账号排队上限校验（持剧本互斥锁不再跳过，而是入队等待），再仅为实际入队账号按 send_strategy 选消息与推进 round_robin 游标；
+        5. 按 stagger_min/max_seconds 错峰落库并固化 managed_task_set_id / managed_version / daily_window 快照。
         """
         if not _locks_already_held:
             peek = (
@@ -471,19 +471,15 @@ class TaskQueueService:
         skip_dup = bool(snapshot.skip_duplicate_enqueue)
         stagger_min = max(float(snapshot.stagger_min_seconds or 0.0), 0.0)
         stagger_max = max(float(snapshot.stagger_max_seconds or 0.0), stagger_min)
+        max_pending_per_account = await TaskQueueService._get_max_pending_per_account(db)
 
         eligible_accounts: list[Account] = []
+        waiting_account_ids: list[int] = []
         for acc in target_accounts:
             if not acc.is_active:
                 skipped_count += 1
                 skipped_reasons.append(f"账号 {acc.id} 已停用")
                 continue
-
-            if conflict_policy == ConflictPolicy.BLOCK_WHEN_BUSY:
-                if await AccountLockService.is_account_locked(db, acc.id, current_now):
-                    skipped_count += 1
-                    skipped_reasons.append(f"账号 {acc.id} 正被互斥锁占用")
-                    continue
 
             if skip_dup:
                 dup_res = await db.execute(
@@ -499,6 +495,33 @@ class TaskQueueService:
                     skipped_count += 1
                     skipped_reasons.append(f"账号 {acc.id} 已有活跃队列项，去重跳过")
                     continue
+
+            if max_pending_per_account > 0:
+                pending_cnt = int(
+                    (
+                        await db.execute(
+                            select(func.count(TaskQueueItem.id)).where(
+                                TaskQueueItem.account_id == acc.id,
+                                TaskQueueItem.status.in_(
+                                    (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+                                ),
+                            )
+                        )
+                    ).scalar()
+                    or 0
+                )
+                if pending_cnt >= max_pending_per_account:
+                    skipped_count += 1
+                    skipped_reasons.append(
+                        f"账号 {acc.id} 待执行队列已达上限（{max_pending_per_account} 条），已跳过本次入队"
+                    )
+                    continue
+
+            if (
+                conflict_policy == ConflictPolicy.BLOCK_WHEN_BUSY
+                and await AccountLockService.is_account_locked(db, acc.id, current_now)
+            ):
+                waiting_account_ids.append(acc.id)
 
             eligible_accounts.append(acc)
 
@@ -542,6 +565,12 @@ class TaskQueueService:
                 pause_keywords=snapshot.pause_keywords,
                 normalize_dot_prefix=bool(snapshot.normalize_dot_prefix),
                 end_time=snapshot.end_time,
+                daily_window_start=(
+                    snapshot.daily_window_start if respect_daily_window else None
+                ),
+                daily_window_end=(
+                    snapshot.daily_window_end if respect_daily_window else None
+                ),
                 max_attempts=1,
             )
             db.add(item)
@@ -562,6 +591,8 @@ class TaskQueueService:
             "enqueued_count": len(created_items),
             "skipped_count": skipped_count,
             "skipped_reasons": skipped_reasons,
+            "waiting_account_ids": waiting_account_ids,
+            "waiting_count": len(waiting_account_ids),
             "expired_date_completed": expired_date_completed,
         }
 
@@ -592,21 +623,58 @@ class TaskQueueService:
         return decoded
 
     @staticmethod
+    async def _get_max_pending_per_account(db: AsyncSession) -> int:
+        worker_settings = await SystemSettingService.get_worker_settings(db)
+        return max(int(worker_settings.queue_max_pending_per_account), 0)
+
+    @staticmethod
     async def find_candidates(
         db: AsyncSession,
         limit: int = 100,
     ) -> list[TaskQueueItem]:
         now = datetime.now(timezone.utc)
-        # 单条 SQL 过滤掉“同账号存在更早活跃记录”的行，以及被互斥锁占用的 block_when_busy 队列项。
-        earlier = aliased(TaskQueueItem)
-        no_earlier_active = ~exists().where(
-            earlier.account_id == TaskQueueItem.account_id,
-            earlier.id < TaskQueueItem.id,
-            earlier.status.in_(TaskQueueService.ACTIVE_STATUSES),
+        # CR-01 / CR-C02：拆分两条正交不变量并显式关联外层表，避免多层嵌套 EXISTS 产生笛卡尔 FROM：
+        # 条件 A：同账号存在任意其他 RUNNING 项一律阻塞（不限 ID 大小，确保解锁期间绝不越序双发）；
+        # 条件 B：更早待执行项仅当为 ignore_busy 或该更早项所属账号当前无有效互斥锁时阻塞后项（消除持锁队头阻塞）。
+        other = aliased(TaskQueueItem)
+        no_other_running = (
+            ~exists()
+            .where(
+                other.account_id == TaskQueueItem.account_id,
+                other.id != TaskQueueItem.id,
+                other.status == TaskQueueStatus.RUNNING,
+            )
+            .correlate(TaskQueueItem)
         )
-        not_exclusively_locked = ~exists().where(
-            AccountExclusiveLock.account_id == TaskQueueItem.account_id,
-            AccountExclusiveLock.expires_at > now,
+        earlier = aliased(TaskQueueItem)
+        earlier_not_exclusively_locked = (
+            ~exists()
+            .where(
+                AccountExclusiveLock.account_id == earlier.account_id,
+                AccountExclusiveLock.expires_at > now,
+            )
+            .correlate(earlier)
+        )
+        not_exclusively_locked = (
+            ~exists()
+            .where(
+                AccountExclusiveLock.account_id == TaskQueueItem.account_id,
+                AccountExclusiveLock.expires_at > now,
+            )
+            .correlate(TaskQueueItem)
+        )
+        no_earlier_blocking_pending = (
+            ~exists()
+            .where(
+                earlier.account_id == TaskQueueItem.account_id,
+                earlier.id < TaskQueueItem.id,
+                earlier.status.in_((TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)),
+                or_(
+                    earlier.conflict_policy != ConflictPolicy.BLOCK_WHEN_BUSY,
+                    earlier_not_exclusively_locked,
+                ),
+            )
+            .correlate(TaskQueueItem)
         )
         lock_allowed = or_(
             TaskQueueItem.account_id.is_(None),
@@ -620,7 +688,10 @@ class TaskQueueService:
                     (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
                 ),
                 TaskQueueItem.available_at <= now,
-                or_(TaskQueueItem.account_id.is_(None), no_earlier_active),
+                or_(
+                    TaskQueueItem.account_id.is_(None),
+                    and_(no_other_running, no_earlier_blocking_pending),
+                ),
                 lock_allowed,
             )
             .order_by(TaskQueueItem.id)
@@ -638,18 +709,45 @@ class TaskQueueService:
     async def _has_earlier_active_item(
         db: AsyncSession,
         item: TaskQueueItem,
+        *,
+        now: Optional[datetime] = None,
+        is_locked: Optional[bool] = None,
     ) -> bool:
         if item.account_id is None:
             return False
-        result = await db.execute(
+        # 条件 A：同账号存在任意其他 RUNNING 项一律阻塞（不限 ID 大小）
+        running_res = await db.execute(
             select(
                 exists().where(
                     TaskQueueItem.account_id == item.account_id,
-                    TaskQueueItem.id < item.id,
-                    TaskQueueItem.status.in_(TaskQueueService.ACTIVE_STATUSES),
+                    TaskQueueItem.id != item.id,
+                    TaskQueueItem.status == TaskQueueStatus.RUNNING,
                 )
             )
         )
+        if bool(running_res.scalar()):
+            return True
+
+        # 条件 B：检查更早的 PENDING/DELAYED 项（持锁时忽略更早等待中的 block_when_busy 项）
+        account_locked = (
+            is_locked
+            if is_locked is not None
+            else await AccountLockService.is_account_locked(
+                db, item.account_id, now or datetime.now(timezone.utc)
+            )
+        )
+        earlier_conds = [
+            TaskQueueItem.account_id == item.account_id,
+            TaskQueueItem.id < item.id,
+            TaskQueueItem.status.in_(
+                (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+            ),
+        ]
+        if account_locked:
+            earlier_conds.append(
+                TaskQueueItem.conflict_policy != ConflictPolicy.BLOCK_WHEN_BUSY
+            )
+        result = await db.execute(select(exists().where(*earlier_conds)))
         return bool(result.scalar())
 
     @staticmethod
@@ -690,21 +788,28 @@ class TaskQueueService:
                 return None
 
             available_at = _as_utc(item.available_at)
-            if (
-                (available_at is not None and available_at > now)
-                or await TaskQueueService._has_earlier_active_item(db, item)
+            if available_at is not None and available_at > now:
+                await db.rollback()
+                return None
+
+            account_locked = (
+                await AccountLockService.is_account_locked(db, item.account_id, now)
+                if item.account_id is not None
+                else False
+            )
+            if await TaskQueueService._has_earlier_active_item(
+                db, item, now=now, is_locked=account_locked
             ):
                 await db.rollback()
                 return None
 
             if (
-                item.account_id is not None
+                account_locked
                 and (item.conflict_policy or ConflictPolicy.BLOCK_WHEN_BUSY)
                 == ConflictPolicy.BLOCK_WHEN_BUSY
             ):
-                if await AccountLockService.is_account_locked(db, item.account_id, now):
-                    await db.rollback()
-                    return None
+                await db.rollback()
+                return None
 
             # CR-02：受管队列项在认领前校验版本与来源存活，失效则直接标 CANCELLED 不进入 RUNNING
             if item.managed_task_set_id is not None:
@@ -715,9 +820,38 @@ class TaskQueueService:
                     item.status = TaskQueueStatus.CANCELLED
                     item.completed_at = now
                     item.last_error = live_reason[:4000]
+                    await db.flush()
                     await TaskQueueService._schedule_next(db, item.account_id)
                     await db.commit()
                     return None
+
+            # R05：等待期间已超过 end_time 或跨出每日活跃窗口快照，收口为 CANCELLED 不进 RUNNING 不熔断
+            end_utc = _as_utc(item.end_time)
+            if end_utc is not None and now > end_utc:
+                item.status = TaskQueueStatus.CANCELLED
+                item.completed_at = now
+                item.last_error = "等待期间已超过任务结束时间，已自动取消"
+                await db.flush()
+                await TaskQueueService._schedule_next(db, item.account_id)
+                await db.commit()
+                return None
+
+            if (
+                item.daily_window_start
+                and item.daily_window_end
+                and not is_within_daily_window(
+                    item.daily_window_start, item.daily_window_end, now=now
+                )
+            ):
+                item.status = TaskQueueStatus.CANCELLED
+                item.completed_at = now
+                item.last_error = (
+                    f"等待期间已跨出任务每日活跃窗口（{item.daily_window_start}~{item.daily_window_end}），已自动取消"
+                )
+                await db.flush()
+                await TaskQueueService._schedule_next(db, item.account_id)
+                await db.commit()
+                return None
 
             item.status = TaskQueueStatus.RUNNING
             item.attempts += 1
@@ -1134,41 +1268,119 @@ class TaskQueueService:
         return random.uniform(settings.queue_delay_min, settings.queue_delay_max)
 
     @staticmethod
+    async def _pick_schedule_next_target_ids(
+        db: AsyncSession,
+        account_id: int,
+        now: datetime,
+    ) -> list[int]:
+        is_locked = await AccountLockService.is_account_locked(db, account_id, now)
+        if not is_locked:
+            first_id = (
+                await db.execute(
+                    select(TaskQueueItem.id)
+                    .where(
+                        TaskQueueItem.account_id == account_id,
+                        TaskQueueItem.status.in_(
+                            (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+                        ),
+                    )
+                    .order_by(TaskQueueItem.id.asc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            return [int(first_id)] if first_id is not None else []
+
+        ign_id = (
+            await db.execute(
+                select(TaskQueueItem.id)
+                .where(
+                    TaskQueueItem.account_id == account_id,
+                    TaskQueueItem.status.in_(
+                        (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+                    ),
+                    TaskQueueItem.conflict_policy != ConflictPolicy.BLOCK_WHEN_BUSY,
+                )
+                .order_by(TaskQueueItem.id.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        blk_id = (
+            await db.execute(
+                select(TaskQueueItem.id)
+                .where(
+                    TaskQueueItem.account_id == account_id,
+                    TaskQueueItem.status.in_(
+                        (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+                    ),
+                    TaskQueueItem.conflict_policy == ConflictPolicy.BLOCK_WHEN_BUSY,
+                )
+                .order_by(TaskQueueItem.id.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return sorted({int(tid) for tid in (ign_id, blk_id) if tid is not None})
+
+    @staticmethod
     async def _schedule_next(db: AsyncSession, account_id: Optional[int]) -> None:
         """
-        CR-04：推进同账号下一队列项时，严格保留原始错峰与限流顺延下界
+        CR-04 / CR-01 / CR-C01：推进同账号下一队列项时，严格保留原始错峰与限流顺延下界
         available_at = max(existing_available_at, now + queue_delay)。
+        账号持锁时同时对「最小 ID 可执行 ignore_busy 项」与「最小 ID 等待中 block_when_busy 项」
+        施加错峰下界；锁行时强制重验 account_id 与待执行状态并刷新实体（populate_existing），
+        若候选期间被并发取消/认领/清理，绝不复活终态项，而是重选真正队首。
         """
         if account_id is None:
             return
-        result = await db.execute(
-            select(TaskQueueItem)
-            .where(
-                TaskQueueItem.account_id == account_id,
-                TaskQueueItem.status.in_(
-                    (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
-                ),
-            )
-            .order_by(TaskQueueItem.id)
-            .limit(1)
-            .with_for_update()
-        )
-        next_item = result.scalar_one_or_none()
-        if not next_item:
-            return
+
+        locked_items: list[TaskQueueItem] = []
         now = datetime.now(timezone.utc)
+        for _ in range(5):
+            now = datetime.now(timezone.utc)
+            target_ids = await TaskQueueService._pick_schedule_next_target_ids(
+                db, account_id, now
+            )
+            if not target_ids:
+                return
+
+            result = await db.execute(
+                select(TaskQueueItem)
+                .where(
+                    TaskQueueItem.id.in_(target_ids),
+                    TaskQueueItem.account_id == account_id,
+                    TaskQueueItem.status.in_(
+                        (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+                    ),
+                )
+                .execution_options(populate_existing=True)
+                .order_by(TaskQueueItem.id.asc())
+                .with_for_update()
+            )
+            locked_items = list(result.scalars().all())
+            locked_id_set = {int(item.id) for item in locked_items}
+            if locked_id_set == set(target_ids):
+                break
+
+        valid_items = [
+            item
+            for item in locked_items
+            if item.account_id == account_id
+            and item.status in (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+        ]
+        if not valid_items:
+            return
         delay = await TaskQueueService._get_delay(db)
         min_allowed = now + timedelta(seconds=delay)
-        existing = _as_utc(next_item.available_at)
-        effective_available_at = (
-            max(existing, min_allowed) if existing is not None else min_allowed
-        )
-        next_item.available_at = effective_available_at
-        next_item.status = (
-            TaskQueueStatus.DELAYED
-            if effective_available_at > now
-            else TaskQueueStatus.PENDING
-        )
+        for next_item in valid_items:
+            existing = _as_utc(next_item.available_at)
+            effective_available_at = (
+                max(existing, min_allowed) if existing is not None else min_allowed
+            )
+            next_item.available_at = effective_available_at
+            next_item.status = (
+                TaskQueueStatus.DELAYED
+                if effective_available_at > now
+                else TaskQueueStatus.PENDING
+            )
 
     @staticmethod
     async def complete(
@@ -1289,26 +1501,39 @@ class TaskQueueService:
         db: AsyncSession,
         account_ids: list[int],
         reason: str = "协同剧本独占加锁取消冲突待执行任务",
+        *,
+        item_ids: Optional[Iterable[int]] = None,
     ) -> int:
-        if not account_ids:
+        sorted_account_ids = sorted({int(aid) for aid in account_ids if aid is not None})
+        if not sorted_account_ids:
             return 0
-        res = await db.execute(
-            update(TaskQueueItem)
-            .where(
-                TaskQueueItem.account_id.in_(account_ids),
+        target_item_ids: Optional[list[int]] = None
+        if item_ids is not None:
+            target_item_ids = sorted({int(iid) for iid in item_ids if iid is not None})
+            if not target_item_ids:
+                return 0
+        async with account_row_serial_guard(sorted_account_ids):
+            await lock_db_rows_in_order(db, account_ids=sorted_account_ids)
+            conditions = [
+                TaskQueueItem.account_id.in_(sorted_account_ids),
                 TaskQueueItem.conflict_policy == ConflictPolicy.BLOCK_WHEN_BUSY,
                 TaskQueueItem.status.in_(
                     (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
                 ),
+            ]
+            if target_item_ids is not None:
+                conditions.append(TaskQueueItem.id.in_(target_item_ids))
+            res = await db.execute(
+                update(TaskQueueItem)
+                .where(*conditions)
+                .values(
+                    status=TaskQueueStatus.CANCELLED,
+                    completed_at=datetime.now(timezone.utc),
+                    last_error=reason[:4000],
+                )
             )
-            .values(
-                status=TaskQueueStatus.CANCELLED,
-                completed_at=datetime.now(timezone.utc),
-                last_error=reason[:4000],
-            )
-        )
-        await db.commit()
-        return int(res.rowcount or 0)
+            await db.commit()
+            return int(res.rowcount or 0)
 
     @staticmethod
     async def cancel_item(
@@ -1436,18 +1661,12 @@ class TaskQueueService:
                     await db.commit()
                     return False, "受管任务不可重试：一次性定时任务已过期", source
 
-            # CR-C05：复用互斥锁冲突检查与活跃队列去重（防双击同一失败项生成多条重复待发）
+            # R02 / CR-03：允许持剧本锁时重试入队等待；开启去重时统一检查完整 ACTIVE_STATUSES（含 RUNNING）
             effective_conflict_policy = (
                 source.conflict_policy
                 or (task_row.conflict_policy if task_row is not None else None)
                 or ConflictPolicy.BLOCK_WHEN_BUSY
             )
-            if (
-                effective_conflict_policy == ConflictPolicy.BLOCK_WHEN_BUSY
-                and source.account_id is not None
-                and await AccountLockService.is_account_locked(db, source.account_id, now)
-            ):
-                return False, "关联账号正被协同剧本互斥锁占用，暂不可重试", source
 
             if source.task_id is not None and source.account_id is not None:
                 should_dedup = (
@@ -1458,22 +1677,47 @@ class TaskQueueService:
                     else True
                 )
                 if should_dedup:
-                    dup_statuses = (
-                        TaskQueueService.ACTIVE_STATUSES
-                        if source.managed_task_set_id is not None
-                        else (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
-                    )
                     dup_res = await db.execute(
                         select(TaskQueueItem.id)
                         .where(
                             TaskQueueItem.task_id == source.task_id,
                             TaskQueueItem.account_id == source.account_id,
-                            TaskQueueItem.status.in_(dup_statuses),
+                            TaskQueueItem.status.in_(TaskQueueService.ACTIVE_STATUSES),
                         )
                         .limit(1)
                     )
                     if dup_res.scalar_one_or_none() is not None:
                         return False, "该任务已存在待执行或执行中的队列记录，去重跳过重复重试", source
+
+            # R06：单账号待执行队列上限检查（0 表示不限制）
+            if source.account_id is not None:
+                max_pending_per_account = await TaskQueueService._get_max_pending_per_account(db)
+                if max_pending_per_account > 0:
+                    pending_cnt = int(
+                        (
+                            await db.execute(
+                                select(func.count(TaskQueueItem.id)).where(
+                                    TaskQueueItem.account_id == source.account_id,
+                                    TaskQueueItem.status.in_(
+                                        (TaskQueueStatus.PENDING, TaskQueueStatus.DELAYED)
+                                    ),
+                                )
+                            )
+                        ).scalar()
+                        or 0
+                    )
+                    if pending_cnt >= max_pending_per_account:
+                        return (
+                            False,
+                            f"账号待执行队列已达上限（{max_pending_per_account} 条），暂不可重试",
+                            source,
+                        )
+
+            is_waiting_playbook = (
+                effective_conflict_policy == ConflictPolicy.BLOCK_WHEN_BUSY
+                and source.account_id is not None
+                and await AccountLockService.is_account_locked(db, source.account_id, now)
+            )
 
             new_item = TaskQueueItem(
                 task_id=source.task_id,
@@ -1496,6 +1740,8 @@ class TaskQueueService:
                 pause_keywords=source.pause_keywords,
                 normalize_dot_prefix=bool(source.normalize_dot_prefix),
                 end_time=source.end_time,
+                daily_window_start=None,
+                daily_window_end=None,
                 max_attempts=1,
             )
             db.add(new_item)
@@ -1511,7 +1757,15 @@ class TaskQueueService:
                 )
                 .where(TaskQueueItem.id == new_id)
             )
-            return True, "已重新加入任务队列", loaded.scalar_one()
+            return (
+                True,
+                (
+                    "账号正在执行协同剧本，已重新加入队列，将在剧本结束后自动发送"
+                    if is_waiting_playbook
+                    else "已重新加入任务队列"
+                ),
+                loaded.scalar_one(),
+            )
         except Exception:
             await db.rollback()
             raise
