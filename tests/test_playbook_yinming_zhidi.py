@@ -3227,7 +3227,8 @@ async def test_e2e_yinming_three_screenshots_retry_and_ghost_mist_exit(monkeypat
             await db.commit()
             pb_id = pb.id
 
-        # 场景 A：完整三图实录回放（第 5/6 步真实布局：左=死路, 中=活路, 右=阴魂）
+        # 场景 A1：三图真实布局（左=死路, 中=活路, 右=阴魂）-> 左/中平票时优先 default_value="中"，首次即一击必中、0 掉血通关
+        # 场景 A2：对称合法布局（左=活路, 中=死路, 右=阴魂）-> 首次选「中」踩死路回 ...... 并留步重发 -> 自动排除「中」第二次 100% 选「左」通关
         screenshot_step5_prompt_8 = (
             "【阴冥 第5/6步】一头小兽从你袖中钻出，冲着雾里的阴兽低吼——阴兽的精魂被它一口吞下。\n"
             "辨路者：死路在阴魂的左手边。感魂者：阴魂在两侧的某一条路上。\n"
@@ -3241,6 +3242,88 @@ async def test_e2e_yinming_three_screenshots_retry_and_ghost_mist_exit(monkeypat
         prompts_a = list(REAL_MIST_PROMPTS)
         prompts_a[4] = screenshot_step5_prompt_8
 
+        bus_a1 = _YinmingFakeBus(tracker=tracker)
+        bus_a1.register_account(1, 1001, "ccahen", "韩立")
+        bus_a1.register_account(2, 1002, "wanglaoban12139", "南宫婉")
+        st_a1 = {"mist_step": 1, "boss_idx": 0, "step5_attempts": 0}
+
+        def _on_send_a1(b: _YinmingFakeBus, aid: int, mid: int, txt: str):
+            if txt == ".阴冥之地":
+                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+            elif txt == ".同入阴冥":
+                b.post_bot_message(REAL_JOIN_REPLY, reply_to_msg_id=mid)
+                b.post_bot_message(REAL_INTRO_BROADCAST_LEADER_SOUL)
+                b.post_bot_message(prompts_a[0])
+            elif txt.startswith(".往 "):
+                chosen = txt.split(" ", 1)[1].strip()
+                cur_step = st_a1["mist_step"]
+                if cur_step == 5:
+                    st_a1["step5_attempts"] += 1
+                    assert chosen == "中", "左/中平票时应优先 default_value=『中』，一击必中三图真实活路"
+                b.post_bot_message("你迈步走了过去。", reply_to_msg_id=mid)
+                if cur_step < 6:
+                    b.post_bot_message(f"@ccahen 选了{chosen}边——雾气渐淡，路是通的。")
+                    st_a1["mist_step"] += 1
+                    b.post_bot_message(prompts_a[cur_step])
+                else:
+                    b.post_bot_message(
+                        f"@ccahen 选了{chosen}边——雾气渐淡，路是通的。\n"
+                        "雾散了一角，前面就是暴风山。山顶站着一个人：温天仁。"
+                    )
+                    b.post_bot_message(REAL_BOSS_PROMPTS[0])
+            elif txt.startswith(".应招 "):
+                cur_b = st_a1["boss_idx"]
+                st_a1["boss_idx"] += 1
+                if cur_b < 2:
+                    b.post_bot_message("你接下了这一招。", reply_to_msg_id=mid)
+                    b.post_bot_message(REAL_BOSS_PROMPTS[cur_b + 1])
+                else:
+                    b.post_bot_message("温天仁倒下了。", reply_to_msg_id=mid)
+                    b.post_bot_message(REAL_SETTLE_BROADCAST)
+
+        bus_a1.on_send = _on_send_a1
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s, b=bus_a1: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+        )
+        run_a1 = await PlaybookExecutor().trigger_run(pb_id, 1, tracker, wait_completion=True)
+        assert run_a1 is not None
+        assert run_a1.status == PlaybookRunStatus.COMPLETED
+        assert st_a1["step5_attempts"] == 1
+
+        # 场景 B（在 1/2 配额时执行）：踩错直接阳气耗尽「被鬼雾送出」-> early_exit 捕获并判 FAILED，不扣本地周配额
+        bus_b = _YinmingFakeBus(tracker=tracker)
+        bus_b.register_account(1, 1001, "ccahen", "韩立")
+        bus_b.register_account(2, 1002, "wanglaoban12139", "南宫婉")
+
+        def _on_send_b(b: _YinmingFakeBus, aid: int, mid: int, txt: str):
+            if txt == ".阴冥之地":
+                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
+            elif txt == ".同入阴冥":
+                b.post_bot_message(REAL_JOIN_REPLY, reply_to_msg_id=mid)
+                b.post_bot_message(REAL_INTRO_BROADCAST_LEADER_SOUL)
+                b.post_bot_message(screenshot_step5_prompt_8.replace("第5/6步", "第1/6步"))
+            elif txt.startswith(".往 "):
+                b.post_bot_message("......", reply_to_msg_id=mid)
+                b.post_bot_message("【阴冥之地】阳气归零，你们被鬼雾送出了荒原。")
+
+        bus_b.on_send = _on_send_b
+        monkeypatch.setattr(
+            me_module.telethon_manager,
+            "get_client",
+            lambda s, b=bus_b: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
+        )
+
+        run_b = await PlaybookExecutor().trigger_run(pb_id, 1, tracker, wait_completion=True)
+        assert run_b is not None
+        assert run_b.status == PlaybookRunStatus.FAILED
+        async with raw_factory() as db:
+            pb_db = (await db.execute(select(Playbook).where(Playbook.id == pb_id))).scalar_one()
+            q_mid = await get_playbook_quota_status(db, pb_db)
+            assert q_mid.used_count == 1
+
+        # 场景 A2：对称合法布局（左=活路, 中=死路, 右=阴魂）-> 首次平票优先选「中」踩死路 -1，留步排除「中」第二次 100% 选「左」通关
         bus_a = _YinmingFakeBus(tracker=tracker)
         bus_a.register_account(1, 1001, "ccahen", "韩立")
         bus_a.register_account(2, 1002, "wanglaoban12139", "南宫婉")
@@ -3259,13 +3342,13 @@ async def test_e2e_yinming_three_screenshots_retry_and_ghost_mist_exit(monkeypat
                 if cur_step == 5:
                     st_a["step5_attempts"] += 1
                     assert chosen != "右", "绝不能在第 5/6 步误选阴魂所在槽位『右』"
-                    if chosen == "左":
-                        # 踩死路：Bot 直回 ...... 并留在第 5/6 步重发 7/8 阳气题面
+                    if chosen == "中":
+                        # 对称合法布局（中=死路, 左=活路）：首次选中踩死路，Bot 直回 ...... 并留在第 5/6 步重发 7/8 阳气题面
                         b.post_bot_message("......", reply_to_msg_id=mid)
-                        b.post_bot_message("@ccahen 选了左边——前面是死路，阳气 -1（剩 7/8）。")
+                        b.post_bot_message("@ccahen 选了中边——前面是死路，阳气 -1（剩 7/8）。")
                         b.post_bot_message(screenshot_step5_prompt_7)
                         return
-                    assert chosen == "中"
+                    assert chosen == "左"
                 b.post_bot_message("你迈步走了过去。", reply_to_msg_id=mid)
                 if cur_step < 6:
                     b.post_bot_message(f"@ccahen 选了{chosen}边——雾气渐淡，路是通的。")
@@ -3305,8 +3388,8 @@ async def test_e2e_yinming_three_screenshots_retry_and_ghost_mist_exit(monkeypat
             (1, ".往 左"),  # 第 2 步
             (1, ".往 中"),  # 第 3 步
             (1, ".往 中"),  # 第 4 步
-            (1, ".往 左"),  # 第 5 步第 1 次（50/50 0%阴魂 -> 踩死路 -1）
-            (1, ".往 中"),  # 第 5 步第 2 次（自动排除左 -> 100% 选中通关）
+            (1, ".往 中"),  # 第 5 步第 1 次（50/50 0%阴魂，平票优先中 -> 踩死路 -1）
+            (1, ".往 左"),  # 第 5 步第 2 次（自动排除中 -> 100% 选左通关）
             (1, ".往 中"),  # 第 6 步（重置 tried_directions 后一次通关）
             (1, ".应招 下压"),
             (1, ".应招 不动"),
@@ -3329,47 +3412,21 @@ async def test_e2e_yinming_three_screenshots_retry_and_ghost_mist_exit(monkeypat
             step5_a1 = json.loads(step_rows[4].extracted_vars_json or "{}")
             step5_a2 = json.loads(step_rows[5].extracted_vars_json or "{}")
             step6_a1 = json.loads(step_rows[6].extracted_vars_json or "{}")
-            assert step5_a1["chosen_direction"] == "左"
+            assert step5_a1["chosen_direction"] == "中"
             assert step5_a1["excluded_slots"] == []
             assert step5_a1["slot_expected_costs"] == {"左": 0.5, "中": 0.5, "右": 2.0}
-            assert step5_a2["chosen_direction"] == "中"
-            assert step5_a2["excluded_slots"] == ["左"]
+            assert step5_a2["chosen_direction"] == "左"
+            assert step5_a2["excluded_slots"] == ["中"]
             assert step5_a2["confidence"] == 1.0
-            assert step5_a2["slot_expected_costs"] == {"左": 1.0, "中": 0.0, "右": 2.0}
+            assert step5_a2["slot_expected_costs"] == {"左": 0.0, "中": 1.0, "右": 2.0}
             assert step6_a1["chosen_direction"] == "中"
             assert step6_a1["excluded_slots"] == []
 
-        # 场景 B：踩错直接阳气耗尽「被鬼雾送出」-> early_exit 捕获并判 FAILED，不扣本地周配额
-        bus_b = _YinmingFakeBus(tracker=tracker)
-        bus_b.register_account(1, 1001, "ccahen", "韩立")
-        bus_b.register_account(2, 1002, "wanglaoban12139", "南宫婉")
-
-        def _on_send_b(b: _YinmingFakeBus, aid: int, mid: int, txt: str):
-            if txt == ".阴冥之地":
-                b.post_bot_message(REAL_OPEN_REPLY, reply_to_msg_id=mid)
-            elif txt == ".同入阴冥":
-                b.post_bot_message(REAL_JOIN_REPLY, reply_to_msg_id=mid)
-                b.post_bot_message(REAL_INTRO_BROADCAST_LEADER_SOUL)
-                b.post_bot_message(screenshot_step5_prompt_8.replace("第5/6步", "第1/6步"))
-            elif txt.startswith(".往 "):
-                b.post_bot_message("......", reply_to_msg_id=mid)
-                b.post_bot_message("【阴冥之地】阳气归零，你们被鬼雾送出了荒原。")
-
-        bus_b.on_send = _on_send_b
-        monkeypatch.setattr(
-            me_module.telethon_manager,
-            "get_client",
-            lambda s, b=bus_b: asyncio.sleep(0, result=b.make_client(int(s[-1]))),
-        )
-
-        run_b = await PlaybookExecutor().trigger_run(pb_id, 1, tracker, wait_completion=True)
-        assert run_b is not None
-        assert run_b.status == PlaybookRunStatus.FAILED
         async with raw_factory() as db:
             pb_db = (await db.execute(select(Playbook).where(Playbook.id == pb_id))).scalar_one()
             q_after = await get_playbook_quota_status(db, pb_db)
-            # 仅场景 A COMPLETED 计 1 次，场景 B FAILED 不扣周配额
-            assert q_after.used_count == 1
+            # 场景 A1 与 A2 两次 COMPLETED 计 2 次，场景 B FAILED 不扣周配额
+            assert q_after.used_count == 2
     finally:
         await engine.dispose()
 
@@ -3628,9 +3685,9 @@ async def test_official_rules_boss_variants_mist_two_sides_early_exit_and_only_p
 
     # 1. 迷雾「哪两边之一」正反顺序与最左/中间/左路等变体，单点 at 不误抢
     mist_variant_cases = [
-        ("辨路者：死路在中间或最左。感魂者：阴魂在右路。", "左", 0.5),  # dead in {左,中}, ghost=右 => 左/中 50/50 均 0% 阴魂
-        ("辨路者：死路在右路或中路。感魂者：阴魂在最左。", "中", 0.5),  # dead in {中,右}, ghost=左 => 中/右 50/50 均 0% 阴魂
-        ("辨路者：死路在右、左之一。感魂者：阴魂在右路或中路。", "左", 0.3333),  # 3解各1次活路，左 0% 踩阴魂(E=0.6667)最优
+        ("辨路者：死路在中间或最左。感魂者：阴魂在右路。", "中", 0.5),  # dead in {左,中}, ghost=右 => 左/中 50/50 均 0% 阴魂，平票优先默认「中」
+        ("辨路者：死路在右路或中路。感魂者：阴魂在最左。", "中", 0.5),  # dead in {中,右}, ghost=左 => 中/右 50/50 均 0% 阴魂，平票优先默认「中」
+        ("辨路者：死路在右、左之一。感魂者：阴魂在右路或中路。", "左", 0.3333),  # 3解各1次活路，左 0% 踩阴魂(E=0.6667)最优（不受默认「中」干扰）
         ("辨路者：死路不在最左。感魂者：阴魂不在最左。", "左", 1.0),
         ("辨路者：死路守在左路或右路。感魂者：阴魂在左路与右路之间。", "中", 1.0),
     ]
@@ -3659,6 +3716,36 @@ async def test_official_rules_boss_variants_mist_two_sides_early_exit_and_only_p
         )
         assert res["chosen_slot"] == exp_slot, f"{prompt_txt} => {res}"
         assert res["confidence"] == exp_conf, f"{prompt_txt} => {res}"
+
+    # 1b. 非法 default_value 与不在平票集内的 default_value 安全回退至槽位序，不受注入影响
+    res_bad_default = solve_permutation_constraints(
+        slots=["左", "中", "右"],
+        entities=["dead", "ghost", "safe"],
+        query_entity="safe",
+        active_constraints=[
+            {"op": "before", "entity": "dead", "ref_entity": "ghost"},
+            {"op": "in_slots", "entity": "ghost", "slots": ["左", "右"]},
+        ],
+        entity_costs={"safe": 0, "dead": 1, "ghost": 2},
+        tie_breaker="highest_frequency",
+        default_value="非法\n.转账",
+        on_unsatisfiable="use_default",
+    )
+    assert res_bad_default["chosen_slot"] == "左"
+    res_pref_mid = solve_permutation_constraints(
+        slots=["左", "中", "右"],
+        entities=["dead", "ghost", "safe"],
+        query_entity="safe",
+        active_constraints=[
+            {"op": "before", "entity": "dead", "ref_entity": "ghost"},
+            {"op": "in_slots", "entity": "ghost", "slots": ["左", "右"]},
+        ],
+        entity_costs={"safe": 0, "dead": 1, "ghost": 2},
+        tie_breaker="highest_frequency",
+        default_value="中",
+        on_unsatisfiable="use_default",
+    )
+    assert res_pref_mid["chosen_slot"] == "中"
 
     # 2. 暴风山「两式之一」与单招/排除无引号/或/还是等全部变体
     boss_variant_cases = [

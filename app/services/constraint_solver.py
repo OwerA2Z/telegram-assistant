@@ -329,17 +329,35 @@ def solve_permutation_constraints(
             clean_slots[i]: round(cost_sums[i] / total_perms, 4) for i in range(n)
         }
 
+    preferred_default_idx: Optional[int] = None
+    if type(default_value) is str:
+        cleaned_default = default_value.strip()
+        if cleaned_default in slot_to_idx:
+            preferred_default_idx = slot_to_idx[cleaned_default]
+
     candidate_indices = [i for i in range(n) if i not in excluded_indices]
     if tie_breaker == "first_slot":
         best_idx = next(i for i in candidate_indices if counts[i] > 0)
     elif cost_sums is not None:
-        # 传入 entity_costs 时按 (期望代价升序, 目标实体频次降序, 槽位序号升序) 确定性择优
+        # 传入 entity_costs 时按 (期望代价升序, 目标实体频次降序, 是否为合法默认槽位, 槽位序号升序) 确定性择优
         best_idx = min(
             candidate_indices,
-            key=lambda i: (cost_sums[i], -counts[i], i),
+            key=lambda i: (
+                cost_sums[i],
+                -counts[i],
+                0 if (preferred_default_idx is not None and i == preferred_default_idx) else 1,
+                i,
+            ),
         )
     else:
-        best_idx = max(candidate_indices, key=lambda i: counts[i])
+        best_idx = min(
+            candidate_indices,
+            key=lambda i: (
+                -counts[i],
+                0 if (preferred_default_idx is not None and i == preferred_default_idx) else 1,
+                i,
+            ),
+        )
 
     chosen = clean_slots[best_idx]
     confidence = round(counts[best_idx] / len(valid_perms), 4)
