@@ -2,8 +2,8 @@
   "schema_version": "1.0",
   "pack_name": "凡人修仙助手·仅天澜草原更新包",
   "defaults": {
-    "group_name": "修仙",
-    "bot_identifier": "hantianzun*_bot",
+    "group_name": "修仙主群",
+    "bot_identifier": "@your_xiuxian_bot",
     "normalize_dot_prefix": true,
     "human_verify_keywords": [
       "自证",
@@ -17,8 +17,8 @@
       "code": "dungeon_tianlan_caoyuan",
       "name": "天澜草原（3-5人动态组队+蹭车兼容+弱哨自动斩哨+收兽）",
       "description": "3-5人跨主魂周常副本（每主魂每周2次有奖，元婴以上），支持动态组队与我方开团允许群内路人 .同行 蹭车：队长（大号）发 .天澜草原 集结（wait_reply=45s 兼容开团双回复延迟，精准识别「天澜草原有奖次数已用完」冷却单号）-> 我方副本小号（默认 min_count=2、limit=4，按需可调至 1 支持2号带路人）依次 .同行（wait_reply=40s）并将实际入队账号写入 joined_members/party_all（防路人抢坑致末尾小号入队失败误中止；未满5人等120秒自动启程，满5人约25-30秒自动启程）-> 三座圣殿（白狼/青羊/金鹰）仅实际入队的我方账号(party_all)投票：默认 vars.shrine_action=auto，严格按完整已验证题面识别真弱哨「前方是白狼/青羊/金鹰圣殿。殿前只拴着两匹马，炊烟也淡。」发 .斩哨（踪迹+0并搜刮灵石），念经强哨陷阱/马蹄印/钟声及任何未知/共享前缀变体统一稳妥 .潜行，亦支持显式覆写 .潜行/.斩哨，放宽窗口与等待超时（wait_shrine_prompt=210s、shrine_window/batch=120s、vote_shrine.wait_reply=40s）兼容90秒满倒计时与迟读抖动 -> 圣女追杀阶段（wait_saintess_pursuit=180s、lure_window/batch=90s）队长尝试 .诱敌（wait_reply=80s 覆盖60s满倒计时播报+冗余）并写入 lure_actor，若被路人抢发 .诱敌 则不误中止且由 wait_beast_prompt 无损接住第1回合 -> 以鼎收兽阶段（wait_beast_prompt=150s、beast_window/batch=90s、出招 wait_reply=40s）按 lure_actor_count 与 joined_members_count 互斥分流（队长诱敌成功仅 joined_members 出招，路人抢诱敌或无人诱敌时含队长在内的 party_all 正常参与，0小号入队且队长已诱敌时静候结算；兼容3-5动态回合、气势归0提前收兽及「阵脚散了」「败退而归」即时早退判失败，自动识别遁地->.封地 / 扑击->.闪避 / 长啸低鸣->.稳心，未知动作回退 vars.default_beast_action）-> 等待【天澜草原】收兽而归结算（wait_final_settle=150s，互斥锁 TTL 1500s）。常规5人满5回合41条玩家消息（静态容量评估含诱敌失败补位分支最坏46条、单号最多10条），建议在后台「系统设置 → 发送限流」调高单群与全局限流（如 >=50 或 0 不限）并同群错峰单开。",
-      "group_name": "修仙",
-      "bot_identifier": "hantianzun*_bot",
+      "group_name": "修仙主群",
+      "bot_identifier": "@your_xiuxian_bot",
       "trigger_type": "manual",
       "quota_period": "weekly",
       "quota_max_runs": 2,

@@ -289,7 +289,7 @@ class _TianlanFakeBus:
         self,
         *,
         bot_user_id: int = 99002,
-        bot_username: str = "hantianzun_bot",
+        bot_username: str = "your_xiuxian_bot",
         tracker: Optional[_TrackingSessionFactory] = None,
         wall_clock=None,
     ):
@@ -499,16 +499,16 @@ async def test_tianlan_pack_consistency_and_api_import_export_roundtrip():
     only_raw = _load_only_pack_dict()
     full_raw = _load_full_template_dict()
 
-    # 独立包默认群名与 Bot 标识约定核查
-    assert only_raw["defaults"]["group_name"] == "修仙"
-    assert only_raw["defaults"]["bot_identifier"] == "hantianzun*_bot"
+    # 独立包通用默认群名与 Bot 占位符核查
+    assert only_raw["defaults"]["group_name"] == "修仙主群"
+    assert only_raw["defaults"]["bot_identifier"] == "@your_xiuxian_bot"
     assert only_raw["tasks"] == []
     assert len(only_raw["playbooks"]) == 1
 
-    # 独立包与总模板中的 dungeon_tianlan_caoyuan 必须完全一致，且均显式绑定目标群与 Bot
+    # 独立包与总模板中的 dungeon_tianlan_caoyuan 必须完全一致，且均使用通用目标群与 Bot 占位符
     pb_only = only_raw["playbooks"][0]
-    assert pb_only["group_name"] == "修仙"
-    assert pb_only["bot_identifier"] == "hantianzun*_bot"
+    assert pb_only["group_name"] == "修仙主群"
+    assert pb_only["bot_identifier"] == "@your_xiuxian_bot"
     pb_in_full = [
         p for p in full_raw["playbooks"] if p["code"] == "dungeon_tianlan_caoyuan"
     ]
@@ -567,9 +567,9 @@ async def test_tianlan_pack_consistency_and_api_import_export_roundtrip():
             assert len(exp_data["playbooks"]) == 1
             tl_exp = exp_data["playbooks"][0]
             assert tl_exp["code"] == "dungeon_tianlan_caoyuan"
-            assert tl_exp["group_id"] == 1
-            assert tl_exp["group_name"] == "修仙"
-            assert tl_exp["bot_identifier"] == "hantianzun*_bot"
+            assert tl_exp["group_id"] == 2
+            assert tl_exp["group_name"] == "修仙主群"
+            assert tl_exp["bot_identifier"] == "@your_xiuxian_bot"
             assert tl_exp["quota_period"] == "weekly"
             assert tl_exp["quota_max_runs"] == 2
             assert tl_exp["quota_reset_time"] == "00:00"
@@ -602,7 +602,7 @@ async def test_tianlan_pack_consistency_and_api_import_export_roundtrip():
                 == len(full_raw["playbooks"])
             )
 
-            # 5) 总模板导出验证全量往返无损：天澜草原仍保持「修仙」/hantianzun*_bot，旧剧本仍继承全局默认
+            # 5) 总模板导出验证全量往返无损：天澜草原与历史剧本均保持通用占位符「修仙主群」/@your_xiuxian_bot
             resp_full_exp = await client.get("/api/command-sets/export")
             assert resp_full_exp.status_code == 200
             full_exp = resp_full_exp.json()["data"]
@@ -611,9 +611,9 @@ async def test_tianlan_pack_consistency_and_api_import_export_roundtrip():
             exp_by_code = {p["code"]: p for p in full_exp["playbooks"]}
             assert "dungeon_tianlan_caoyuan" in exp_by_code
             tl_after_full = exp_by_code["dungeon_tianlan_caoyuan"]
-            assert tl_after_full["group_id"] == 1
-            assert tl_after_full["group_name"] == "修仙"
-            assert tl_after_full["bot_identifier"] == "hantianzun*_bot"
+            assert tl_after_full["group_id"] == 2
+            assert tl_after_full["group_name"] == "修仙主群"
+            assert tl_after_full["bot_identifier"] == "@your_xiuxian_bot"
             # 历史剧本保留总模板全局默认语义
             ym_after_full = exp_by_code["dungeon_yinming_zhidi"]
             assert ym_after_full["group_id"] == 2
@@ -1147,8 +1147,8 @@ async def _run_tianlan_e2e_scenario(
         engine, raw_factory = await _make_db()
         tl_pb = _load_tianlan_playbook_dict()
         # 剥离导入包级 group_name（由 CommandSetService 映射到 group_id），保留剧本自身 bot_identifier
-        assert tl_pb.pop("group_name") == "修仙"
-        assert tl_pb.get("bot_identifier") == "hantianzun*_bot"
+        assert tl_pb.pop("group_name") == "修仙主群"
+        assert tl_pb.get("bot_identifier") == "@your_xiuxian_bot"
         tl_pb["steps"] = _shorten_step_delays(tl_pb["steps"])
         tl_pb["roles"]["leader"]["selector"] = {
             "mode": "explicit",
@@ -1537,8 +1537,8 @@ async def test_e2e_quota_exhausted_account_cooldown_isolation(monkeypatch):
     tracker = _TrackingSessionFactory(raw_factory)
     try:
         tl_pb = _load_tianlan_playbook_dict()
-        assert tl_pb.pop("group_name") == "修仙"
-        assert tl_pb.get("bot_identifier") == "hantianzun*_bot"
+        assert tl_pb.pop("group_name") == "修仙主群"
+        assert tl_pb.get("bot_identifier") == "@your_xiuxian_bot"
         tl_pb["steps"] = _shorten_step_delays(tl_pb["steps"])
         tl_pb["roles"]["leader"]["selector"] = {
             "mode": "explicit",
@@ -1743,8 +1743,8 @@ async def _create_custom_tianlan_playbook(
     override_lure_reply_timeout: Optional[float] = None,
 ) -> int:
     tl_pb = _load_tianlan_playbook_dict()
-    assert tl_pb.pop("group_name") == "修仙"
-    assert tl_pb.get("bot_identifier") == "hantianzun*_bot"
+    assert tl_pb.pop("group_name") == "修仙主群"
+    assert tl_pb.get("bot_identifier") == "@your_xiuxian_bot"
     tl_pb["steps"] = _shorten_step_delays(tl_pb["steps"])
     if override_wait_timeout is not None:
         for st in tl_pb["steps"]:
@@ -3003,7 +3003,7 @@ async def test_e2e_full_countdown_lure_broadcast_with_announcement_lag_and_windo
     tracker = _TrackingSessionFactory(raw_factory)
     try:
         tl_pb = _load_tianlan_playbook_dict()
-        assert tl_pb.pop("group_name") == "修仙"
+        assert tl_pb.pop("group_name") == "修仙主群"
         tl_pb["steps"] = _strip_member_delays_preserve_timeouts(tl_pb["steps"])
         tl_pb["roles"]["leader"]["selector"] = {"mode": "explicit", "account_ids": [1]}
         tl_pb["roles"]["members"]["selector"] = {"mode": "explicit", "account_ids": [2, 3, 4, 5]}
@@ -3190,7 +3190,7 @@ async def test_e2e_full_countdown_passerby_steals_lure_silent_timeout_80s_and_be
     tracker = _TrackingSessionFactory(raw_factory)
     try:
         tl_pb = _load_tianlan_playbook_dict()
-        assert tl_pb.pop("group_name") == "修仙"
+        assert tl_pb.pop("group_name") == "修仙主群"
         tl_pb["steps"] = _strip_member_delays_preserve_timeouts(tl_pb["steps"])
         tl_pb["roles"]["leader"]["selector"] = {"mode": "explicit", "account_ids": [1]}
         tl_pb["roles"]["members"]["selector"] = {"mode": "explicit", "account_ids": [2, 3]}
