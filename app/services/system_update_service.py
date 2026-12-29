@@ -11,7 +11,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.security import is_system_update_allowed_user
-from app.core.version import get_app_git_sha, get_version_info
+from app.core.version import (
+    HEX40_PATTERN,
+    SEMVER_TAG_PATTERN,
+    get_app_git_sha,
+    get_raw_app_version,
+    get_version_info,
+    is_exact_semver_tag,
+)
 from app.models.admin_user import AdminUser
 from app.services.maintenance_state import MaintenanceState, maintenance_gate
 
@@ -19,6 +26,124 @@ PRE_SWITCH_FAILED_STAGES = frozenset({"preflight", "fetching", "building"})
 ACTIVE_UPDATER_STATUSES = frozenset(
     {"queued", "preflight", "fetching", "building", "switching", "health_checking"}
 )
+VALID_UPDATE_CHANNELS = frozenset({"tag", "branch"})
+
+
+def _resolve_container_channel(cfg: Any) -> str:
+    raw = str(getattr(cfg, "SYSTEM_UPDATE_CHANNEL", "tag") or "tag").strip().lower()
+    return raw if raw in VALID_UPDATE_CHANNELS else "tag"
+
+
+def _classify_updater_protocol(
+    health_payload: Optional[dict[str, Any]],
+    container_channel: str,
+) -> dict[str, Any]:
+    """
+    CR-P03：三态区分宿主机更新器协议（不可达 / 旧协议缺合法 channel / 合法新通道）：
+    - 不可达：updater_channel=None, updater_legacy_protocol=False, channel=container_channel
+    - 旧协议（缺合法 channel）：明确标为 legacy_branch（绝不误填默认 tag）；
+      若容器为 tag 则标 channel_mismatch=True 并在 /check 与 /apply 双端拦截；
+      若容器为 branch 则向后兼容放行并附升级建议。
+    - 新通道：以宿主机 channel 为权威，若与容器通道不一致则标 channel_mismatch=True。
+    """
+    if health_payload is None:
+        return {
+            "channel": container_channel,
+            "updater_channel": None,
+            "updater_legacy_protocol": False,
+            "channel_mismatch": False,
+            "channel_mismatch_warning": None,
+        }
+
+    raw_ch = health_payload.get("channel")
+    normalized_ch = raw_ch.strip().lower() if isinstance(raw_ch, str) else ""
+    if normalized_ch not in VALID_UPDATE_CHANNELS:
+        if container_channel == "tag":
+            warning = (
+                "检测到宿主机更新器仍为旧版本（仅支持分支模式，尚未切换到双通道协议），"
+                "为防止误放行未打标提交，默认稳定版（tag）通道已拦截检查与更新。"
+                "请在宿主机执行：sudo systemctl restart telegram-updater.service"
+            )
+            return {
+                "channel": "legacy_branch",
+                "updater_channel": None,
+                "updater_legacy_protocol": True,
+                "channel_mismatch": True,
+                "channel_mismatch_warning": warning,
+            }
+        warning = (
+            "检测到宿主机更新器仍为旧版本（兼容分支模式），建议尽快在宿主机执行 "
+            "sudo systemctl restart telegram-updater.service 以启用双通道版本管理"
+        )
+        return {
+            "channel": "legacy_branch",
+            "updater_channel": None,
+            "updater_legacy_protocol": True,
+            "channel_mismatch": False,
+            "channel_mismatch_warning": warning,
+        }
+
+    if normalized_ch != container_channel:
+        warning = (
+            f"容器更新通道（{container_channel}）与宿主机更新器通道（{normalized_ch}）不一致。"
+            "请先统一项目根目录 .env 中的 SYSTEM_UPDATE_CHANNEL，并在宿主机执行："
+            "sudo systemctl restart telegram-updater.service && "
+            "docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps --no-build app"
+        )
+        return {
+            "channel": normalized_ch,
+            "updater_channel": normalized_ch,
+            "updater_legacy_protocol": False,
+            "channel_mismatch": True,
+            "channel_mismatch_warning": warning,
+        }
+
+    return {
+        "channel": normalized_ch,
+        "updater_channel": normalized_ch,
+        "updater_legacy_protocol": False,
+        "channel_mismatch": False,
+        "channel_mismatch_warning": None,
+    }
+
+
+def _pick_aligned_current_version(
+    *,
+    container_sha: str,
+    container_version: str,
+    raw_container_version: str,
+    health_payload: Optional[dict[str, Any]],
+) -> str:
+    """RSK-07：仅在宿主机可达且 HEAD SHA 与容器精确一致、且容器无精确正式版 APP_VERSION 时补齐宿主机版本。"""
+    if not health_payload:
+        return container_version
+    if is_exact_semver_tag(raw_container_version):
+        return container_version
+    head_sha = str(health_payload.get("head_sha") or "").strip().lower()
+    head_ver = str(health_payload.get("head_version") or "").strip()
+    c_sha = (container_sha or "").strip().lower()
+    if (
+        not head_sha
+        or not HEX40_PATTERN.fullmatch(head_sha)
+        or c_sha != head_sha
+        or not head_ver
+        or head_ver.lower() == "unknown"
+    ):
+        return container_version
+    if is_exact_semver_tag(head_ver):
+        return head_ver
+    if "-dev+" in head_ver and "-dev+" not in raw_container_version:
+        return head_ver
+    if not raw_container_version and not ("-dev+" in container_version and head_ver.startswith("dev+")):
+        return head_ver
+    return container_version
+
+
+def _fallback_version_from_sha(sha: str) -> str:
+    cleaned = (sha or "").strip().lower()
+    if HEX40_PATTERN.fullmatch(cleaned):
+        return f"dev+{cleaned[:8]}"
+    return "unknown"
 
 
 class UpdaterRequestError(RuntimeError):
@@ -180,11 +305,14 @@ class SystemUpdateService:
     ) -> dict[str, Any]:
         cfg = get_settings()
         ver = get_version_info()
+        raw_container_ver = get_raw_app_version()
+        container_channel = _resolve_container_channel(cfg)
         can_update = is_system_update_allowed_user(current_user)
         in_flight = await maintenance_gate.get_full_in_flight(db)
         configured = self.is_configured()
 
         updater_reachable = False
+        health_payload: Optional[dict[str, Any]] = None
         mount_isolated: Optional[bool] = None
         mount_check_error: Optional[str] = None
         latest_job: Optional[dict[str, Any]] = None
@@ -194,8 +322,9 @@ class SystemUpdateService:
             try:
                 res = await self._request_updater("GET", "/health", timeout=2.0)
                 updater_reachable = True
-                mount_isolated = res.get("mount_isolated")
-                mount_check_error = res.get("mount_check_error")
+                health_payload = res if isinstance(res, dict) else {}
+                mount_isolated = health_payload.get("mount_isolated")
+                mount_check_error = health_payload.get("mount_check_error")
             except UpdaterRequestError as exc:
                 updater_reachable = False
                 mount_check_error = str(exc)
@@ -209,14 +338,30 @@ class SystemUpdateService:
                 except UpdaterRequestError:
                     latest_job = None
 
+        proto = _classify_updater_protocol(health_payload if updater_reachable else None, container_channel)
+        current_version = _pick_aligned_current_version(
+            container_sha=ver["current_sha"],
+            container_version=ver["current_version"],
+            raw_container_version=raw_container_ver,
+            health_payload=health_payload if updater_reachable else None,
+        )
+
         return {
             "enabled": bool(cfg.SYSTEM_UPDATE_ENABLED),
             "configured": configured,
             "can_update": can_update,
+            "current_version": current_version,
             "current_sha": ver["current_sha"],
             "current_short_sha": ver["current_short_sha"],
             "build_time": ver["build_time"],
+            "channel": proto["channel"],
+            "container_channel": container_channel,
+            "updater_channel": proto["updater_channel"],
+            "updater_legacy_protocol": proto["updater_legacy_protocol"],
+            "channel_mismatch": proto["channel_mismatch"],
+            "channel_mismatch_warning": proto["channel_mismatch_warning"] if can_update else None,
             "branch": cfg.SYSTEM_UPDATE_BRANCH,
+            "drain_timeout_seconds": int(getattr(cfg, "SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS", 60)),
             "maintenance_state": maintenance_gate.state,
             "maintenance_reason": maintenance_gate.reason,
             "active_job_id": maintenance_gate.active_job_id or maintenance_gate.drain_id,
@@ -231,7 +376,107 @@ class SystemUpdateService:
     async def check_updates(self) -> dict[str, Any]:
         if not self.is_configured():
             raise UpdaterRequestError("系统在线更新功能未启用或未完整配置", kind="rejected")
-        return await self._request_updater("POST", "/check", timeout=30.0)
+
+        cfg = get_settings()
+        container_channel = _resolve_container_channel(cfg)
+        health_payload = await self._request_updater("GET", "/health", timeout=2.0)
+        proto = _classify_updater_protocol(
+            health_payload if isinstance(health_payload, dict) else {},
+            container_channel,
+        )
+
+        # CR-P03：默认 tag 通道下遇到旧更新器或宿主机 branch 通道时，直接 Fail-Closed 拦截（绝不透传未打标分支更新）
+        if container_channel == "tag" and (
+            proto["updater_legacy_protocol"] or proto["updater_channel"] != "tag"
+        ):
+            ver = get_version_info()
+            blocked = proto["channel_mismatch_warning"] or "容器与宿主机更新通道不一致，已拦截更新检查"
+            return {
+                "channel": proto["channel"],
+                "branch": str((health_payload or {}).get("branch") or cfg.SYSTEM_UPDATE_BRANCH),
+                "current_sha": ver["current_sha"],
+                "current_short_sha": ver["current_short_sha"],
+                "current_version": ver["current_version"],
+                "latest_sha": ver["current_sha"],
+                "latest_short_sha": ver["current_short_sha"],
+                "latest_version": ver["current_version"],
+                "target_tag": None,
+                "update_available": False,
+                "behind_count": 0,
+                "commits": [],
+                "release_notes": [],
+                "release_notes_truncated": False,
+                "warning": blocked,
+                "blocked_reason": blocked,
+                "mount_isolated": bool((health_payload or {}).get("mount_isolated", False)),
+                "updater_legacy_protocol": bool(proto["updater_legacy_protocol"]),
+            }
+
+        # 统一 /check 超时预算（宿主机两次 fetch 各 20s，后端 45s）
+        res = await self._request_updater("POST", "/check", timeout=45.0)
+        result = dict(res) if isinstance(res, dict) else {}
+
+        if proto["updater_legacy_protocol"]:
+            # container_channel == "branch" 显式兼容旧版无 channel 宿主机更新器
+            cur_sha = str(result.get("current_sha") or get_app_git_sha())
+            lat_sha = str(result.get("latest_sha") or cur_sha)
+            result["channel"] = "legacy_branch"
+            result.setdefault("current_version", _fallback_version_from_sha(cur_sha))
+            result.setdefault("latest_version", _fallback_version_from_sha(lat_sha))
+            result["target_tag"] = None
+            result.setdefault("release_notes", [])
+            result.setdefault("release_notes_truncated", False)
+            result.setdefault("blocked_reason", None)
+            existing_warn = result.get("warning")
+            legacy_warn = proto["channel_mismatch_warning"]
+            result["warning"] = (
+                f"{existing_warn}；{legacy_warn}" if existing_warn and legacy_warn else (existing_warn or legacy_warn)
+            )
+            result["updater_legacy_protocol"] = True
+            return result
+
+        result.setdefault("channel", proto["channel"])
+        result.setdefault("current_version", _fallback_version_from_sha(str(result.get("current_sha") or "")))
+        result.setdefault("latest_version", _fallback_version_from_sha(str(result.get("latest_sha") or "")))
+        result.setdefault("target_tag", None)
+        result.setdefault("release_notes", [])
+        result.setdefault("release_notes_truncated", False)
+        result.setdefault("blocked_reason", None)
+        result["updater_legacy_protocol"] = False
+
+        if proto["channel_mismatch"] and proto["channel_mismatch_warning"]:
+            existing_warn = result.get("warning")
+            mismatch_warn = proto["channel_mismatch_warning"]
+            result["warning"] = (
+                f"{existing_warn}；{mismatch_warn}" if existing_warn else mismatch_warn
+            )
+        else:
+            result.setdefault("warning", None)
+        return result
+
+    async def _verify_updater_channel_for_apply(self, container_channel: str) -> dict[str, Any]:
+        health_payload = await self._request_updater("GET", "/health", timeout=2.0)
+        proto = _classify_updater_protocol(
+            health_payload if isinstance(health_payload, dict) else {},
+            container_channel,
+        )
+        if proto["updater_legacy_protocol"]:
+            if container_channel == "tag":
+                raise UpdaterRequestError(
+                    proto["channel_mismatch_warning"]
+                    or "宿主机更新器仍为旧版本，默认稳定版通道拒绝直接更新，请先重启宿主机更新器",
+                    kind="rejected",
+                    status_code=400,
+                )
+            return proto
+        if proto["channel_mismatch"]:
+            raise UpdaterRequestError(
+                proto["channel_mismatch_warning"]
+                or "容器与宿主机更新通道不一致，请先统一 .env 并重启宿主机更新器与重建 app 容器",
+                kind="rejected",
+                status_code=400,
+            )
+        return proto
 
     async def get_history(self) -> list[dict[str, Any]]:
         if not self.is_configured():
@@ -265,10 +510,32 @@ class SystemUpdateService:
         expected_target_sha: str,
         wait_for_drain: bool,
         db_factory,
+        expected_target_tag: Optional[str] = None,
     ) -> dict[str, Any]:
         cfg = get_settings()
         if not self.is_configured():
             raise UpdaterRequestError("系统在线更新功能未启用或未完整配置", kind="rejected")
+
+        container_channel = _resolve_container_channel(cfg)
+        normalized_tag: Optional[str] = None
+        if container_channel == "tag":
+            raw_tag = (expected_target_tag or "").strip()
+            if not raw_tag or not SEMVER_TAG_PATTERN.fullmatch(raw_tag):
+                raise UpdaterRequestError(
+                    "稳定版通道（tag）更新必须指定合法的正式版目标标签（vX.Y.Z），请刷新页面重新检查更新",
+                    kind="rejected",
+                    status_code=400,
+                )
+            normalized_tag = raw_tag
+        elif expected_target_tag is not None:
+            raw_tag = expected_target_tag.strip()
+            if raw_tag:
+                raise UpdaterRequestError(
+                    "当前处于开发分支通道（branch），拒绝携带正式版目标标签的跨通道请求，请刷新页面重新检查更新",
+                    kind="rejected",
+                    status_code=400,
+                )
+            normalized_tag = None
 
         target_sha = expected_target_sha.strip().lower()
         current_sha = get_app_git_sha().lower()
@@ -295,9 +562,11 @@ class SystemUpdateService:
                 "job_id": drain_id,
                 "status": "failed",
                 "failed_stage": "preflight",
+                "channel": container_channel,
                 "branch": cfg.SYSTEM_UPDATE_BRANCH,
                 "from_sha": get_app_git_sha(),
                 "to_sha": target_sha,
+                "target_tag": normalized_tag,
                 "triggered_by": current_user.username,
                 "started_at": now_iso,
                 "finished_at": now_iso,
@@ -320,14 +589,25 @@ class SystemUpdateService:
                 ),
             }
 
+        # CR-P03：在进入排空等待或正式提交前核验宿主机协议与通道一致性，避免通道不匹配/旧更新器绕过或空等排空
+        try:
+            proto = await self._verify_updater_channel_for_apply(container_channel)
+        except UpdaterRequestError:
+            await maintenance_gate.abort_drain_to_idle(drain_id=drain_id)
+            raise
+
         now_iso = datetime.now(timezone.utc).isoformat()
         self._drain_records[drain_id] = {
             "job_id": drain_id,
             "status": "draining",
             "failed_stage": None,
+            "channel": proto["channel"],
             "branch": cfg.SYSTEM_UPDATE_BRANCH,
             "from_sha": get_app_git_sha(),
             "to_sha": target_sha,
+            "from_version": get_version_info()["current_version"],
+            "to_version": normalized_tag or _fallback_version_from_sha(target_sha),
+            "target_tag": normalized_tag,
             "triggered_by": current_user.username,
             "started_at": now_iso,
             "finished_at": None,
@@ -342,6 +622,7 @@ class SystemUpdateService:
             return await self._submit_to_updater(
                 drain_id=drain_id,
                 expected_target_sha=target_sha,
+                expected_target_tag=normalized_tag,
                 triggered_by=current_user.username,
             )
 
@@ -350,6 +631,7 @@ class SystemUpdateService:
             self._drain_and_submit_worker(
                 drain_id=drain_id,
                 expected_target_sha=target_sha,
+                expected_target_tag=normalized_tag,
                 triggered_by=current_user.username,
                 timeout_seconds=float(cfg.SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS),
                 db_factory=db_factory,
@@ -403,6 +685,7 @@ class SystemUpdateService:
         *,
         drain_id: str,
         expected_target_sha: str,
+        expected_target_tag: Optional[str],
         triggered_by: str,
         timeout_seconds: float,
         db_factory,
@@ -425,10 +708,41 @@ class SystemUpdateService:
                     self._drain_records[drain_id]["in_flight_counts"] = in_flight
 
                 if in_flight["total"] == 0:
+                    # CR-C01：慢路径排空完成后提交前复核容器/宿主机通道与协议一致性，防排空期间切通道或退回旧协议
+                    current_channel = _resolve_container_channel(get_settings())
+                    try:
+                        if current_channel == "branch" and expected_target_tag:
+                            raise UpdaterRequestError(
+                                "当前处于开发分支通道（branch），拒绝提交携带正式版目标标签的跨通道请求，请刷新页面重新检查更新",
+                                kind="rejected",
+                                status_code=400,
+                            )
+                        if current_channel == "tag" and not expected_target_tag:
+                            raise UpdaterRequestError(
+                                "当前处于稳定版通道（tag），拒绝提交缺少正式版目标标签的更新请求，请刷新页面重新检查更新",
+                                kind="rejected",
+                                status_code=400,
+                            )
+                        await self._verify_updater_channel_for_apply(current_channel)
+                    except UpdaterRequestError as exc:
+                        aborted = await maintenance_gate.abort_drain_to_idle(drain_id=drain_id)
+                        if drain_id in self._drain_records:
+                            rec = self._drain_records[drain_id]
+                            rec["status"] = "failed"
+                            rec["failed_stage"] = "preflight"
+                            rec["finished_at"] = datetime.now(timezone.utc).isoformat()
+                            rec["current_step"] = "排空后复核更新通道/协议失败，已恢复正常调度"
+                            rec["error"] = str(exc)
+                        logger.warning(
+                            f"Drain {drain_id} channel/protocol re-verify failed before submit (aborted={aborted}): {exc}"
+                        )
+                        return
+
                     try:
                         await self._submit_to_updater(
                             drain_id=drain_id,
                             expected_target_sha=expected_target_sha,
+                            expected_target_tag=expected_target_tag,
                             triggered_by=triggered_by,
                         )
                     except Exception as exc:
@@ -471,6 +785,7 @@ class SystemUpdateService:
         drain_id: str,
         expected_target_sha: str,
         triggered_by: str,
+        expected_target_tag: Optional[str] = None,
     ) -> dict[str, Any]:
         job_id = f"upd_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(4)}"
         transitioned, generation = await maintenance_gate.transition_draining_to_submitting_with_gen(
@@ -486,15 +801,18 @@ class SystemUpdateService:
             }
 
         self._drain_to_job[drain_id] = job_id
+        apply_payload: dict[str, Any] = {
+            "job_id": job_id,
+            "expected_target_sha": expected_target_sha,
+            "triggered_by": triggered_by,
+        }
+        if expected_target_tag:
+            apply_payload["expected_target_tag"] = expected_target_tag
         try:
             res = await self._request_updater(
                 "POST",
                 "/apply",
-                json_body={
-                    "job_id": job_id,
-                    "expected_target_sha": expected_target_sha,
-                    "triggered_by": triggered_by,
-                },
+                json_body=apply_payload,
                 timeout=10.0,
             )
         except UpdaterRequestError as exc:

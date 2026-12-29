@@ -42,6 +42,7 @@ _BLANK_FALLBACK_FIELDS = (
     "ADMIN_USERNAME",
     "ADMIN_PASSWORD",
     "SYSTEM_UPDATE_SOCKET_PATH",
+    "SYSTEM_UPDATE_CHANNEL",
     "SYSTEM_UPDATE_BRANCH",
 )
 
@@ -115,6 +116,7 @@ class Settings(BaseSettings):
     SYSTEM_UPDATE_SOCKET_PATH: str = "/var/run/telegram-updater/updater.sock"
     SYSTEM_UPDATE_URL: str = ""
     SYSTEM_UPDATE_TOKEN: str = ""
+    SYSTEM_UPDATE_CHANNEL: str = "tag"
     SYSTEM_UPDATE_BRANCH: str = "main"
     SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS: int = 60
 
@@ -128,6 +130,14 @@ class Settings(BaseSettings):
             if field is not None:
                 return field.default
         return v
+
+    @field_validator("SYSTEM_UPDATE_CHANNEL")
+    @classmethod
+    def validate_update_channel(cls, v: str) -> str:
+        normalized = (v or "").strip().lower()
+        if normalized not in ("tag", "branch"):
+            raise ValueError("SYSTEM_UPDATE_CHANNEL 仅支持 'tag' 或 'branch'")
+        return normalized
 
     @field_validator("SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS")
     @classmethod

@@ -3,6 +3,7 @@ import {
   Alert,
   Button,
   Card,
+  Collapse,
   Descriptions,
   List,
   Modal,
@@ -49,6 +50,7 @@ const MAINTENANCE_STATE_META: Record<
 };
 
 const JOB_STATUS_META: Record<string, { color: string; text: string }> = {
+  queued: { color: "default", text: "等待执行" },
   succeeded: { color: "green", text: "更新成功" },
   failed: { color: "red", text: "更新失败" },
   cancelled: { color: "default", text: "已取消" },
@@ -60,10 +62,20 @@ const JOB_STATUS_META: Record<string, { color: string; text: string }> = {
   pending: { color: "default", text: "等待开始" },
 };
 
+const CHANNEL_META: Record<string, { color: string; text: string }> = {
+  tag: { color: "blue", text: "稳定版通道 (Git Tag)" },
+  branch: { color: "purple", text: "开发分支通道 (Branch)" },
+  legacy_branch: { color: "orange", text: "旧版宿主机更新器 (仅分支)" },
+};
+
 const getJobStatusMeta = (s: string) =>
   JOB_STATUS_META[s] ?? { color: "default", text: s };
 
+const getChannelMeta = (ch?: string | null) =>
+  (ch && CHANNEL_META[ch]) || { color: "default", text: ch || "未知通道" };
+
 const ACTIVE_JOB_STATUSES = new Set([
+  "queued",
   "pending",
   "preflight",
   "fetching",
@@ -82,10 +94,50 @@ function sumInFlight(counts?: Record<string, number>): number {
     .reduce((acc, [, v]) => acc + Number(v || 0), 0);
 }
 
+function formatVersionWithSha(version?: string | null, shortSha?: string | null): string {
+  const cleanVer = (version || "").trim();
+  const cleanSha = (shortSha || "").trim();
+  if (cleanVer && cleanVer !== "unknown" && cleanVer !== "pending") {
+    if (cleanSha && cleanSha !== "unknown" && !cleanVer.includes(cleanSha)) {
+      return `${cleanVer} (${cleanSha})`;
+    }
+    return cleanVer;
+  }
+  return cleanSha || "unknown";
+}
+
+function formatJobEndpoint(version?: string | null, sha?: string | null): string {
+  const cleanVer = (version || "").trim();
+  if (cleanVer && cleanVer !== "unknown" && cleanVer !== "pending") {
+    return cleanVer;
+  }
+  const cleanSha = (sha || "").trim();
+  if (cleanSha && cleanSha !== "unknown" && cleanSha !== "pending") {
+    return cleanSha.slice(0, 8);
+  }
+  return "-";
+}
+
+function formatJobVersionTransition(job: SystemUpdateJob): string {
+  return `${formatJobEndpoint(job.from_version, job.from_sha)} → ${formatJobEndpoint(job.to_version, job.to_sha)}`;
+}
+
+interface ConfirmTargetSnapshot {
+  channel: string;
+  targetSha: string;
+  targetTag: string | null;
+  currentVersion: string;
+  latestVersion: string;
+  currentShortSha: string;
+  latestShortSha: string;
+  behindCount: number;
+}
+
 export function SystemUpdatesTab() {
   const queryClient = useQueryClient();
   const [checkResult, setCheckResult] = useState<SystemUpdateCheckResult | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmTarget, setConfirmTarget] = useState<ConfirmTargetSnapshot | null>(null);
   const [drainConfirmInfo, setDrainConfirmInfo] = useState<{
     in_flight_counts: Record<string, number>;
     message: string;
@@ -94,6 +146,7 @@ export function SystemUpdatesTab() {
   const [trackingUpdate, setTrackingUpdate] = useState<{
     jobId: string | null;
     targetSha: string;
+    targetVersion?: string | null;
   } | null>(null);
   const [updateOutcome, setUpdateOutcome] = useState<{
     type: "success" | "error" | "info";
@@ -142,6 +195,7 @@ export function SystemUpdatesTab() {
       setTrackingUpdate({
         jobId: trackedDrainJob.job_id,
         targetSha: trackingUpdate.targetSha,
+        targetVersion: trackedDrainJob.to_version || trackingUpdate.targetVersion,
       });
       return;
     }
@@ -187,9 +241,11 @@ export function SystemUpdatesTab() {
 
     if (reconnecting) {
       setReconnecting(false);
-      message.info(
-        `服务已恢复连接（当前运行版本 ${updateStatus.current_short_sha}），正在核对更新作业终态...`,
+      const currentLabel = formatVersionWithSha(
+        updateStatus.current_version,
+        updateStatus.current_short_sha,
       );
+      message.info(`服务已恢复连接（当前运行版本 ${currentLabel}），正在核对更新作业终态...`);
       queryClient.invalidateQueries({ queryKey: ["system-updates", "history"] });
     }
 
@@ -206,12 +262,20 @@ export function SystemUpdatesTab() {
     if (!isMatchedJob || !job) return;
 
     if (trackingUpdate.jobId !== job.job_id) {
-      setTrackingUpdate({ jobId: job.job_id, targetSha: trackingUpdate.targetSha });
+      setTrackingUpdate({
+        jobId: job.job_id,
+        targetSha: trackingUpdate.targetSha,
+        targetVersion: job.to_version || trackingUpdate.targetVersion,
+      });
     }
 
     if (job.status === "succeeded") {
       if (updateStatus.current_sha.toLowerCase() === trackingUpdate.targetSha.toLowerCase()) {
-        const msg = `网站已成功更新到 ${updateStatus.current_short_sha}，4 项整站健康验收通过`;
+        const displayVer = formatVersionWithSha(
+          updateStatus.current_version || job.to_version || trackingUpdate.targetVersion,
+          updateStatus.current_short_sha,
+        );
+        const msg = `网站已成功更新到 ${displayVer}，4 项整站健康验收通过`;
         message.success(msg);
         setUpdateOutcome({
           type: "success",
@@ -265,10 +329,16 @@ export function SystemUpdatesTab() {
     mutationFn: checkSystemUpdates,
     onSuccess: (res) => {
       setCheckResult(res);
-      if (res.update_available) {
-        message.info(`发现新版本：落后 ${res.behind_count} 个提交`);
+      if (res.blocked_reason) {
+        message.warning(res.blocked_reason);
+      } else if (res.update_available) {
+        const targetLabel = res.latest_version || res.latest_short_sha;
+        message.info(`发现新版本：${targetLabel}（包含 ${res.behind_count} 个提交）`);
+      } else if (res.warning) {
+        message.warning(res.warning);
       } else {
-        message.success("当前已是最新版本");
+        const curLabel = res.current_version || res.current_short_sha;
+        message.success(`当前已是最新版本（${curLabel}）`);
       }
       refetchUpdateStatus();
     },
@@ -276,8 +346,15 @@ export function SystemUpdatesTab() {
   });
 
   const applyMut = useMutation({
-    mutationFn: ({ targetSha, waitForDrain }: { targetSha: string; waitForDrain: boolean }) =>
-      applySystemUpdate(targetSha, waitForDrain),
+    mutationFn: ({
+      targetSha,
+      targetTag,
+      waitForDrain,
+    }: {
+      targetSha: string;
+      targetTag?: string | null;
+      waitForDrain: boolean;
+    }) => applySystemUpdate(targetSha, waitForDrain, targetTag),
     onSuccess: (res, vars) => {
       if (res.requires_drain_confirm) {
         setDrainConfirmInfo({
@@ -286,12 +363,15 @@ export function SystemUpdatesTab() {
         });
         return;
       }
+      const snapVersion = confirmTarget?.latestVersion || vars.targetTag || null;
       setConfirmOpen(false);
+      setConfirmTarget(null);
       setDrainConfirmInfo(null);
       if (res.unknown_submission) {
         setTrackingUpdate({
           jobId: res.job_id ?? null,
           targetSha: vars.targetSha,
+          targetVersion: snapVersion,
         });
         setUpdateOutcome(null);
         message.warning(res.message || "提交更新时连接中断，已进入未知锁定状态，请核对宿主机状态");
@@ -299,6 +379,7 @@ export function SystemUpdatesTab() {
         setTrackingUpdate({
           jobId: res.job_id ?? res.drain_id ?? null,
           targetSha: vars.targetSha,
+          targetVersion: snapVersion,
         });
         setUpdateOutcome(null);
         message.success(res.message || "更新任务已受理，正在后台执行");
@@ -341,8 +422,55 @@ export function SystemUpdatesTab() {
       }
     : null;
 
+  const channelMeta = updateStatus ? getChannelMeta(updateStatus.channel) : null;
   const latestJob = updateStatus?.latest_job;
   const totalInFlight = sumInFlight(updateStatus?.in_flight_counts);
+  const drainTimeoutSeconds = updateStatus?.drain_timeout_seconds ?? 60;
+
+  const canApplyCheckResult = Boolean(
+    checkResult &&
+      checkResult.update_available &&
+      !checkResult.blocked_reason &&
+      checkResult.mount_isolated &&
+      updateStatus &&
+      updateStatus.maintenance_state === "idle" &&
+      !updateStatus.channel_mismatch &&
+      (checkResult.channel !== "tag" || Boolean(checkResult.target_tag)),
+  );
+
+  const openConfirmModal = () => {
+    if (!checkResult) return;
+    setConfirmTarget({
+      channel: checkResult.channel,
+      targetSha: checkResult.latest_sha,
+      targetTag: checkResult.channel === "tag" ? checkResult.target_tag ?? null : null,
+      currentVersion: checkResult.current_version || checkResult.current_short_sha,
+      latestVersion: checkResult.latest_version || checkResult.latest_short_sha,
+      currentShortSha: checkResult.current_short_sha,
+      latestShortSha: checkResult.latest_short_sha,
+      behindCount: checkResult.behind_count,
+    });
+    setDrainConfirmInfo(null);
+    setConfirmOpen(true);
+  };
+
+  const renderCommitsList = (commits: SystemUpdateCheckResult["commits"]) => (
+    <List
+      size="small"
+      dataSource={commits}
+      renderItem={(item) => (
+        <List.Item>
+          <Space wrap>
+            <Tag color="geekblue">{item.short_sha}</Tag>
+            <Typography.Text strong>{item.subject}</Typography.Text>
+            <Typography.Text type="secondary">
+              {item.author} · {item.date}
+            </Typography.Text>
+          </Space>
+        </List.Item>
+      )}
+    />
+  );
 
   return (
     <>
@@ -434,6 +562,43 @@ export function SystemUpdatesTab() {
           />
         )}
 
+        {updateStatus &&
+          updateStatus.enabled &&
+          updateStatus.can_update &&
+          updateStatus.channel_mismatch && (
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginBottom: 14 }}
+              message={
+                updateStatus.updater_legacy_protocol
+                  ? "宿主机更新器仍为旧版本，默认稳定版通道已拦截更新"
+                  : "容器与宿主机更新通道不一致，已禁止提交更新"
+              }
+              description={
+                updateStatus.channel_mismatch_warning ||
+                "请先核对项目根目录 .env 中的 SYSTEM_UPDATE_CHANNEL，并在宿主机重启 telegram-updater.service 及重建 app 容器。"
+              }
+            />
+          )}
+
+        {updateStatus &&
+          updateStatus.enabled &&
+          updateStatus.can_update &&
+          !updateStatus.channel_mismatch &&
+          updateStatus.updater_legacy_protocol && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 14 }}
+              message="宿主机更新器仍为旧版本（当前按分支模式向后兼容）"
+              description={
+                updateStatus.channel_mismatch_warning ||
+                "建议尽快在宿主机执行 sudo systemctl restart telegram-updater.service 以启用双通道版本管理。"
+              }
+            />
+          )}
+
         {updateStatus?.maintenance_state === "update_unknown" && (
           <Alert
             type="error"
@@ -492,22 +657,35 @@ export function SystemUpdatesTab() {
         {updateStatus && (
           <Descriptions bordered size="small" column={{ xs: 1, sm: 2, md: 3 }}>
             <Descriptions.Item label="当前版本">
-              <Space size={6}>
-                <Tag color="blue">{updateStatus.current_short_sha}</Tag>
+              <Space size={6} wrap>
+                <Tag color="blue" style={{ fontWeight: 600 }}>
+                  {updateStatus.current_version || updateStatus.current_short_sha}
+                </Tag>
                 <Typography.Text
                   type="secondary"
                   copyable={{ text: updateStatus.current_sha }}
                   style={{ fontSize: 12 }}
                 >
-                  {updateStatus.current_sha.slice(0, 12)}
+                  {updateStatus.current_short_sha}
                 </Typography.Text>
               </Space>
             </Descriptions.Item>
+            <Descriptions.Item label="更新通道">
+              <Space size={6} wrap>
+                {channelMeta && <Tag color={channelMeta.color}>{channelMeta.text}</Tag>}
+                {updateStatus.channel_mismatch && (
+                  <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                    容器: {updateStatus.container_channel} / 宿主机:{" "}
+                    {updateStatus.updater_channel || "旧版"}
+                  </Typography.Text>
+                )}
+              </Space>
+            </Descriptions.Item>
+            <Descriptions.Item label="受信任分支">
+              <Tag>{updateStatus.branch}</Tag>
+            </Descriptions.Item>
             <Descriptions.Item label="构建时间">
               {updateStatus.build_time || "未记录"}
-            </Descriptions.Item>
-            <Descriptions.Item label="部署分支">
-              <Tag>{updateStatus.branch}</Tag>
             </Descriptions.Item>
             <Descriptions.Item label="维护状态">
               {stateMeta && <Tag color={stateMeta.color}>{stateMeta.text}</Tag>}
@@ -532,7 +710,7 @@ export function SystemUpdatesTab() {
                 <Tag>未检测</Tag>
               )}
             </Descriptions.Item>
-            <Descriptions.Item label="当前运行中任务" span={{ xs: 1, sm: 2, md: 3 }}>
+            <Descriptions.Item label="当前运行中任务" span={{ xs: 1, sm: 2, md: 2 }}>
               <Space size={8} wrap>
                 <Tag>手动测试发送：{updateStatus.in_flight_counts?.direct_send ?? 0}</Tag>
                 <Tag>排队发送中：{updateStatus.in_flight_counts?.queue ?? 0}</Tag>
@@ -552,25 +730,34 @@ export function SystemUpdatesTab() {
             size="small"
             style={{ marginTop: 16 }}
             title={
-              checkResult.update_available
-                ? `发现新版本：${checkResult.current_short_sha} → ${checkResult.latest_short_sha}（落后 ${checkResult.behind_count} 个提交）`
-                : `当前已是最新提交 (${checkResult.current_short_sha})`
+              <Space wrap>
+                <Tag color={getChannelMeta(checkResult.channel).color}>
+                  {getChannelMeta(checkResult.channel).text}
+                </Tag>
+                <span>
+                  {checkResult.blocked_reason
+                    ? `检查更新已拦截（当前 ${checkResult.current_version || checkResult.current_short_sha}）`
+                    : checkResult.update_available
+                      ? checkResult.channel === "tag"
+                        ? `发现新正式版：${checkResult.current_version} → ${checkResult.latest_version}（包含 ${checkResult.behind_count} 个提交）`
+                        : `发现新提交：${checkResult.current_version} → ${checkResult.latest_version}（落后 ${checkResult.behind_count} 个提交）`
+                      : checkResult.warning
+                        ? `暂无可用更新（当前 ${checkResult.current_version || checkResult.current_short_sha}）`
+                        : checkResult.channel === "tag"
+                          ? `当前已是最新稳定版（${checkResult.current_version || checkResult.current_short_sha}）`
+                          : `当前已是最新提交（${checkResult.current_version || checkResult.current_short_sha}）`}
+                </span>
+              </Space>
             }
             extra={
-              checkResult.update_available ? (
+              checkResult.update_available && !checkResult.blocked_reason ? (
                 <Button
                   type="primary"
                   danger
-                  disabled={
-                    !checkResult.mount_isolated ||
-                    updateStatus.maintenance_state !== "idle"
-                  }
-                  onClick={() => {
-                    setDrainConfirmInfo(null);
-                    setConfirmOpen(true);
-                  }}
+                  disabled={!canApplyCheckResult}
+                  onClick={openConfirmModal}
                 >
-                  一键更新到 {checkResult.latest_short_sha}
+                  一键更新到 {checkResult.latest_version || checkResult.latest_short_sha}
                 </Button>
               ) : null
             }
@@ -584,25 +771,79 @@ export function SystemUpdatesTab() {
                 description="请先在宿主机使用 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build 解除源码挂载后再使用一键更新。"
               />
             )}
-            {checkResult.commits.length > 0 ? (
-              <List
-                size="small"
-                dataSource={checkResult.commits}
-                renderItem={(item) => (
-                  <List.Item>
-                    <Space wrap>
-                      <Tag color="geekblue">{item.short_sha}</Tag>
-                      <Typography.Text strong>{item.subject}</Typography.Text>
-                      <Typography.Text type="secondary">
-                        {item.author} · {item.date}
-                      </Typography.Text>
-                    </Space>
-                  </List.Item>
-                )}
+
+            {checkResult.blocked_reason && (
+              <Alert
+                type="error"
+                showIcon
+                style={{ marginBottom: 10 }}
+                message="安全策略已拦截此次更新"
+                description={checkResult.blocked_reason}
               />
-            ) : (
-              <Typography.Text type="secondary">无待合入新提交。</Typography.Text>
             )}
+
+            {!checkResult.blocked_reason && checkResult.warning && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 10 }}
+                message="通道提示"
+                description={checkResult.warning}
+              />
+            )}
+
+            {checkResult.release_notes && checkResult.release_notes.length > 0 && (
+              <div style={{ marginBottom: 12 }}>
+                <Typography.Text strong style={{ display: "block", marginBottom: 8 }}>
+                  版本发布说明
+                </Typography.Text>
+                <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                  {checkResult.release_notes.map((item) => (
+                    <Card
+                      key={`${item.tag}-${item.sha}`}
+                      size="small"
+                      styles={{ body: { padding: "8px 12px" } }}
+                      title={
+                        <Space size={6}>
+                          <Tag color="blue">{item.tag}</Tag>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                            {item.short_sha}
+                          </Typography.Text>
+                        </Space>
+                      }
+                    >
+                      <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: 13 }}>
+                        {item.notes || "（该版本未填写发布说明）"}
+                      </div>
+                    </Card>
+                  ))}
+                </Space>
+                {checkResult.release_notes_truncated && (
+                  <Typography.Text type="secondary" style={{ fontSize: 12, display: "block", marginTop: 6 }}>
+                    部分过长或超出展示上限的发布说明已自动截断，完整说明可在 Git 仓库标签记录中查看。
+                  </Typography.Text>
+                )}
+              </div>
+            )}
+
+            {checkResult.commits.length > 0 ? (
+              checkResult.channel === "tag" ? (
+                <Collapse
+                  size="small"
+                  items={[
+                    {
+                      key: "commits",
+                      label: `查看详细提交记录（共 ${checkResult.behind_count} 个提交，展示最近 ${checkResult.commits.length} 条）`,
+                      children: renderCommitsList(checkResult.commits),
+                    },
+                  ]}
+                />
+              ) : (
+                renderCommitsList(checkResult.commits)
+              )
+            ) : !checkResult.blocked_reason && !checkResult.warning ? (
+              <Typography.Text type="secondary">无待合入新提交。</Typography.Text>
+            ) : null}
           </Card>
         )}
 
@@ -611,8 +852,13 @@ export function SystemUpdatesTab() {
             size="small"
             style={{ marginTop: 16 }}
             title={
-              <Space>
+              <Space wrap>
                 <span>最新更新任务：{latestJob.job_id}</span>
+                {latestJob.channel && (
+                  <Tag color={getChannelMeta(latestJob.channel).color}>
+                    {getChannelMeta(latestJob.channel).text}
+                  </Tag>
+                )}
                 <Tag color={getJobStatusMeta(latestJob.status).color}>
                   {getJobStatusMeta(latestJob.status).text}
                 </Tag>
@@ -622,8 +868,13 @@ export function SystemUpdatesTab() {
           >
             <Descriptions size="small" column={{ xs: 1, sm: 2 }}>
               <Descriptions.Item label="版本变更">
-                {(latestJob.from_sha || "").slice(0, 7) || "-"} →{" "}
-                {(latestJob.to_sha || "").slice(0, 7) || "-"}
+                <Space size={6} wrap>
+                  <Typography.Text strong>{formatJobVersionTransition(latestJob)}</Typography.Text>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    ({(latestJob.from_sha || "").slice(0, 8) || "-"} →{" "}
+                    {(latestJob.to_sha || "").slice(0, 8) || "-"})
+                  </Typography.Text>
+                </Space>
               </Descriptions.Item>
               <Descriptions.Item label="触发人">
                 {latestJob.triggered_by || "-"}
@@ -686,9 +937,22 @@ export function SystemUpdatesTab() {
               loading={historyLoading}
               dataSource={historyData?.items ?? []}
               pagination={false}
-              scroll={{ x: 820 }}
+              scroll={{ x: 920 }}
               columns={[
                 { title: "更新编号", dataIndex: "job_id", width: 170 },
+                {
+                  title: "通道",
+                  dataIndex: "channel",
+                  width: 110,
+                  render: (ch?: string) =>
+                    ch ? (
+                      <Tag color={getChannelMeta(ch).color}>
+                        {ch === "tag" ? "稳定版" : ch === "branch" ? "开发分支" : ch}
+                      </Tag>
+                    ) : (
+                      <Tag>历史记录</Tag>
+                    ),
+                },
                 {
                   title: "状态",
                   dataIndex: "status",
@@ -700,11 +964,17 @@ export function SystemUpdatesTab() {
                 },
                 {
                   title: "版本变更",
-                  width: 150,
-                  render: (_: unknown, r: SystemUpdateJob) =>
-                    `${(r.from_sha || "").slice(0, 7) || "-"} → ${
-                      (r.to_sha || "").slice(0, 7) || "-"
-                    }`,
+                  width: 220,
+                  render: (_: unknown, r: SystemUpdateJob) => (
+                    <Space size={4} wrap>
+                      <span>{formatJobVersionTransition(r)}</span>
+                      {(r.to_version || r.from_version) && r.to_sha && (
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          ({(r.to_sha || "").slice(0, 8)})
+                        </Typography.Text>
+                      )}
+                    </Space>
+                  ),
                 },
                 { title: "触发人", dataIndex: "triggered_by", width: 100 },
                 {
@@ -737,6 +1007,7 @@ export function SystemUpdatesTab() {
         open={confirmOpen}
         onCancel={() => {
           setConfirmOpen(false);
+          setConfirmTarget(null);
           setDrainConfirmInfo(null);
         }}
         footer={[
@@ -744,6 +1015,7 @@ export function SystemUpdatesTab() {
             key="cancel"
             onClick={() => {
               setConfirmOpen(false);
+              setConfirmTarget(null);
               setDrainConfirmInfo(null);
             }}
           >
@@ -756,9 +1028,10 @@ export function SystemUpdatesTab() {
               danger
               loading={applyMut.isPending}
               onClick={() =>
-                checkResult &&
+                confirmTarget &&
                 applyMut.mutate({
-                  targetSha: checkResult.latest_sha,
+                  targetSha: confirmTarget.targetSha,
+                  targetTag: confirmTarget.targetTag,
                   waitForDrain: true,
                 })
               }
@@ -772,9 +1045,10 @@ export function SystemUpdatesTab() {
               danger
               loading={applyMut.isPending}
               onClick={() =>
-                checkResult &&
+                confirmTarget &&
                 applyMut.mutate({
-                  targetSha: checkResult.latest_sha,
+                  targetSha: confirmTarget.targetSha,
+                  targetTag: confirmTarget.targetTag,
                   waitForDrain: false,
                 })
               }
@@ -788,6 +1062,11 @@ export function SystemUpdatesTab() {
           <Space direction="vertical" size="middle" style={{ width: "100%" }}>
             <Alert type="warning" showIcon message={drainConfirmInfo.message} />
             <Descriptions bordered size="small" column={1}>
+              <Descriptions.Item label="目标版本">
+                {confirmTarget
+                  ? formatVersionWithSha(confirmTarget.latestVersion, confirmTarget.latestShortSha)
+                  : "-"}
+              </Descriptions.Item>
               <Descriptions.Item label="手动测试发送中">
                 {drainConfirmInfo.in_flight_counts?.direct_send ?? 0}
               </Descriptions.Item>
@@ -799,7 +1078,8 @@ export function SystemUpdatesTab() {
               </Descriptions.Item>
             </Descriptions>
             <Typography.Text type="secondary">
-              点击「确认排空并更新」后，系统会立即停止新任务入队与发信，待在途任务自然结束（最长等待 120s）后自动执行构建与容器切换；维护期跳过的周期触发不会批量补发。
+              点击「确认排空并更新」后，系统会立即停止新任务入队与发信，待在途任务自然结束（最长等待{" "}
+              {drainTimeoutSeconds}s）后自动执行构建与容器切换；维护期跳过的周期触发不会批量补发。
             </Typography.Text>
           </Space>
         ) : (
@@ -807,8 +1087,26 @@ export function SystemUpdatesTab() {
             <Alert
               type="warning"
               showIcon
-              message={`即将从 ${checkResult?.current_short_sha} 更新到 ${checkResult?.latest_short_sha}（${checkResult?.behind_count ?? 0} 个提交）`}
-              description="更新过程会在隔离临时 worktree 中构建新镜像，构建失败不会影响当前线上容器；构建成功后会短时重启 app 与 web 容器（不触碰数据库与 Redis）。维护期跳过的定时任务不会批量补发。"
+              message={
+                confirmTarget
+                  ? `即将从 ${confirmTarget.currentVersion} 更新到 ${confirmTarget.latestVersion}（${confirmTarget.behindCount} 个提交）`
+                  : "确认开始在线更新"
+              }
+              description={
+                <Space direction="vertical" size={4}>
+                  {confirmTarget && (
+                    <div>
+                      更新通道：{getChannelMeta(confirmTarget.channel).text}
+                      {confirmTarget.targetTag ? ` · 锁定目标标签：${confirmTarget.targetTag}` : ""}
+                      {" · "}提交：{confirmTarget.currentShortSha} → {confirmTarget.latestShortSha}
+                    </div>
+                  )}
+                  <div>
+                    更新过程会在隔离临时 worktree 中构建新镜像，构建失败不会影响当前线上容器；构建成功后会短时重启 app 与 web
+                    容器（不触碰数据库与 Redis）。维护期跳过的定时任务不会批量补发。
+                  </div>
+                </Space>
+              }
             />
           </Space>
         )}

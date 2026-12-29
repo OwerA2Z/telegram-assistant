@@ -7,6 +7,7 @@ services:
       args:
         HTTP_PROXY: ${HTTP_PROXY:-}
         HTTPS_PROXY: ${HTTPS_PROXY:-}
+        APP_VERSION: ${APP_VERSION:-unknown}
         APP_GIT_SHA: ${APP_GIT_SHA:-unknown}
         APP_BUILD_TIME: ${APP_BUILD_TIME:-unknown}
     container_name: telegram_app
@@ -52,6 +53,7 @@ services:
       SYSTEM_UPDATE_SOCKET_PATH: ${SYSTEM_UPDATE_SOCKET_PATH:-/var/run/telegram-updater/updater.sock}
       SYSTEM_UPDATE_URL: ${SYSTEM_UPDATE_URL:-}
       SYSTEM_UPDATE_TOKEN: ${SYSTEM_UPDATE_TOKEN:-}
+      SYSTEM_UPDATE_CHANNEL: ${SYSTEM_UPDATE_CHANNEL:-tag}
       SYSTEM_UPDATE_BRANCH: ${SYSTEM_UPDATE_BRANCH:-main}
       SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS: ${SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS:-60}
     ports:

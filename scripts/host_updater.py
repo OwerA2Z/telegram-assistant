@@ -39,6 +39,14 @@ from typing import Any, Callable, Optional
 
 BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9._/-]+$")
 SHA40_PATTERN = re.compile(r"^[0-9a-fA-F]{40}$")
+VALID_CHANNELS = frozenset({"tag", "branch"})
+UPDATER_REMOTE_TAGS_PREFIX = "refs/telegram-updater/remote-tags/"
+UPDATER_REMOTE_TAGS_NAMESPACE = "refs/telegram-updater/remote-tags"
+SEMVER_TAG_PATTERN = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$", re.ASCII)
+MAX_RELEASE_NOTES_ITEMS = 10
+MAX_SINGLE_NOTE_BYTES = 4096
+MAX_TOTAL_NOTES_BYTES = 12288
+TRUNCATED_SUFFIX = "…（内容过长已截断）"
 FORBIDDEN_MOUNT_TARGETS = frozenset({"/app", "/app/app", "/app/alembic"})
 MAX_LOG_TAIL_BYTES = 16 * 1024
 MAX_HISTORY_ITEMS = 20
@@ -60,6 +68,15 @@ class CmdResult:
     returncode: int
     stdout: str
     stderr: str
+
+
+@dataclass(frozen=True)
+class TagEntry:
+    name: str
+    full_ref: str
+    version_tuple: tuple[int, int, int]
+    commit_sha: str
+    is_annotated: bool
 
 
 def default_cmd_runner(
@@ -106,6 +123,49 @@ def validate_sha40(sha: str) -> str:
     if not SHA40_PATTERN.fullmatch(s):
         raise ValueError(f"非法的 40 位 Commit SHA：{sha!r}")
     return s
+
+
+def validate_channel(channel: Optional[str]) -> str:
+    raw = (channel or "").strip().lower()
+    if not raw:
+        return "tag"
+    if raw not in VALID_CHANNELS:
+        raise ValueError(f"非法的更新通道：{channel!r}（仅支持 'tag' 或 'branch'）")
+    return raw
+
+
+def parse_semver_tag(name: str) -> Optional[tuple[int, int, int]]:
+    m = SEMVER_TAG_PATTERN.fullmatch((name or "").strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def validate_semver_tag(tag: str) -> str:
+    cleaned = (tag or "").strip()
+    if not SEMVER_TAG_PATTERN.fullmatch(cleaned):
+        raise ValueError(f"非法的正式版标签：{tag!r}（仅支持 vX.Y.Z）")
+    return cleaned
+
+
+def _truncate_utf8_bytes(
+    text: str,
+    max_bytes: int,
+    *,
+    suffix: str = TRUNCATED_SUFFIX,
+) -> tuple[str, bool]:
+    """按 UTF-8 字节上限安全截断（须在 sanitize_secrets 脱敏后调用，保证零乱码与字节不超限）。"""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    if max_bytes <= 0:
+        return "", True
+    suffix_bytes = suffix.encode("utf-8")
+    if max_bytes <= len(suffix_bytes):
+        return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+    budget = max_bytes - len(suffix_bytes)
+    prefix = encoded[:budget].decode("utf-8", errors="ignore")
+    return prefix + suffix, True
 
 
 def sanitize_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
@@ -221,6 +281,7 @@ class HostUpdaterEngine:
         *,
         repo_dir: Path,
         branch: str = "main",
+        channel: str = "tag",
         token: str,
         state_file: Path,
         lock_file: Path,
@@ -236,6 +297,7 @@ class HostUpdaterEngine:
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
         self.branch = validate_branch_name(branch)
+        self.channel = validate_channel(channel)
         self.token = token
         self.state_file = Path(state_file)
         self.lock_file = Path(lock_file)
@@ -618,11 +680,261 @@ class HostUpdaterEngine:
                 stage="building",
             )
 
+    def _fetch_trusted_branch(self, *, timeout: float, job_id: Optional[str] = None) -> str:
+        """CR-P02 / CR-C02：显式 --no-tags 抓取完整分支引用并固定本次新鲜 40 位 Commit SHA，超时按 fetching 失败关闭。"""
+        refspec = f"+refs/heads/{self.branch}:refs/remotes/origin/{self.branch}"
+        try:
+            fetch_res = self._git("fetch", "--no-tags", "origin", refspec, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            timeout_msg = f"拉取远端分支 origin/{self.branch} 超时（>{timeout:.0f}s）"
+            if job_id:
+                self._append_log(job_id, timeout_msg)
+            raise UpdaterError(timeout_msg, stage="fetching") from exc
+        if job_id:
+            self._append_log(job_id, fetch_res.stdout + "\n" + fetch_res.stderr)
+        if fetch_res.returncode != 0:
+            raise UpdaterError(
+                f"拉取远端分支 origin/{self.branch} 失败：{self._sanitize(fetch_res.stderr or fetch_res.stdout)}",
+                stage="fetching",
+            )
+        full_ref = f"refs/remotes/origin/{self.branch}^{{commit}}"
+        try:
+            rev_res = self._git("rev-parse", "--verify", full_ref, timeout=15.0)
+        except subprocess.TimeoutExpired as exc:
+            raise UpdaterError("解析受信任分支提交超时", stage="fetching") from exc
+        if rev_res.returncode != 0:
+            raise UpdaterError(
+                f"无法解析受信任分支提交：{self._sanitize(rev_res.stderr or rev_res.stdout)}",
+                stage="fetching",
+            )
+        try:
+            return validate_sha40(rev_res.stdout.strip())
+        except ValueError as exc:
+            raise UpdaterError(f"受信任分支提交 SHA 非法：{exc}", stage="fetching") from exc
+
+    def _sync_remote_tags(
+        self,
+        *,
+        timeout: float,
+        required: bool,
+        job_id: Optional[str] = None,
+    ) -> bool:
+        """CR-P01 / CR-C02：隔离同步远端标签至专属空间；可选同步（branch）失败或超时返回 False 禁用旧缓存降级，必需同步（tag）失败关闭。"""
+        refspec = f"+refs/tags/*:{UPDATER_REMOTE_TAGS_PREFIX}*"
+        try:
+            sync_res = self._git("fetch", "--no-tags", "--prune", "origin", refspec, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            timeout_msg = f"同步远端标签超时（>{timeout:.0f}s）"
+            if job_id:
+                self._append_log(job_id, timeout_msg)
+            if required:
+                raise UpdaterError(f"{timeout_msg}，已拒绝更新", stage="fetching") from exc
+            return False
+        if job_id:
+            self._append_log(job_id, sync_res.stdout + "\n" + sync_res.stderr)
+        if sync_res.returncode != 0:
+            if required:
+                raise UpdaterError(
+                    f"同步远端标签失败：{self._sanitize(sync_res.stderr or sync_res.stdout)}",
+                    stage="fetching",
+                )
+            return False
+        return True
+
+    def _list_remote_semver_tags(self) -> list[TagEntry]:
+        """两段式枚举专属空间内全部严格 ASCII SemVer 正式版标签并解引用至 40 位 Commit SHA。"""
+        fmt = "%(refname:lstrip=3)%1f%(objecttype)%1f%(objectname)%1f%(*objectname)%1f%(*objecttype)"
+        res = self._git("for-each-ref", f"--format={fmt}", UPDATER_REMOTE_TAGS_NAMESPACE, timeout=30.0)
+        if res.returncode != 0:
+            return []
+
+        entries: list[TagEntry] = []
+        for line in res.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\x1f")
+            if len(parts) < 5:
+                continue
+            name = parts[0].strip()
+            obj_type = parts[1].strip()
+            obj_name = parts[2].strip()
+            peeled_name = parts[3].strip()
+            peeled_type = parts[4].strip()
+
+            ver_tuple = parse_semver_tag(name)
+            if ver_tuple is None:
+                continue
+
+            full_ref = f"{UPDATER_REMOTE_TAGS_PREFIX}{name}"
+            raw_sha = ""
+            is_annotated = False
+
+            if obj_type == "tag":
+                is_annotated = True
+                if peeled_type == "commit" and peeled_name:
+                    raw_sha = peeled_name
+                elif peeled_type in ("blob", "tree"):
+                    continue
+                else:
+                    peel_res = self._git("rev-parse", "--verify", f"{full_ref}^{{commit}}", timeout=10.0)
+                    if peel_res.returncode != 0:
+                        continue
+                    raw_sha = peel_res.stdout.strip()
+            elif obj_type == "commit":
+                is_annotated = False
+                raw_sha = obj_name
+            else:
+                continue
+
+            try:
+                commit_sha = validate_sha40(raw_sha)
+            except ValueError:
+                continue
+
+            entries.append(
+                TagEntry(
+                    name=name,
+                    full_ref=full_ref,
+                    version_tuple=ver_tuple,
+                    commit_sha=commit_sha,
+                    is_annotated=is_annotated,
+                )
+            )
+        entries.sort(key=lambda item: item.version_tuple, reverse=True)
+        return entries
+
+    def resolve_commit_version(self, commit_sha: str, valid_tags: list[TagEntry]) -> str:
+        """D3:A：仅从专属远端标签空间解析提交对应语义化版本（精确 Tag / 最近祖先派生 / dev+<short_sha>）。"""
+        try:
+            sha = validate_sha40(commit_sha)
+        except ValueError:
+            return "unknown"
+
+        exact = [t for t in valid_tags if t.commit_sha == sha]
+        if exact:
+            return max(exact, key=lambda t: t.version_tuple).name
+
+        if valid_tags:
+            merged_res = self._git(
+                "for-each-ref",
+                "--merged",
+                sha,
+                "--format=%(refname:lstrip=3)",
+                UPDATER_REMOTE_TAGS_NAMESPACE,
+                timeout=15.0,
+            )
+            if merged_res.returncode == 0:
+                merged_names = {ln.strip() for ln in merged_res.stdout.splitlines() if ln.strip()}
+                ancestors = [t for t in valid_tags if t.name in merged_names]
+                if ancestors:
+                    best_anc = max(ancestors, key=lambda t: t.version_tuple)
+                    return f"{best_anc.name}-dev+{sha[:8]}"
+
+        return f"dev+{sha[:8]}"
+
+    def _read_tag_notes(self, tag: TagEntry) -> str:
+        if not tag.is_annotated:
+            return ""
+        res = self._git("for-each-ref", "--format=%(contents)", tag.full_ref, timeout=10.0)
+        if res.returncode != 0:
+            return ""
+        return res.stdout.strip()
+
+    def _collect_commits(self, base_sha: str, target_sha: str) -> tuple[int, list[dict[str, str]]]:
+        behind_count = 0
+        commits: list[dict[str, str]] = []
+        if base_sha == target_sha:
+            return behind_count, commits
+        cnt_res = self._git("rev-list", "--count", f"{base_sha}..{target_sha}")
+        if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
+            behind_count = int(cnt_res.stdout.strip())
+        log_res = self._git(
+            "log",
+            f"{base_sha}..{target_sha}",
+            "-n",
+            "20",
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cI",
+        )
+        if log_res.returncode == 0:
+            for line in log_res.stdout.splitlines():
+                parts = line.split("\x1f")
+                if len(parts) >= 5:
+                    commits.append(
+                        {
+                            "sha": parts[0],
+                            "short_sha": parts[1],
+                            "subject": self._sanitize(parts[2]),
+                            "author": parts[3],
+                            "date": parts[4],
+                        }
+                    )
+        return behind_count, commits
+
+    def _collect_release_notes(
+        self,
+        current_sha: str,
+        target_sha: str,
+        valid_tags: list[TagEntry],
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """D1:A：按 SemVer 降序收集跨版本区间正式版 Tag 注释，严格先脱敏再按 UTF-8 字节安全截断。"""
+        rl_res = self._git("rev-list", f"{current_sha}..{target_sha}", timeout=30.0)
+        if rl_res.returncode != 0:
+            return [], False
+        range_shas = {ln.strip().lower() for ln in rl_res.stdout.splitlines() if ln.strip()}
+        in_range = sorted(
+            [t for t in valid_tags if t.commit_sha in range_shas],
+            key=lambda t: t.version_tuple,
+            reverse=True,
+        )
+        truncated = False
+        if len(in_range) > MAX_RELEASE_NOTES_ITEMS:
+            in_range = in_range[:MAX_RELEASE_NOTES_ITEMS]
+            truncated = True
+
+        notes_out: list[dict[str, Any]] = []
+        total_bytes = 0
+        for tag in in_range:
+            raw_note = self._read_tag_notes(tag)
+            clean_note = self._sanitize(raw_note)
+            note_text, single_trunc = _truncate_utf8_bytes(clean_note, MAX_SINGLE_NOTE_BYTES)
+            if single_trunc:
+                truncated = True
+            remaining = MAX_TOTAL_NOTES_BYTES - total_bytes
+            encoded_len = len(note_text.encode("utf-8"))
+            if encoded_len > remaining:
+                if remaining <= 0:
+                    note_text = ""
+                else:
+                    note_text, _ = _truncate_utf8_bytes(note_text, remaining)
+                truncated = True
+            total_bytes += len(note_text.encode("utf-8"))
+            notes_out.append(
+                {
+                    "tag": tag.name,
+                    "sha": tag.commit_sha,
+                    "short_sha": tag.commit_sha[:8],
+                    "notes": note_text,
+                }
+            )
+        return notes_out, truncated
+
     def health_summary(self) -> dict[str, Any]:
         isolated, err = self.check_mount_isolation()
+        head_sha = "unknown"
+        head_res = self._git("rev-parse", "HEAD", timeout=10.0)
+        if head_res.returncode == 0:
+            try:
+                head_sha = validate_sha40(head_res.stdout.strip())
+            except ValueError:
+                head_sha = "unknown"
+        valid_tags = self._list_remote_semver_tags() if head_sha != "unknown" else []
+        head_version = self.resolve_commit_version(head_sha, valid_tags)
         return {
             "status": "ok",
             "branch": self.branch,
+            "channel": self.channel,
+            "head_sha": head_sha,
+            "head_version": head_version,
             "mount_isolated": isolated,
             "mount_check_error": self._sanitize(err) if err else None,
         }
@@ -638,55 +950,207 @@ class HostUpdaterEngine:
             raise UpdaterError(f"读取本地 HEAD 失败：{head_res.stderr}", stage="fetching")
         current_sha = validate_sha40(head_res.stdout.strip())
 
-        fetch_res = self._git("fetch", "origin", self.branch, timeout=120.0)
-        if fetch_res.returncode != 0:
-            raise UpdaterError(
-                f"拉取远端分支 origin/{self.branch} 失败：{self._sanitize(fetch_res.stderr or fetch_res.stdout)}",
-                stage="fetching",
+        trusted_branch_sha = self._fetch_trusted_branch(timeout=20.0)
+        tags_synced = self._sync_remote_tags(timeout=20.0, required=(self.channel == "tag"))
+        valid_tags = self._list_remote_semver_tags() if tags_synced else []
+        current_version = self.resolve_commit_version(current_sha, valid_tags)
+
+        if self.channel == "tag":
+            if not valid_tags:
+                return {
+                    "channel": "tag",
+                    "branch": self.branch,
+                    "current_sha": current_sha,
+                    "current_short_sha": current_sha[:8],
+                    "current_version": current_version,
+                    "latest_sha": current_sha,
+                    "latest_short_sha": current_sha[:8],
+                    "latest_version": current_version,
+                    "target_tag": None,
+                    "update_available": False,
+                    "behind_count": 0,
+                    "commits": [],
+                    "release_notes": [],
+                    "release_notes_truncated": False,
+                    "warning": (
+                        "远端仓库尚无正式版标签（vX.Y.Z），当前稳定版通道无可用更新；"
+                        "请使用 scripts/release.sh 发布正式版标签，或在宿主机 .env 临时切换 SYSTEM_UPDATE_CHANNEL=branch"
+                    ),
+                    "blocked_reason": None,
+                    "mount_isolated": True,
+                }
+
+            highest = max(valid_tags, key=lambda t: t.version_tuple)
+            trust_res = self._git("merge-base", "--is-ancestor", highest.commit_sha, trusted_branch_sha)
+            if trust_res.returncode != 0:
+                blocked = (
+                    f"远端最新正式版标签 {highest.name}（{highest.commit_sha[:8]}）"
+                    f"未位于受信任部署分支 origin/{self.branch} 历史中，已按安全策略拦截更新"
+                )
+                return {
+                    "channel": "tag",
+                    "branch": self.branch,
+                    "current_sha": current_sha,
+                    "current_short_sha": current_sha[:8],
+                    "current_version": current_version,
+                    "latest_sha": highest.commit_sha,
+                    "latest_short_sha": highest.commit_sha[:8],
+                    "latest_version": highest.name,
+                    "target_tag": None,
+                    "update_available": False,
+                    "behind_count": 0,
+                    "commits": [],
+                    "release_notes": [],
+                    "release_notes_truncated": False,
+                    "warning": blocked,
+                    "blocked_reason": blocked,
+                    "mount_isolated": True,
+                }
+
+            if highest.commit_sha == current_sha:
+                return {
+                    "channel": "tag",
+                    "branch": self.branch,
+                    "current_sha": current_sha,
+                    "current_short_sha": current_sha[:8],
+                    "current_version": current_version,
+                    "latest_sha": current_sha,
+                    "latest_short_sha": current_sha[:8],
+                    "latest_version": highest.name,
+                    "target_tag": highest.name,
+                    "update_available": False,
+                    "behind_count": 0,
+                    "commits": [],
+                    "release_notes": [],
+                    "release_notes_truncated": False,
+                    "warning": None,
+                    "blocked_reason": None,
+                    "mount_isolated": True,
+                }
+
+            ff_res = self._git("merge-base", "--is-ancestor", current_sha, highest.commit_sha)
+            if ff_res.returncode != 0:
+                ahead_res = self._git("merge-base", "--is-ancestor", highest.commit_sha, current_sha)
+                if ahead_res.returncode == 0:
+                    warn_msg = (
+                        f"当前运行版本（{current_version}）领先于最新正式版标签 {highest.name}（{highest.commit_sha[:8]}），"
+                        "稳定版通道不执行降级，等待更高正式版标签发布"
+                    )
+                    return {
+                        "channel": "tag",
+                        "branch": self.branch,
+                        "current_sha": current_sha,
+                        "current_short_sha": current_sha[:8],
+                        "current_version": current_version,
+                        "latest_sha": highest.commit_sha,
+                        "latest_short_sha": highest.commit_sha[:8],
+                        "latest_version": highest.name,
+                        "target_tag": None,
+                        "update_available": False,
+                        "behind_count": 0,
+                        "commits": [],
+                        "release_notes": [],
+                        "release_notes_truncated": False,
+                        "warning": warn_msg,
+                        "blocked_reason": None,
+                        "mount_isolated": True,
+                    }
+                blocked = (
+                    f"当前提交（{current_sha[:8]}）与最新正式版标签 {highest.name}（{highest.commit_sha[:8]}）"
+                    "存在历史分叉，无法安全快进，已按安全策略拦截更新"
+                )
+                return {
+                    "channel": "tag",
+                    "branch": self.branch,
+                    "current_sha": current_sha,
+                    "current_short_sha": current_sha[:8],
+                    "current_version": current_version,
+                    "latest_sha": highest.commit_sha,
+                    "latest_short_sha": highest.commit_sha[:8],
+                    "latest_version": highest.name,
+                    "target_tag": None,
+                    "update_available": False,
+                    "behind_count": 0,
+                    "commits": [],
+                    "release_notes": [],
+                    "release_notes_truncated": False,
+                    "warning": blocked,
+                    "blocked_reason": blocked,
+                    "mount_isolated": True,
+                }
+
+            behind_count, commits = self._collect_commits(current_sha, highest.commit_sha)
+            release_notes, notes_truncated = self._collect_release_notes(
+                current_sha, highest.commit_sha, valid_tags
             )
+            return {
+                "channel": "tag",
+                "branch": self.branch,
+                "current_sha": current_sha,
+                "current_short_sha": current_sha[:8],
+                "current_version": current_version,
+                "latest_sha": highest.commit_sha,
+                "latest_short_sha": highest.commit_sha[:8],
+                "latest_version": highest.name,
+                "target_tag": highest.name,
+                "update_available": behind_count > 0,
+                "behind_count": behind_count,
+                "commits": commits,
+                "release_notes": release_notes,
+                "release_notes_truncated": notes_truncated,
+                "warning": None,
+                "blocked_reason": None,
+                "mount_isolated": True,
+            }
 
-        remote_res = self._git("rev-parse", f"origin/{self.branch}")
-        if remote_res.returncode != 0:
-            raise UpdaterError(f"读取远端提交失败：{remote_res.stderr}", stage="fetching")
-        latest_sha = validate_sha40(remote_res.stdout.strip())
-
-        commits: list[dict[str, str]] = []
+        # branch 开发通道
+        latest_sha = trusted_branch_sha
+        latest_version = self.resolve_commit_version(latest_sha, valid_tags)
         behind_count = 0
-        if latest_sha != current_sha:
-            cnt_res = self._git("rev-list", "--count", f"{current_sha}..{latest_sha}")
-            if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
-                behind_count = int(cnt_res.stdout.strip())
+        commits = []
+        update_available = False
+        warning: Optional[str] = None
+        blocked_reason: Optional[str] = None
 
-            log_res = self._git(
-                "log",
-                f"{current_sha}..{latest_sha}",
-                "-n",
-                "20",
-                "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cI",
-            )
-            if log_res.returncode == 0:
-                for line in log_res.stdout.splitlines():
-                    parts = line.split("\x1f")
-                    if len(parts) >= 5:
-                        commits.append(
-                            {
-                                "sha": parts[0],
-                                "short_sha": parts[1],
-                                "subject": self._sanitize(parts[2]),
-                                "author": parts[3],
-                                "date": parts[4],
-                            }
-                        )
+        if latest_sha != current_sha:
+            ff_res = self._git("merge-base", "--is-ancestor", current_sha, latest_sha)
+            if ff_res.returncode == 0:
+                behind_count, commits = self._collect_commits(current_sha, latest_sha)
+                update_available = behind_count > 0
+            else:
+                ahead_res = self._git("merge-base", "--is-ancestor", latest_sha, current_sha)
+                if ahead_res.returncode == 0:
+                    warning = (
+                        f"当前本地提交（{current_sha[:8]}）领先于远端分支 origin/{self.branch}（{latest_sha[:8]}），无需更新"
+                    )
+                else:
+                    blocked_reason = (
+                        f"当前提交（{current_sha[:8]}）与远端分支 origin/{self.branch}（{latest_sha[:8]}）"
+                        "存在历史分叉，无法安全快进，已拒绝更新"
+                    )
+                    warning = blocked_reason
+
+        if not tags_synced:
+            tag_warn = "远端标签同步失败或超时，已禁用旧标签缓存并降级使用提交哈希展示开发分支版本"
+            warning = f"{warning}；{tag_warn}" if warning else tag_warn
 
         return {
+            "channel": "branch",
             "branch": self.branch,
             "current_sha": current_sha,
             "current_short_sha": current_sha[:8],
+            "current_version": current_version,
             "latest_sha": latest_sha,
             "latest_short_sha": latest_sha[:8],
-            "update_available": latest_sha != current_sha and behind_count > 0,
+            "latest_version": latest_version,
+            "target_tag": None,
+            "update_available": update_available,
             "behind_count": behind_count,
             "commits": commits,
+            "release_notes": [],
+            "release_notes_truncated": False,
+            "warning": warning,
+            "blocked_reason": blocked_reason,
             "mount_isolated": True,
         }
 
@@ -696,12 +1160,30 @@ class HostUpdaterEngine:
         job_id: str,
         expected_target_sha: str,
         triggered_by: str,
+        expected_target_tag: Optional[str] = None,
         run_sync: bool = False,
     ) -> dict[str, Any]:
         target_sha = validate_sha40(expected_target_sha)
         clean_job_id = re.sub(r"[^A-Za-z0-9._-]", "", (job_id or "").strip())
         if not clean_job_id:
             raise UpdaterError("缺少合法的 job_id", stage="preflight", status_code=400)
+
+        clean_target_tag: Optional[str] = None
+        raw_tag = (expected_target_tag or "").strip()
+        if self.channel == "tag":
+            if not raw_tag or not SEMVER_TAG_PATTERN.fullmatch(raw_tag):
+                raise UpdaterError(
+                    "稳定版通道（tag）更新必须指定合法的正式版目标标签（vX.Y.Z），请刷新页面重新检查更新",
+                    stage="preflight",
+                    status_code=400,
+                )
+            clean_target_tag = raw_tag
+        elif raw_tag:
+            raise UpdaterError(
+                "当前宿主机更新器处于开发分支通道（branch），拒绝携带正式版目标标签的更新请求，请刷新页面重新检查更新",
+                stage="preflight",
+                status_code=400,
+            )
 
         self.lock_file.parent.mkdir(parents=True, exist_ok=True)
         lock_fd = open(self.lock_file, "a+", encoding="utf-8")
@@ -718,9 +1200,13 @@ class HostUpdaterEngine:
                 clean_job_id,
                 status="queued",
                 failed_stage=None,
+                channel=self.channel,
                 branch=self.branch,
                 from_sha="pending",
                 to_sha=target_sha,
+                from_version="pending",
+                to_version=clean_target_tag or f"dev+{target_sha[:8]}",
+                target_tag=clean_target_tag,
                 triggered_by=triggered_by or "admin",
                 started_at=_now_iso(),
                 finished_at=None,
@@ -737,12 +1223,12 @@ class HostUpdaterEngine:
             raise
 
         if run_sync:
-            self._run_apply_job(clean_job_id, target_sha, lock_fd)
+            self._run_apply_job(clean_job_id, target_sha, clean_target_tag, lock_fd)
             return self.get_job(clean_job_id) or job
 
         thread = threading.Thread(
             target=self._run_apply_job,
-            args=(clean_job_id, target_sha, lock_fd),
+            args=(clean_job_id, target_sha, clean_target_tag, lock_fd),
             daemon=True,
         )
         self._active_thread = thread
@@ -757,13 +1243,18 @@ class HostUpdaterEngine:
                 args.extend(["--build-arg", f"{env_key}={val}"])
         return args
 
-    def _verify_4point_health(self, target_sha: str) -> tuple[bool, str]:
-        """CR-13：限时执行 4 项整站联合验收（容器运行+SHA、app直连healthy、web首页HTML、web反代healthy）。"""
+    def _verify_4point_health(
+        self,
+        target_sha: str,
+        *,
+        expected_version: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        """CR-13 / R06：限时执行 4 项整站联合验收（容器运行+SHA+兼容APP_VERSION、app直连healthy、web首页HTML、web反代healthy）。"""
         deadline = time.monotonic() + max(self.health_timeout_seconds, 1.0)
         last_reason = "等待服务就绪"
 
         while True:
-            # 1. docker inspect telegram_app: Running == true 且 APP_GIT_SHA == target_sha
+            # 1. docker inspect telegram_app: Running == true 且 APP_GIT_SHA == target_sha（若含非 unknown APP_VERSION 同时核对）
             insp = self._run(
                 ["docker", "inspect", self.app_container_name],
                 cwd=str(self.repo_dir),
@@ -778,16 +1269,30 @@ class HostUpdaterEngine:
                     running = bool((info.get("State") or {}).get("Running"))
                     env_list = (info.get("Config") or {}).get("Env") or []
                     sha_env = ""
+                    ver_env = ""
                     for item in env_list:
-                        if isinstance(item, str) and item.startswith("APP_GIT_SHA="):
+                        if not isinstance(item, str):
+                            continue
+                        if item.startswith("APP_GIT_SHA="):
                             sha_env = item.split("=", 1)[1].strip().lower()
-                            break
+                        elif item.startswith("APP_VERSION="):
+                            ver_env = item.split("=", 1)[1].strip()
                     if not running:
                         last_reason = f"容器 {self.app_container_name} 尚未处于 Running 状态"
                     elif sha_env != target_sha.lower():
                         last_reason = (
                             f"容器 {self.app_container_name} 版本未切换到目标 SHA "
                             f"（期望 {target_sha[:8]}，实际 {sha_env[:8] or 'unknown'}）"
+                        )
+                    elif (
+                        expected_version
+                        and ver_env
+                        and ver_env.lower() != "unknown"
+                        and ver_env != expected_version
+                    ):
+                        last_reason = (
+                            f"容器 {self.app_container_name} 语义化版本不匹配 "
+                            f"（期望 {expected_version}，实际 {ver_env}）"
                         )
                     else:
                         check1_ok = True
@@ -838,7 +1343,13 @@ class HostUpdaterEngine:
                 return False, last_reason
             time.sleep(min(self.health_poll_interval_seconds, max(deadline - time.monotonic(), 0.05)))
 
-    def _run_apply_job(self, job_id: str, target_sha: str, lock_fd) -> None:
+    def _run_apply_job(
+        self,
+        job_id: str,
+        target_sha: str,
+        expected_target_tag: Optional[str],
+        lock_fd,
+    ) -> None:
         current_stage = "preflight"
         short_sha = target_sha[:8]
         app_staging_tag = f"telegram-assistant-app:staging-{short_sha}"
@@ -849,7 +1360,7 @@ class HostUpdaterEngine:
             # 1. preflight（在登记作业后再执行 git rev-parse 等慢命令）
             current_stage = "preflight"
             head_res = self._git("rev-parse", "HEAD")
-            from_sha = head_res.stdout.strip() if head_res.returncode == 0 else "unknown"
+            from_sha = head_res.stdout.strip().lower() if head_res.returncode == 0 else "unknown"
             self._update_job(
                 job_id,
                 status="preflight",
@@ -862,31 +1373,87 @@ class HostUpdaterEngine:
             if not isolated:
                 raise UpdaterError(mount_err or "生产容器源码挂载未隔离", stage="preflight")
 
-            # 2. fetching
+            # 2. fetching（双通道 + CR-P01/P02/P04 隔离同步、完整引用信任链与双锁复验）
             current_stage = "fetching"
-            self._update_job(job_id, status="fetching", current_step=f"拉取 origin/{self.branch} 并校验快进")
-            fetch_res = self._git("fetch", "origin", self.branch, timeout=120.0)
-            self._append_log(job_id, fetch_res.stdout + "\n" + fetch_res.stderr)
-            if fetch_res.returncode != 0:
-                raise UpdaterError(f"git fetch 失败：{fetch_res.stderr or fetch_res.stdout}", stage="fetching")
+            step_desc = (
+                f"拉取远端正式版标签并校验受信任分支 origin/{self.branch} 与目标 {expected_target_tag}"
+                if self.channel == "tag"
+                else f"拉取 origin/{self.branch} 并校验快进"
+            )
+            self._update_job(job_id, status="fetching", current_step=step_desc)
 
-            remote_res = self._git("rev-parse", f"origin/{self.branch}")
-            if remote_res.returncode != 0:
-                raise UpdaterError("无法解析远端分支最新提交", stage="fetching")
-            actual_remote_sha = validate_sha40(remote_res.stdout.strip())
-            if actual_remote_sha != target_sha:
-                raise UpdaterError(
-                    f"远端最新提交已变更为 {actual_remote_sha[:8]}（与确认的 {target_sha[:8]} 不一致），请重新检查更新",
-                    stage="fetching",
+            trusted_branch_sha = self._fetch_trusted_branch(timeout=120.0, job_id=job_id)
+            tags_synced = self._sync_remote_tags(
+                timeout=120.0,
+                required=(self.channel == "tag"),
+                job_id=job_id,
+            )
+            if not tags_synced and self.channel == "branch":
+                self._append_log(
+                    job_id,
+                    "远端标签同步失败或超时，开发分支通道已禁用旧标签缓存并降级使用提交哈希版本继续执行",
                 )
+            valid_tags = self._list_remote_semver_tags() if tags_synced else []
+            from_version = self.resolve_commit_version(from_sha, valid_tags)
 
-            anc_res = self._git("merge-base", "--is-ancestor", "HEAD", target_sha)
-            if anc_res.returncode != 0:
-                raise UpdaterError("当前提交无法快进到目标版本（非祖先关系），拒绝更新", stage="fetching")
+            if self.channel == "tag":
+                if not valid_tags:
+                    raise UpdaterError("远端仓库尚无正式版标签（vX.Y.Z），拒绝更新", stage="fetching")
+                highest = max(valid_tags, key=lambda t: t.version_tuple)
+                trust_res = self._git("merge-base", "--is-ancestor", highest.commit_sha, trusted_branch_sha)
+                if trust_res.returncode != 0:
+                    raise UpdaterError(
+                        f"远端最新正式版标签 {highest.name}（{highest.commit_sha[:8]}）"
+                        f"未位于受信任部署分支 origin/{self.branch} 历史中，已按安全策略拒绝更新",
+                        stage="fetching",
+                    )
+                if highest.commit_sha != target_sha or highest.name != expected_target_tag:
+                    raise UpdaterError(
+                        f"远端最新正式版已变更为 {highest.name}（{highest.commit_sha[:8]}），"
+                        f"与已确认的 {expected_target_tag}（{target_sha[:8]}）不一致，请重新检查更新",
+                        stage="fetching",
+                    )
+                if from_sha == target_sha:
+                    raise UpdaterError(
+                        f"当前已运行目标提交 {target_sha[:8]}（{highest.name}），无需重复更新",
+                        stage="fetching",
+                    )
+                anc_res = self._git("merge-base", "--is-ancestor", "HEAD", target_sha)
+                if anc_res.returncode != 0:
+                    raise UpdaterError(
+                        "当前提交无法快进到目标正式版（可能领先于目标版本或历史分叉），拒绝更新",
+                        stage="fetching",
+                    )
+                to_version = highest.name
+                locked_target_tag: Optional[str] = highest.name
+            else:
+                if trusted_branch_sha != target_sha:
+                    raise UpdaterError(
+                        f"远端最新提交已变更为 {trusted_branch_sha[:8]}（与确认的 {target_sha[:8]} 不一致），请重新检查更新",
+                        stage="fetching",
+                    )
+                if from_sha == target_sha:
+                    raise UpdaterError(
+                        f"当前已运行目标提交 {target_sha[:8]}，无需重复更新",
+                        stage="fetching",
+                    )
+                anc_res = self._git("merge-base", "--is-ancestor", "HEAD", target_sha)
+                if anc_res.returncode != 0:
+                    raise UpdaterError("当前提交无法快进到目标版本（非祖先关系），拒绝更新", stage="fetching")
+                to_version = self.resolve_commit_version(target_sha, valid_tags)
+                locked_target_tag = None
+
+            self._update_job(
+                job_id,
+                channel=self.channel,
+                from_version=from_version,
+                to_version=to_version,
+                target_tag=locked_target_tag,
+            )
 
             # 3. building（隔离临时 worktree + 暂存镜像 tag，失败绝对不触碰活目录、旧容器与 :latest 标签）
             current_stage = "building"
-            self._update_job(job_id, status="building", current_step="在隔离纯净工作树中构建新版本镜像")
+            self._update_job(job_id, status="building", current_step=f"在隔离纯净工作树中构建新版本镜像（{to_version}）")
             tmp_root = Path(tempfile.mkdtemp(prefix="tg-updater-wt-"))
             tmp_worktree = tmp_root / "src"
             wt_add = self._git("worktree", "add", "--detach", str(tmp_worktree), target_sha, timeout=120.0)
@@ -907,6 +1474,8 @@ class HostUpdaterEngine:
                 str(tmp_worktree / "Dockerfile"),
                 "-t",
                 app_staging_tag,
+                "--build-arg",
+                f"APP_VERSION={to_version}",
                 "--build-arg",
                 f"APP_GIT_SHA={target_sha}",
                 "--build-arg",
@@ -989,10 +1558,10 @@ class HostUpdaterEngine:
             if up_res.returncode != 0:
                 raise UpdaterError(f"docker compose up 切换失败：{up_res.stderr or up_res.stdout}", stage="switching")
 
-            # 5. health_checking（CR-13 4 项整站联合验收）
+            # 5. health_checking（CR-13 / R06 4 项整站联合验收）
             current_stage = "health_checking"
             self._update_job(job_id, status="health_checking", current_step="执行 4 项整站健康联合验收")
-            ok_health, health_msg = self._verify_4point_health(target_sha)
+            ok_health, health_msg = self._verify_4point_health(target_sha, expected_version=to_version)
             if not ok_health:
                 logs_res = self._run(
                     [
@@ -1134,10 +1703,12 @@ def _make_handler(engine: HostUpdaterEngine):
 
             if path == "/apply":
                 try:
+                    raw_target_tag = body.get("expected_target_tag")
                     job = engine.start_apply(
                         job_id=str(body.get("job_id") or ""),
                         expected_target_sha=str(body.get("expected_target_sha") or ""),
                         triggered_by=str(body.get("triggered_by") or "admin"),
+                        expected_target_tag=str(raw_target_tag) if raw_target_tag is not None else None,
                     )
                     self._send_json(202, {"job": job})
                 except (UpdaterError, ValueError) as exc:
@@ -1199,6 +1770,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Telegram Assistant Host Updater Service")
     parser.add_argument("--repo-dir", default=os.environ.get("UPDATER_REPO_DIR", "."))
     parser.add_argument("--branch", default=os.environ.get("SYSTEM_UPDATE_BRANCH", "main"))
+    parser.add_argument("--channel", default=os.environ.get("SYSTEM_UPDATE_CHANNEL", "tag"))
     parser.add_argument("--token", default=os.environ.get("SYSTEM_UPDATE_TOKEN", ""))
     parser.add_argument(
         "--socket",
@@ -1225,9 +1797,16 @@ def main() -> int:
     if not sock_path.is_absolute():
         sock_path = repo_dir / sock_path
 
+    try:
+        resolved_channel = validate_channel(args.channel)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     engine = HostUpdaterEngine(
         repo_dir=repo_dir,
         branch=args.branch,
+        channel=resolved_channel,
         token=args.token.strip(),
         state_file=updater_dir / "state.json",
         lock_file=updater_dir / "updater.lock",

@@ -7,6 +7,7 @@ Requires=docker.service
 Type=simple
 WorkingDirectory=__REPO_DIR__
 EnvironmentFile=__REPO_DIR__/.env
+# 更新通道由 .env 中 SYSTEM_UPDATE_CHANNEL 单一事实源驱动（默认 tag，可选 branch），不在此硬编码 --channel
 ExecStart=/usr/bin/env python3 __REPO_DIR__/scripts/host_updater.py --repo-dir __REPO_DIR__ --branch __BRANCH__ --socket __REPO_DIR__/.updater/updater.sock
 Restart=on-failure
 RestartSec=3

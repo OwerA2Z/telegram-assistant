@@ -47,6 +47,7 @@ async def apply_system_update(
             db,
             current_user,
             expected_target_sha=body.expected_target_sha,
+            expected_target_tag=body.expected_target_tag,
             wait_for_drain=body.wait_for_drain,
             db_factory=make_session_factory(db),
         )
