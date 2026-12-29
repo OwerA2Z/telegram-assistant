@@ -238,6 +238,9 @@ const DEFAULT_SCHEDULE_QUOTA: ScheduleQuotaValue = {
   trigger_config: "{}",
   daily_window_start: null,
   daily_window_end: null,
+  schedule_run_count: 1,
+  schedule_run_interval_seconds: 60,
+  schedule_continue_on_error: false,
   quota_period: "none",
   quota_max_runs: null,
   quota_reset_time: "00:00",
@@ -1139,6 +1142,9 @@ export function Playbooks() {
       trigger_config: record.trigger_config || "{}",
       daily_window_start: record.daily_window_start ?? null,
       daily_window_end: record.daily_window_end ?? null,
+      schedule_run_count: record.schedule_run_count ?? 1,
+      schedule_run_interval_seconds: record.schedule_run_interval_seconds ?? 60,
+      schedule_continue_on_error: Boolean(record.schedule_continue_on_error),
       quota_period: record.quota_period || "none",
       quota_max_runs: record.quota_max_runs ?? null,
       quota_reset_time: record.quota_reset_time || "00:00",
@@ -1428,6 +1434,11 @@ export function Playbooks() {
         daily_window_end: scheduleQuota.daily_window_end
           ? String(scheduleQuota.daily_window_end).trim()
           : null,
+        schedule_run_count: Number(scheduleQuota.schedule_run_count ?? 1),
+        schedule_run_interval_seconds: Number(
+          scheduleQuota.schedule_run_interval_seconds ?? 60
+        ),
+        schedule_continue_on_error: Boolean(scheduleQuota.schedule_continue_on_error),
         quota_period: scheduleQuota.quota_period,
         quota_max_runs:
           scheduleQuota.quota_period === "none" ? null : Number(scheduleQuota.quota_max_runs),
@@ -1462,8 +1473,10 @@ export function Playbooks() {
 
   const handleClickExecute = (record: Playbook) => {
     if (record.active_run_id || record.active_manual_batch) {
+      const batchSourceLabel =
+        record.active_manual_batch?.trigger_source === "scheduled" ? "定时循环" : "手动循环";
       const hint = record.active_manual_batch
-        ? `该剧本当前有进行中的手动循环（第 ${record.active_manual_batch.current_round}/${record.active_manual_batch.total_rounds} 轮），已为您打开运行记录`
+        ? `该剧本当前有进行中的${batchSourceLabel}（第 ${record.active_manual_batch.current_round}/${record.active_manual_batch.total_rounds} 轮），已为您打开运行记录`
         : `该剧本当前已有运行中实例 #${record.active_run_id}，已为您打开运行记录`;
       message.warning(hint);
       setFilterPlaybookId(record.id);
@@ -1846,7 +1859,8 @@ export function Playbooks() {
             {batch && batchMeta && (
               <div style={{ marginTop: 4 }}>
                 <Tag color={batchMeta.color} style={{ marginInlineEnd: 4 }}>
-                  循环 {batch.current_round}/{batch.total_rounds} 轮 · {batchMeta.label}
+                  {batch.trigger_source === "scheduled" ? "定时循环" : "手动循环"}{" "}
+                  {batch.current_round}/{batch.total_rounds} 轮 · {batchMeta.label}
                   {batch.status === "waiting_next_round" && batch.next_round_at ? (
                     <BatchCountdown
                       nextRoundAt={batch.next_round_at}
@@ -2201,7 +2215,9 @@ export function Playbooks() {
           <Space size={6} wrap>
             {record.active_manual_batch ? (
               <Popconfirm
-                title={`确认立即停止循环（当前第 ${record.active_manual_batch.current_round}/${record.active_manual_batch.total_rounds} 轮）？`}
+                title={`确认立即停止${
+                  record.active_manual_batch.trigger_source === "scheduled" ? "定时" : "手动"
+                }循环（当前第 ${record.active_manual_batch.current_round}/${record.active_manual_batch.total_rounds} 轮）？`}
                 description="将立即终止后续轮次；若本轮正在执行，也会同步中止并释放账号锁。"
                 onConfirm={() => cancelBatchMut.mutate(record.active_manual_batch!.id)}
               >
@@ -4126,7 +4142,7 @@ export function Playbooks() {
         {(manualBatchesData?.items?.length ?? 0) > 0 && (
           <Card
             size="small"
-            title="手动循环执行批次"
+            title="循环执行批次（定时 / 手动）"
             style={{ marginBottom: 14 }}
           >
             <Table<PlaybookManualBatch>
@@ -4137,7 +4153,17 @@ export function Playbooks() {
               pagination={false}
               columns={[
                 { title: "批次", dataIndex: "id", width: 70, render: (v: number) => `#${v}` },
-                { title: "剧本名称", dataIndex: "playbook_name", width: 160, ellipsis: true },
+                {
+                  title: "来源",
+                  dataIndex: "trigger_source",
+                  width: 96,
+                  render: (src?: string) => (
+                    <Tag color={src === "scheduled" ? "blue" : "default"}>
+                      {src === "scheduled" ? "定时循环" : "手动循环"}
+                    </Tag>
+                  ),
+                },
+                { title: "剧本名称", dataIndex: "playbook_name", width: 150, ellipsis: true },
                 {
                   title: "进度",
                   width: 150,
@@ -4178,7 +4204,9 @@ export function Playbooks() {
                   render: (_: unknown, b: PlaybookManualBatch) =>
                     ["running", "waiting_next_round"].includes(b.status) ? (
                       <Popconfirm
-                        title="确认停止该手动循环批次？"
+                        title={`确认停止该${
+                          b.trigger_source === "scheduled" ? "定时" : "手动"
+                        }循环批次？`}
                         onConfirm={() => cancelBatchMut.mutate(b.id)}
                       >
                         <Button

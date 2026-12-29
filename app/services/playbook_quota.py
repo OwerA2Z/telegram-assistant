@@ -1006,6 +1006,7 @@ async def batch_get_playbook_runtime_meta(
         active_batch_map[int(batch.playbook_id)] = PlaybookManualBatchSummary(
             id=batch.id,
             status=batch.status,
+            trigger_source=str(getattr(batch, "trigger_source", None) or "manual"),
             total_rounds=int(batch.total_rounds),
             executed_rounds=int(batch.executed_rounds),
             completed_rounds=int(batch.completed_rounds),

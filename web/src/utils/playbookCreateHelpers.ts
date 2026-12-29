@@ -100,6 +100,9 @@ export const DEFAULT_SCHEDULE_QUOTA_DRAFT: ScheduleQuotaValue = {
   trigger_config: "{}",
   daily_window_start: null,
   daily_window_end: null,
+  schedule_run_count: 1,
+  schedule_run_interval_seconds: 60,
+  schedule_continue_on_error: false,
   quota_period: "none",
   quota_max_runs: null,
   quota_reset_time: "00:00",
@@ -944,6 +947,9 @@ export function buildClonedPlaybookDraft(
       trigger_config: source.trigger_config || "{}",
       daily_window_start: source.daily_window_start ?? null,
       daily_window_end: source.daily_window_end ?? null,
+      schedule_run_count: source.schedule_run_count ?? 1,
+      schedule_run_interval_seconds: source.schedule_run_interval_seconds ?? 60,
+      schedule_continue_on_error: Boolean(source.schedule_continue_on_error),
       quota_period: source.quota_period || "none",
       quota_max_runs: source.quota_max_runs ?? null,
       quota_reset_time: source.quota_reset_time || "00:00",
@@ -1577,6 +1583,11 @@ export function buildPlaybookPayloadFromDraft(
     daily_window_end: draft.scheduleQuota.daily_window_end
       ? String(draft.scheduleQuota.daily_window_end).trim()
       : null,
+    schedule_run_count: Number(draft.scheduleQuota.schedule_run_count ?? 1),
+    schedule_run_interval_seconds: Number(
+      draft.scheduleQuota.schedule_run_interval_seconds ?? 60
+    ),
+    schedule_continue_on_error: Boolean(draft.scheduleQuota.schedule_continue_on_error),
     quota_period: draft.scheduleQuota.quota_period,
     quota_max_runs:
       draft.scheduleQuota.quota_period === "none"

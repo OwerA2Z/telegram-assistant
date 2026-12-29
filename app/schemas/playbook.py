@@ -1082,6 +1082,9 @@ class PlaybookCreate(BaseModel):
     trigger_config: str | dict[str, Any] = Field(default="{}")
     daily_window_start: Optional[str] = None
     daily_window_end: Optional[str] = None
+    schedule_run_count: int = Field(default=1, ge=1, le=50)
+    schedule_run_interval_seconds: int = Field(default=60, ge=5, le=86400)
+    schedule_continue_on_error: bool = False
     quota_period: Literal["none", "daily", "weekly"] = "none"
     quota_max_runs: Optional[int] = Field(default=None, ge=1, le=10000)
     quota_reset_time: str = Field(default="00:00")
@@ -1117,6 +1120,33 @@ class PlaybookCreate(BaseModel):
         validated = _validate_hhmm(v)
         return validated or "00:00"
 
+    @field_validator("schedule_run_count", mode="before")
+    @classmethod
+    def check_schedule_run_count_strict(cls, v: Any) -> int:
+        if type(v) is not int:
+            raise ValueError("schedule_run_count 必须为整数（严禁布尔值、浮点数、空值或数字字符串）")
+        if v < 1 or v > 50:
+            raise ValueError("schedule_run_count 必须在 1..50 之间")
+        return v
+
+    @field_validator("schedule_run_interval_seconds", mode="before")
+    @classmethod
+    def check_schedule_run_interval_strict(cls, v: Any) -> int:
+        if type(v) is not int:
+            raise ValueError(
+                "schedule_run_interval_seconds 必须为整数（严禁布尔值、浮点数、空值或数字字符串）"
+            )
+        if v < 5 or v > 86400:
+            raise ValueError("schedule_run_interval_seconds 必须在 5..86400 之间")
+        return v
+
+    @field_validator("schedule_continue_on_error", mode="before")
+    @classmethod
+    def check_schedule_continue_on_error_strict(cls, v: Any) -> bool:
+        if type(v) is not bool:
+            raise ValueError("schedule_continue_on_error 必须为布尔值")
+        return v
+
     @field_validator("quota_max_runs", mode="before")
     @classmethod
     def check_quota_max_runs_not_bool(cls, v: Any) -> Any:
@@ -1144,6 +1174,9 @@ class PlaybookUpdate(BaseModel):
     trigger_config: Optional[str | dict[str, Any]] = None
     daily_window_start: Optional[str] = None
     daily_window_end: Optional[str] = None
+    schedule_run_count: Optional[int] = Field(default=None, ge=1, le=50)
+    schedule_run_interval_seconds: Optional[int] = Field(default=None, ge=5, le=86400)
+    schedule_continue_on_error: Optional[bool] = None
     quota_period: Optional[Literal["none", "daily", "weekly"]] = None
     quota_max_runs: Optional[int] = Field(default=None, ge=1, le=10000)
     quota_reset_time: Optional[str] = None
@@ -1188,6 +1221,33 @@ class PlaybookUpdate(BaseModel):
     def check_quota_max_runs_not_bool(cls, v: Any) -> Any:
         return _reject_bool_int(v, "quota_max_runs")
 
+    @field_validator("schedule_run_count", mode="before")
+    @classmethod
+    def check_update_schedule_run_count_strict(cls, v: Any) -> int:
+        if type(v) is not int:
+            raise ValueError("schedule_run_count 必须为整数（严禁布尔值、浮点数、空值或数字字符串）")
+        if v < 1 or v > 50:
+            raise ValueError("schedule_run_count 必须在 1..50 之间")
+        return v
+
+    @field_validator("schedule_run_interval_seconds", mode="before")
+    @classmethod
+    def check_update_schedule_run_interval_strict(cls, v: Any) -> int:
+        if type(v) is not int:
+            raise ValueError(
+                "schedule_run_interval_seconds 必须为整数（严禁布尔值、浮点数、空值或数字字符串）"
+            )
+        if v < 5 or v > 86400:
+            raise ValueError("schedule_run_interval_seconds 必须在 5..86400 之间")
+        return v
+
+    @field_validator("schedule_continue_on_error", mode="before")
+    @classmethod
+    def check_update_schedule_continue_on_error_strict(cls, v: Any) -> bool:
+        if type(v) is not bool:
+            raise ValueError("schedule_continue_on_error 必须为布尔值")
+        return v
+
     @field_validator("quota_week_start_day", mode="before")
     @classmethod
     def check_quota_week_start_day_not_bool(cls, v: Any) -> Any:
@@ -1197,6 +1257,7 @@ class PlaybookUpdate(BaseModel):
 class PlaybookManualBatchSummary(BaseModel):
     id: int
     status: str
+    trigger_source: str = "manual"
     total_rounds: int
     executed_rounds: int = 0
     completed_rounds: int = 0
@@ -1223,6 +1284,9 @@ class PlaybookOut(BaseModel):
     trigger_config: str
     daily_window_start: Optional[str] = None
     daily_window_end: Optional[str] = None
+    schedule_run_count: int = 1
+    schedule_run_interval_seconds: int = 60
+    schedule_continue_on_error: bool = False
     quota_period: str = "none"
     quota_max_runs: Optional[int] = None
     quota_reset_time: str = "00:00"

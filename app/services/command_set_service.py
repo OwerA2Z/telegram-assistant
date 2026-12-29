@@ -386,6 +386,21 @@ class CommandSetService:
 
             roles_dumped = {k: v.model_dump() for k, v in pb_item.roles.items()}
             trigger_cfg_str = CommandSetService._normalize_trigger_config(pb_item.trigger_config)
+            eff_sched_count = (
+                pb_item.schedule_run_count
+                if pb_item.schedule_run_count is not None
+                else 1
+            )
+            eff_sched_interval = (
+                pb_item.schedule_run_interval_seconds
+                if pb_item.schedule_run_interval_seconds is not None
+                else 60
+            )
+            eff_sched_continue = (
+                pb_item.schedule_continue_on_error
+                if pb_item.schedule_continue_on_error is not None
+                else False
+            )
             try:
                 PlaybookService.validate_playbook_config(
                     code=code,
@@ -396,6 +411,9 @@ class CommandSetService:
                     on_failure_steps=[s.model_dump() for s in pb_item.on_failure_steps],
                     vars=dict(pb_item.vars),
                     exclusive_lock=pb_item.exclusive_lock,
+                    schedule_run_count=eff_sched_count,
+                    schedule_run_interval_seconds=eff_sched_interval,
+                    schedule_continue_on_error=eff_sched_continue,
                     quota_period=pb_item.quota_period,
                     quota_max_runs=pb_item.quota_max_runs,
                     quota_reset_time=pb_item.quota_reset_time,
@@ -504,6 +522,19 @@ class CommandSetService:
                 "steps": [s.model_dump() for s in pb_item.steps],
                 "on_failure_steps": [s.model_dump() for s in pb_item.on_failure_steps],
             }
+            if pb_item.schedule_run_count is not None:
+                payload["schedule_run_count"] = pb_item.schedule_run_count
+            elif existing is None:
+                payload["schedule_run_count"] = 1
+            if pb_item.schedule_run_interval_seconds is not None:
+                payload["schedule_run_interval_seconds"] = pb_item.schedule_run_interval_seconds
+            elif existing is None:
+                payload["schedule_run_interval_seconds"] = 60
+            if pb_item.schedule_continue_on_error is not None:
+                payload["schedule_continue_on_error"] = pb_item.schedule_continue_on_error
+            elif existing is None:
+                payload["schedule_continue_on_error"] = False
+
             if resolved_mounts is not None:
                 payload["output_template_mounts"] = resolved_mounts
                 # 同步校验展开后的步骤与剧本角色兼容性（防止片段引用了不存在的角色）
@@ -531,6 +562,9 @@ class CommandSetService:
                             on_failure_steps=payload["on_failure_steps"],
                             vars=dict(pb_item.vars),
                             exclusive_lock=pb_item.exclusive_lock,
+                            schedule_run_count=eff_sched_count,
+                            schedule_run_interval_seconds=eff_sched_interval,
+                            schedule_continue_on_error=eff_sched_continue,
                             quota_period=pb_item.quota_period,
                             quota_max_runs=pb_item.quota_max_runs,
                             quota_reset_time=pb_item.quota_reset_time,
@@ -760,6 +794,13 @@ class CommandSetService:
                 "trigger_config": trig_cfg,
                 "daily_window_start": pb.daily_window_start,
                 "daily_window_end": pb.daily_window_end,
+                "schedule_run_count": int(getattr(pb, "schedule_run_count", None) or 1),
+                "schedule_run_interval_seconds": int(
+                    getattr(pb, "schedule_run_interval_seconds", None) or 60
+                ),
+                "schedule_continue_on_error": bool(
+                    getattr(pb, "schedule_continue_on_error", False)
+                ),
                 "quota_period": str(getattr(pb, "quota_period", None) or "none"),
                 "quota_max_runs": getattr(pb, "quota_max_runs", None),
                 "quota_reset_time": str(getattr(pb, "quota_reset_time", None) or "00:00"),

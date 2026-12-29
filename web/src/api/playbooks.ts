@@ -234,6 +234,7 @@ export interface PlaybookQuotaStatus {
 export interface PlaybookManualBatchSummary {
   id: number;
   status: string;
+  trigger_source?: "manual" | "scheduled" | string;
   total_rounds: number;
   executed_rounds: number;
   completed_rounds: number;
@@ -274,6 +275,9 @@ export interface Playbook {
   trigger_config: string;
   daily_window_start?: string | null;
   daily_window_end?: string | null;
+  schedule_run_count?: number;
+  schedule_run_interval_seconds?: number;
+  schedule_continue_on_error?: boolean;
   quota_period: "none" | "daily" | "weekly";
   quota_max_runs?: number | null;
   quota_reset_time: string;

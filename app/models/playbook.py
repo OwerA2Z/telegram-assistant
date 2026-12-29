@@ -47,6 +47,15 @@ class Playbook(Base, TimestampMixin):
     trigger_config: Mapped[str] = mapped_column(Text, default="{}", server_default="{}", nullable=False)
     daily_window_start: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)
     daily_window_end: Mapped[Optional[str]] = mapped_column(String(5), nullable=True)
+    schedule_run_count: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+    schedule_run_interval_seconds: Mapped[int] = mapped_column(
+        Integer, default=60, server_default="60", nullable=False
+    )
+    schedule_continue_on_error: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
 
     quota_period: Mapped[str] = mapped_column(
         String(16), default=PlaybookQuotaPeriod.NONE, server_default="none", nullable=False

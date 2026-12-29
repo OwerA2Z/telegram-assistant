@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   Alert,
   Button,
@@ -9,6 +9,7 @@ import {
   Divider,
   Input,
   InputNumber,
+  Radio,
   Segmented,
   Select,
   Space,
@@ -36,6 +37,9 @@ export interface ScheduleQuotaValue {
   trigger_config: string;
   daily_window_start?: string | null;
   daily_window_end?: string | null;
+  schedule_run_count?: number;
+  schedule_run_interval_seconds?: number;
+  schedule_continue_on_error?: boolean;
   quota_period: "none" | "daily" | "weekly";
   quota_max_runs?: number | null;
   quota_reset_time: string;
@@ -115,6 +119,26 @@ export function validateScheduleQuotaValue(value: ScheduleQuotaValue): string | 
 
   if (value.trigger_type === "manual") {
     return null;
+  }
+
+  const runCount = value.schedule_run_count ?? 1;
+  if (
+    typeof runCount !== "number" ||
+    !Number.isInteger(runCount) ||
+    runCount < 1 ||
+    runCount > 50
+  ) {
+    return "每次定时触发执行次数必须为 1~50 之间的整数";
+  }
+
+  const runInterval = value.schedule_run_interval_seconds ?? 60;
+  if (
+    typeof runInterval !== "number" ||
+    !Number.isInteger(runInterval) ||
+    runInterval < 5 ||
+    runInterval > 86400
+  ) {
+    return "定时循环轮间间隔必须为 5~86400 秒（5 秒 ~ 24 小时）之间的整数";
   }
 
   const cfg = safeParseConfig(value.trigger_config);
@@ -258,26 +282,45 @@ export function formatQuotaRuleSummary(
   return "不限周期次数";
 }
 
+function formatRunIntervalShort(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "60 秒";
+  if (seconds % 3600 === 0) return `${seconds / 3600} 小时`;
+  if (seconds % 60 === 0) return `${seconds / 60} 分钟`;
+  return `${seconds} 秒`;
+}
+
 export function formatPlaybookScheduleSummary(
   pb: Pick<
     Playbook,
-    "trigger_type" | "trigger_config" | "daily_window_start" | "daily_window_end"
+    | "trigger_type"
+    | "trigger_config"
+    | "daily_window_start"
+    | "daily_window_end"
+    | "schedule_run_count"
+    | "schedule_run_interval_seconds"
   >,
   appTimezone?: string | null
 ): string {
   if (pb.trigger_type === "manual") {
     return "仅手动执行";
   }
+  const runCount = Number(pb.schedule_run_count ?? 1);
+  const runInterval = Number(pb.schedule_run_interval_seconds ?? 60);
+  const batchSuffix =
+    Number.isFinite(runCount) && runCount > 1
+      ? ` · 每次连跑 ${runCount} 轮（间隔 ${formatRunIntervalShort(runInterval)}）`
+      : "";
+
   const cfg = safeParseConfig(pb.trigger_config);
   if (!cfg) {
-    return `${pb.trigger_type}（自定义 JSON）`;
+    return `${pb.trigger_type}（自定义 JSON）${batchSuffix}`;
   }
   if (pb.trigger_type === "interval") {
     const secs = Number(cfg.seconds);
-    if (!Number.isFinite(secs) || secs <= 0) return "固定间隔（待配置）";
-    if (secs % 3600 === 0) return `每 ${secs / 3600} 小时`;
-    if (secs % 60 === 0) return `每 ${secs / 60} 分钟`;
-    return `每 ${secs} 秒`;
+    if (!Number.isFinite(secs) || secs <= 0) return `固定间隔（待配置）${batchSuffix}`;
+    if (secs % 3600 === 0) return `每 ${secs / 3600} 小时${batchSuffix}`;
+    if (secs % 60 === 0) return `每 ${secs / 60} 分钟${batchSuffix}`;
+    return `每 ${secs} 秒${batchSuffix}`;
   }
   if (pb.trigger_type === "cron") {
     const dow = parseDayOfWeekList(cfg.day_of_week);
@@ -293,29 +336,31 @@ export function formatPlaybookScheduleSummary(
           ? hours.map((h) => `${String(h).padStart(2, "0")}:${mStr}`).join(" / ")
           : `${hours.length} 个时段（:${mStr}）`;
       if (dow.length === 0 || dow.length === 7) {
-        return `每天 ${timeDesc}`;
+        return `每天 ${timeDesc}${batchSuffix}`;
       }
       if (
         dow.length === 5 &&
         ["mon", "tue", "wed", "thu", "fri"].every((d) => dow.includes(d))
       ) {
-        return `工作日 ${timeDesc}`;
+        return `工作日 ${timeDesc}${batchSuffix}`;
       }
       if (dow.length === 2 && dow.includes("sat") && dow.includes("sun")) {
-        return `周末 ${timeDesc}`;
+        return `周末 ${timeDesc}${batchSuffix}`;
       }
       const dowLabels = dow.map((k) => WEEKDAY_LABEL_BY_KEY[k] ?? k).join("、");
-      return `每${dowLabels} ${timeDesc}`;
+      return `每${dowLabels} ${timeDesc}${batchSuffix}`;
     }
-    return `定时 Cron（${JSON.stringify(cfg)}）`;
+    return `定时 Cron（${JSON.stringify(cfg)}）${batchSuffix}`;
   }
   if (pb.trigger_type === "date") {
     const runDate = typeof cfg.run_date === "string" ? cfg.run_date.trim() : "";
-    if (!runDate) return "一次性定时（未设时间）";
+    if (!runDate) return `一次性定时（未设时间）${batchSuffix}`;
     const formatted = formatIsoInTimeZone(runDate, appTimezone, "YYYY-MM-DD HH:mm");
-    return formatted !== "-" ? `一次性 ${formatted}` : `一次性 ${runDate}`;
+    return formatted !== "-"
+      ? `一次性 ${formatted}${batchSuffix}`
+      : `一次性 ${runDate}${batchSuffix}`;
   }
-  return pb.trigger_type;
+  return `${pb.trigger_type}${batchSuffix}`;
 }
 
 interface PlaybookScheduleEditorProps {
@@ -330,8 +375,20 @@ export function PlaybookScheduleEditor({
   appTimezone,
 }: PlaybookScheduleEditorProps) {
   const tzDisplay = appTimezone || "Asia/Shanghai";
+  const [runIntervalUnit, setRunIntervalUnit] = useState<"seconds" | "minutes">("seconds");
 
   const parsedCfg = useMemo(() => safeParseConfig(value.trigger_config), [value.trigger_config]);
+  const scheduleRunCount = value.schedule_run_count ?? 1;
+  const scheduleRunIntervalSeconds = value.schedule_run_interval_seconds ?? 60;
+  const scheduleContinueOnError = Boolean(value.schedule_continue_on_error);
+  const effectiveRunIntervalUnit: "seconds" | "minutes" =
+    runIntervalUnit === "minutes" && scheduleRunIntervalSeconds % 60 === 0
+      ? "minutes"
+      : "seconds";
+  const displayedRunInterval =
+    effectiveRunIntervalUnit === "minutes"
+      ? Math.max(1, Math.round(scheduleRunIntervalSeconds / 60))
+      : scheduleRunIntervalSeconds;
 
   // 间隔解析
   const intervalParsed = useMemo(() => {
@@ -494,10 +551,32 @@ export function PlaybookScheduleEditor({
             size="small"
             onClick={() =>
               update({
+                trigger_type: "cron",
+                trigger_config: JSON.stringify({ hour: 8, minute: 0 }),
+                daily_window_start: "08:00",
+                daily_window_end: "23:30",
+                schedule_run_count: 6,
+                schedule_run_interval_seconds: 60,
+                schedule_continue_on_error: false,
+                quota_period: "daily",
+                quota_max_runs: 6,
+                quota_reset_time: "00:00",
+              })
+            }
+          >
+            每天 08:00 · 连跑 6 轮 · 日限 6 次
+          </Button>
+          <Button
+            size="small"
+            onClick={() =>
+              update({
                 trigger_type: "interval",
                 trigger_config: JSON.stringify({ seconds: 7200 }),
                 daily_window_start: "08:00",
                 daily_window_end: "23:30",
+                schedule_run_count: 1,
+                schedule_run_interval_seconds: 60,
+                schedule_continue_on_error: false,
                 quota_period: "daily",
                 quota_max_runs: 6,
                 quota_reset_time: "00:00",
@@ -514,6 +593,9 @@ export function PlaybookScheduleEditor({
                 trigger_config: JSON.stringify({ hour: 9, minute: 0 }),
                 daily_window_start: null,
                 daily_window_end: null,
+                schedule_run_count: 1,
+                schedule_run_interval_seconds: 60,
+                schedule_continue_on_error: false,
                 quota_period: "daily",
                 quota_max_runs: 1,
                 quota_reset_time: "00:00",
@@ -534,6 +616,9 @@ export function PlaybookScheduleEditor({
                 }),
                 daily_window_start: null,
                 daily_window_end: null,
+                schedule_run_count: 1,
+                schedule_run_interval_seconds: 60,
+                schedule_continue_on_error: false,
                 quota_period: "weekly",
                 quota_max_runs: 5,
                 quota_reset_time: "00:00",
@@ -742,6 +827,148 @@ export function PlaybookScheduleEditor({
           </Space>
         )}
 
+        {/* 每次定时触发循环执行次数 */}
+        {value.trigger_type !== "manual" && (
+          <>
+            <Divider style={{ margin: "14px 0" }} />
+            <Space direction="vertical" size={10} style={{ width: "100%" }}>
+              <Space wrap align="center" size={10}>
+                <span style={{ fontWeight: 500 }}>每次触发执行次数：</span>
+                <InputNumber
+                  min={1}
+                  max={50}
+                  precision={0}
+                  value={scheduleRunCount}
+                  onChange={(v) =>
+                    update({
+                      schedule_run_count:
+                        v === null || v === undefined ? 1 : Number(v),
+                    })
+                  }
+                  style={{ width: 112 }}
+                  addonAfter="轮"
+                />
+                <Space size={6} wrap>
+                  <Button
+                    size="small"
+                    type={scheduleRunCount === 1 ? "primary" : "default"}
+                    ghost={scheduleRunCount === 1}
+                    onClick={() => update({ schedule_run_count: 1 })}
+                  >
+                    1 次
+                  </Button>
+                  <Button
+                    size="small"
+                    type={scheduleRunCount === 3 ? "primary" : "default"}
+                    ghost={scheduleRunCount === 3}
+                    onClick={() => update({ schedule_run_count: 3 })}
+                  >
+                    3 次
+                  </Button>
+                  <Button
+                    size="small"
+                    type={scheduleRunCount === 6 ? "primary" : "default"}
+                    ghost={scheduleRunCount === 6}
+                    onClick={() => update({ schedule_run_count: 6 })}
+                  >
+                    6 次
+                  </Button>
+                </Space>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  默认 1 轮为普通单次触发；设 2~50 轮将在每次定时触发后自动连跑 N 轮
+                </Typography.Text>
+              </Space>
+
+              {scheduleRunCount > 1 && (
+                <>
+                  <Space wrap align="center" size={10}>
+                    <span style={{ color: "#475569" }}>轮间间隔：</span>
+                    <InputNumber
+                      min={effectiveRunIntervalUnit === "minutes" ? 1 : 5}
+                      max={effectiveRunIntervalUnit === "minutes" ? 1440 : 86400}
+                      precision={0}
+                      value={displayedRunInterval}
+                      onChange={(v) => {
+                        const rawNum = Number(v ?? (effectiveRunIntervalUnit === "minutes" ? 1 : 5));
+                        const nextSeconds =
+                          effectiveRunIntervalUnit === "minutes"
+                            ? Math.max(60, Math.min(86400, Math.round(rawNum) * 60))
+                            : Math.max(5, Math.min(86400, Math.round(rawNum)));
+                        update({ schedule_run_interval_seconds: nextSeconds });
+                      }}
+                      style={{ width: 120 }}
+                    />
+                    <Radio.Group
+                      size="small"
+                      value={effectiveRunIntervalUnit}
+                      optionType="button"
+                      onChange={(e) => {
+                        const nextUnit = e.target.value as "seconds" | "minutes";
+                        setRunIntervalUnit(nextUnit);
+                        if (nextUnit === "minutes") {
+                          const mins = Math.max(
+                            1,
+                            Math.min(1440, Math.round(scheduleRunIntervalSeconds / 60))
+                          );
+                          update({ schedule_run_interval_seconds: mins * 60 });
+                        }
+                      }}
+                      options={[
+                        { label: "秒", value: "seconds" },
+                        { label: "分钟", value: "minutes" },
+                      ]}
+                    />
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      支持 5 秒 ~ 24 小时；轮间自动释放账号锁，每轮启动前重核周期配额、活跃时间窗与剧本启用状态
+                    </Typography.Text>
+                  </Space>
+
+                  <Space align="center" size={8} wrap>
+                    <Switch
+                      size="small"
+                      checked={scheduleContinueOnError}
+                      onChange={(checked) =>
+                        update({ schedule_continue_on_error: checked })
+                      }
+                    />
+                    <span style={{ fontSize: 13 }}>
+                      单轮普通失败后继续下一轮
+                    </span>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      （默认关闭；遇反挂机、Bot 次数已满、超出活跃时间窗、剧本停用或系统维护排空一律无条件硬停）
+                    </Typography.Text>
+                  </Space>
+
+                  {value.quota_period !== "none" &&
+                    value.quota_max_runs != null &&
+                    scheduleRunCount > value.quota_max_runs && (
+                      <Alert
+                        type="warning"
+                        showIcon
+                        message={`每次定时连跑 ${scheduleRunCount} 轮大于周期配额上限（${value.quota_max_runs} 次）`}
+                        description="定时循环每轮启动前都会严格核对周期配额（禁止跳过），达到周期上限后将自动停止后续轮次。"
+                      />
+                    )}
+
+                  {value.trigger_type === "interval" &&
+                    typeof parsedCfg?.seconds === "number" &&
+                    parsedCfg.seconds > 0 &&
+                    parsedCfg.seconds < (scheduleRunCount - 1) * scheduleRunIntervalSeconds && (
+                      <Alert
+                        type="warning"
+                        showIcon
+                        message={`单批轮间总等待时长（${formatRunIntervalShort(
+                          (scheduleRunCount - 1) * scheduleRunIntervalSeconds
+                        )}）已超过固定触发间隔（${formatRunIntervalShort(parsedCfg.seconds)}）`}
+                        description="定时批次运行期间到达的下一次定时触发将被防重入机制自动跳过（skipped_running），建议调大触发间隔或缩短轮间间隔。"
+                      />
+                    )}
+                </>
+              )}
+            </Space>
+          </>
+        )}
+
         {/* 每日活跃窗口 */}
         {value.trigger_type !== "manual" && (
           <>
@@ -902,6 +1129,11 @@ export function PlaybookScheduleEditor({
           </Typography.Text>
           <Space wrap size={8}>
             <Tag color="blue">{scheduleSummary}</Tag>
+            {value.trigger_type !== "manual" && scheduleRunCount > 1 && (
+              <Tag color="geekblue">
+                {scheduleContinueOnError ? "普通失败继续下一轮" : "单轮失败即停"}
+              </Tag>
+            )}
             {hasWindow && value.trigger_type !== "manual" && (
               <Tag color="cyan">
                 活跃窗口 {value.daily_window_start} ~ {value.daily_window_end}

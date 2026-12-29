@@ -781,6 +781,9 @@ class PlaybookService:
         "description",
         "trigger_type",
         "trigger_config",
+        "schedule_run_count",
+        "schedule_run_interval_seconds",
+        "schedule_continue_on_error",
         "quota_period",
         "quota_reset_time",
         "quota_week_start_day",
@@ -790,6 +793,27 @@ class PlaybookService:
         "cancel_queued_conflict_tasks",
         "normalize_dot_prefix",
     }
+
+    @staticmethod
+    def validate_schedule_run_config(
+        *,
+        schedule_run_count: Any = 1,
+        schedule_run_interval_seconds: Any = 60,
+        schedule_continue_on_error: Any = False,
+    ) -> tuple[int, int, bool]:
+        if type(schedule_run_count) is not int or schedule_run_count < 1 or schedule_run_count > 50:
+            raise ValueError("schedule_run_count 必须为 1..50 之间的整数（严禁布尔值、浮点数或字符串）")
+        if (
+            type(schedule_run_interval_seconds) is not int
+            or schedule_run_interval_seconds < 5
+            or schedule_run_interval_seconds > 86400
+        ):
+            raise ValueError(
+                "schedule_run_interval_seconds 必须为 5..86400 之间的整数（严禁布尔值、浮点数或字符串）"
+            )
+        if type(schedule_continue_on_error) is not bool:
+            raise ValueError("schedule_continue_on_error 必须为布尔值")
+        return schedule_run_count, schedule_run_interval_seconds, schedule_continue_on_error
 
     @staticmethod
     def validate_steps_regex(steps: list[dict[str, Any]], *, path_prefix: str = "") -> None:
@@ -914,6 +938,9 @@ class PlaybookService:
         on_failure_steps: list[dict[str, Any]],
         vars: Optional[dict[str, Any]] = None,
         exclusive_lock: bool = True,
+        schedule_run_count: Any = 1,
+        schedule_run_interval_seconds: Any = 60,
+        schedule_continue_on_error: Any = False,
         quota_period: str = "none",
         quota_max_runs: Optional[int] = None,
         quota_reset_time: str = "00:00",
@@ -931,6 +958,12 @@ class PlaybookService:
         """
         if not code or not str(code).strip():
             raise ValueError("剧本 code 不能为空白字符串")
+
+        PlaybookService.validate_schedule_run_config(
+            schedule_run_count=schedule_run_count,
+            schedule_run_interval_seconds=schedule_run_interval_seconds,
+            schedule_continue_on_error=schedule_continue_on_error,
+        )
 
         validate_quota_config(
             quota_period=quota_period,
@@ -3146,6 +3179,13 @@ class PlaybookService:
             trigger_config=pb.trigger_config or "{}",
             daily_window_start=pb.daily_window_start,
             daily_window_end=pb.daily_window_end,
+            schedule_run_count=int(getattr(pb, "schedule_run_count", None) or 1),
+            schedule_run_interval_seconds=int(
+                getattr(pb, "schedule_run_interval_seconds", None) or 60
+            ),
+            schedule_continue_on_error=bool(
+                getattr(pb, "schedule_continue_on_error", False)
+            ),
             quota_period=str(getattr(pb, "quota_period", None) or PlaybookQuotaPeriod.NONE.value),
             quota_max_runs=getattr(pb, "quota_max_runs", None),
             quota_reset_time=str(getattr(pb, "quota_reset_time", None) or "00:00"),
@@ -3301,6 +3341,15 @@ class PlaybookService:
         code = str(kwargs["code"]).strip()
         trigger_type = kwargs.get("trigger_type", PlaybookTriggerType.MANUAL)
         trigger_config = _dump_json(kwargs.get("trigger_config"), "{}")
+        (
+            schedule_run_count,
+            schedule_run_interval_seconds,
+            schedule_continue_on_error,
+        ) = PlaybookService.validate_schedule_run_config(
+            schedule_run_count=kwargs.get("schedule_run_count", 1),
+            schedule_run_interval_seconds=kwargs.get("schedule_run_interval_seconds", 60),
+            schedule_continue_on_error=kwargs.get("schedule_continue_on_error", False),
+        )
         quota_period, quota_max_runs, quota_reset_time, quota_week_start_day = (
             validate_quota_config(
                 quota_period=kwargs.get("quota_period", PlaybookQuotaPeriod.NONE.value),
@@ -3325,6 +3374,9 @@ class PlaybookService:
             on_failure_steps=raw_cleanup,
             vars=vars_plain,
             exclusive_lock=bool(kwargs.get("exclusive_lock", True)),
+            schedule_run_count=schedule_run_count,
+            schedule_run_interval_seconds=schedule_run_interval_seconds,
+            schedule_continue_on_error=schedule_continue_on_error,
             quota_period=quota_period,
             quota_max_runs=quota_max_runs,
             quota_reset_time=quota_reset_time,
@@ -3373,6 +3425,9 @@ class PlaybookService:
             trigger_config=trigger_config,
             daily_window_start=kwargs.get("daily_window_start"),
             daily_window_end=kwargs.get("daily_window_end"),
+            schedule_run_count=schedule_run_count,
+            schedule_run_interval_seconds=schedule_run_interval_seconds,
+            schedule_continue_on_error=schedule_continue_on_error,
             quota_period=quota_period,
             quota_max_runs=quota_max_runs,
             quota_reset_time=quota_reset_time,
@@ -3428,6 +3483,32 @@ class PlaybookService:
             _dump_json(kwargs["trigger_config"], "{}")
             if "trigger_config" in kwargs and kwargs["trigger_config"] is not None
             else (pb.trigger_config or "{}")
+        )
+        merged_schedule_run_count = (
+            kwargs["schedule_run_count"]
+            if "schedule_run_count" in kwargs and kwargs["schedule_run_count"] is not None
+            else int(getattr(pb, "schedule_run_count", None) or 1)
+        )
+        merged_schedule_run_interval_seconds = (
+            kwargs["schedule_run_interval_seconds"]
+            if "schedule_run_interval_seconds" in kwargs
+            and kwargs["schedule_run_interval_seconds"] is not None
+            else int(getattr(pb, "schedule_run_interval_seconds", None) or 60)
+        )
+        merged_schedule_continue_on_error = (
+            kwargs["schedule_continue_on_error"]
+            if "schedule_continue_on_error" in kwargs
+            and kwargs["schedule_continue_on_error"] is not None
+            else bool(getattr(pb, "schedule_continue_on_error", False))
+        )
+        (
+            merged_schedule_run_count,
+            merged_schedule_run_interval_seconds,
+            merged_schedule_continue_on_error,
+        ) = PlaybookService.validate_schedule_run_config(
+            schedule_run_count=merged_schedule_run_count,
+            schedule_run_interval_seconds=merged_schedule_run_interval_seconds,
+            schedule_continue_on_error=merged_schedule_continue_on_error,
         )
         merged_quota_period = (
             kwargs["quota_period"]
@@ -3505,6 +3586,9 @@ class PlaybookService:
             on_failure_steps=raw_cleanup,
             vars=merged_vars,
             exclusive_lock=merged_exclusive_lock,
+            schedule_run_count=merged_schedule_run_count,
+            schedule_run_interval_seconds=merged_schedule_run_interval_seconds,
+            schedule_continue_on_error=merged_schedule_continue_on_error,
             quota_period=merged_quota_period,
             quota_max_runs=merged_quota_max_runs,
             quota_reset_time=merged_quota_reset_time,
@@ -3554,6 +3638,9 @@ class PlaybookService:
         pb.code = merged_code
         pb.trigger_type = merged_trigger_type
         pb.trigger_config = merged_trigger_config
+        pb.schedule_run_count = merged_schedule_run_count
+        pb.schedule_run_interval_seconds = merged_schedule_run_interval_seconds
+        pb.schedule_continue_on_error = merged_schedule_continue_on_error
         pb.quota_period = merged_quota_period
         pb.quota_max_runs = merged_quota_max_runs
         pb.quota_reset_time = merged_quota_reset_time
@@ -3579,6 +3666,9 @@ class PlaybookService:
             "code",
             "trigger_type",
             "trigger_config",
+            "schedule_run_count",
+            "schedule_run_interval_seconds",
+            "schedule_continue_on_error",
             "quota_period",
             "quota_max_runs",
             "quota_reset_time",
@@ -3703,6 +3793,7 @@ class PlaybookService:
             playbook_name=pb.name if pb else None,
             playbook_code=pb.code if pb else None,
             status=batch.status,
+            trigger_source=str(getattr(batch, "trigger_source", None) or "manual"),
             total_rounds=int(batch.total_rounds),
             executed_rounds=int(batch.executed_rounds),
             completed_rounds=int(batch.completed_rounds),

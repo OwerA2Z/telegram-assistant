@@ -7,6 +7,7 @@ import {
   Col,
   Collapse,
   Descriptions,
+  Divider,
   Input,
   InputNumber,
   Modal,
@@ -33,6 +34,7 @@ import type { Playbook, PlaybookStep } from "../api/playbooks";
 import type { TaskSetSummary } from "../api/taskSets";
 import { GroupSelect } from "./GroupSelect";
 import {
+  PlaybookScheduleEditor,
   formatPlaybookScheduleSummary,
   validateScheduleQuotaValue,
 } from "./PlaybookScheduleEditor";
@@ -399,6 +401,8 @@ export function PlaybookCreateWizard({
       trigger_config: draft.scheduleQuota.trigger_config,
       daily_window_start: draft.scheduleQuota.daily_window_start,
       daily_window_end: draft.scheduleQuota.daily_window_end,
+      schedule_run_count: draft.scheduleQuota.schedule_run_count,
+      schedule_run_interval_seconds: draft.scheduleQuota.schedule_run_interval_seconds,
     },
     appTimezone
   );
@@ -728,7 +732,7 @@ export function PlaybookCreateWizard({
                       </Col>
                       <Col xs={24} md={10}>
                         <div style={{ marginBottom: 4, fontSize: 12, color: "#475569" }}>
-                          需要配置定时调度、周期配额、静态变量或共用输出模板？
+                          需要配置静态变量、共用输出模板或失败清理步骤？
                         </div>
                         <Button
                           size="small"
@@ -823,6 +827,18 @@ export function PlaybookCreateWizard({
                         }
                       />
                     </div>
+
+                    <Divider style={{ margin: "4px 0" }} />
+                    <PlaybookScheduleEditor
+                      value={draft.scheduleQuota}
+                      onChange={(next) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          scheduleQuota: next,
+                        }))
+                      }
+                      appTimezone={appTimezone}
+                    />
                   </Space>
                 ),
               },

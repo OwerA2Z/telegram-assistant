@@ -46,6 +46,9 @@ class PlaybookManualBatch(Base, TimestampMixin):
     owner_user_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("admin_users.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    trigger_source: Mapped[str] = mapped_column(
+        String(16), default="manual", server_default="manual", nullable=False
+    )
     total_rounds: Mapped[int] = mapped_column(Integer, nullable=False)
     executed_rounds: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     completed_rounds: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)

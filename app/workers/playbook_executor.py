@@ -18,7 +18,7 @@ from app.core.config import get_settings
 from app.models.account import Account
 from app.models.group import Group
 from app.models.message_log import LogStatus
-from app.models.playbook import Playbook
+from app.models.playbook import Playbook, PlaybookTriggerType
 from app.models.playbook_manual_batch import (
     ACTIVE_MANUAL_BATCH_STATUSES,
     PlaybookManualBatch,
@@ -79,6 +79,7 @@ from app.services.task_queue_service import TaskQueueService
 from app.services.telethon_client import bind_telethon_db_factory
 from app.services.template_renderer import (
     TemplateRenderError,
+    is_within_daily_window,
     parse_json_dict,
     parse_json_list,
     render_template,
@@ -640,6 +641,11 @@ class PlaybookExecutor:
                             PlaybookManualBatch.heartbeat_at < cutoff_cmp,
                         )
                     )
+                batch_label = (
+                    "定时循环批次"
+                    if getattr(batch, "trigger_source", None) == "scheduled"
+                    else "手动循环批次"
+                )
                 upd_res = await db.execute(
                     update(PlaybookManualBatch)
                     .where(*conds)
@@ -648,9 +654,9 @@ class PlaybookExecutor:
                         completed_at=now,
                         next_round_at=None,
                         stop_reason=(
-                            "服务重启，未完成手动循环批次已按安全策略自动终止"
+                            f"服务重启，未完成{batch_label}已按安全策略自动终止"
                             if startup_recovery
-                            else "手动循环批次心跳超时且无活跃执行器托管，已自动终止"
+                            else f"{batch_label}心跳超时且无活跃执行器托管，已自动终止"
                         ),
                     )
                 )
@@ -1098,6 +1104,7 @@ class PlaybookExecutor:
         continue_on_error: bool = False,
         override_vars: Optional[dict[str, Any]] = None,
         wait_completion: bool = False,
+        trigger_source: str = "manual",
         enforce_rate_limit_check: bool = True,
         ignore_rate_limit_check: bool = False,
         enforce_quota_check: bool = True,
@@ -1107,11 +1114,25 @@ class PlaybookExecutor:
         R10–R13 / CR-05 / CR-06：
         - 同一串行边界 + 单事务原子建 PlaybookManualBatch 与首轮 PlaybookRun；
         - 记录准入时的 MaintenanceGate.generation，供后续轮次核验（即便排空后撤销也硬停）；
-        - 轮间间隔释放 AccountExclusiveLock 与 maintenance_gate 句柄，且保持同剧本防重入。
+        - 轮间间隔释放 AccountExclusiveLock 与 maintenance_gate 句柄，且保持同剧本防重入；
+        - 当 trigger_source == "scheduled" 时，强制锁定禁跳配额与限流，绝不允许定时批次绕过安全护栏。
         """
+        effective_source = "scheduled" if trigger_source == "scheduled" else "manual"
+        batch_label = "定时循环批次" if effective_source == "scheduled" else "手动循环批次"
+        if effective_source == "scheduled":
+            effective_enforce_rate_limit = True
+            effective_ignore_rate_limit = False
+            effective_enforce_quota = True
+            effective_ignore_quota = False
+        else:
+            effective_enforce_rate_limit = bool(enforce_rate_limit_check)
+            effective_ignore_rate_limit = bool(ignore_rate_limit_check)
+            effective_enforce_quota = bool(enforce_quota_check)
+            effective_ignore_quota = bool(ignore_quota_check)
+
         admit_handle = await maintenance_gate.try_admit("playbook")
         if admit_handle is None:
-            raise MaintenanceBlockedError("系统正在维护排空或更新中，暂不接受新的手动循环批次")
+            raise MaintenanceBlockedError(f"系统正在维护排空或更新中，暂不接受新的{batch_label}")
 
         start_maintenance_generation = admit_handle.admitted_generation
         handed_off = False
@@ -1136,6 +1157,26 @@ class PlaybookExecutor:
                     pb = res.scalar_one_or_none()
                     if not pb:
                         return None
+
+                    # CR-02：定时分支在同剧本串行锁内按最新 DB 状态复核启用、触发方式与每日活跃窗，
+                    # 防止调度预读到加锁之间发生停用、切回 manual 或越窗仍建批次并发送首轮。
+                    if effective_source == "scheduled":
+                        if not pb.is_active:
+                            return None
+                        if str(pb.trigger_type) == PlaybookTriggerType.MANUAL.value:
+                            return None
+                        if not is_within_daily_window(
+                            pb.daily_window_start, pb.daily_window_end
+                        ):
+                            msg = (
+                                f"当前不在每日活跃窗口（{pb.daily_window_start}~{pb.daily_window_end}）内，"
+                                f"已跳过本次定时触发"
+                            )
+                            pb.last_schedule_status = "skipped_window"
+                            pb.last_schedule_message = msg
+                            pb.last_schedule_checked_at = now
+                            await db.commit()
+                            return None
 
                     active_run_id = (
                         await db.execute(
@@ -1173,17 +1214,18 @@ class PlaybookExecutor:
                         pb,
                         owner_user_id,
                         override_vars=override_vars,
-                        enforce_rate_limit_check=enforce_rate_limit_check,
-                        ignore_rate_limit_check=ignore_rate_limit_check,
-                        effective_source="manual",
-                        enforce_quota_check=enforce_quota_check,
-                        effective_ignore_quota=bool(ignore_quota_check),
+                        enforce_rate_limit_check=effective_enforce_rate_limit,
+                        ignore_rate_limit_check=effective_ignore_rate_limit,
+                        effective_source=effective_source,
+                        enforce_quota_check=effective_enforce_quota,
+                        effective_ignore_quota=effective_ignore_quota,
                         now=now,
                     )
 
                     batch = PlaybookManualBatch(
                         playbook_id=pb.id,
                         owner_user_id=owner_user_id,
+                        trigger_source=effective_source,
                         total_rounds=int(loop_count),
                         executed_rounds=1,
                         completed_rounds=0,
@@ -1191,8 +1233,8 @@ class PlaybookExecutor:
                         current_round=1,
                         interval_seconds=int(interval_seconds),
                         continue_on_error=bool(continue_on_error),
-                        ignore_rate_limit_check=bool(ignore_rate_limit_check),
-                        ignore_quota_check=bool(ignore_quota_check),
+                        ignore_rate_limit_check=effective_ignore_rate_limit,
+                        ignore_quota_check=effective_ignore_quota,
                         override_vars_json=json.dumps(override_vars or {}, ensure_ascii=False),
                         status=PlaybookManualBatchStatus.RUNNING,
                         execution_token=batch_token,
@@ -1211,8 +1253,8 @@ class PlaybookExecutor:
                         context_vars_json=json.dumps(snapshot["vars"], ensure_ascii=False),
                         current_step_index=0,
                         status=PlaybookRunStatus.PENDING,
-                        trigger_source="manual",
-                        ignore_quota_check=bool(ignore_quota_check),
+                        trigger_source=effective_source,
+                        ignore_quota_check=effective_ignore_quota,
                         manual_batch_id=batch.id,
                         batch_round_index=1,
                         batch_total_rounds=int(loop_count),
@@ -1226,6 +1268,12 @@ class PlaybookExecutor:
 
                     batch.current_run_id = run.id
                     pb.last_run_at = now
+                    if effective_source == "scheduled":
+                        pb.last_schedule_status = "triggered"
+                        pb.last_schedule_message = (
+                            f"定时循环批次 #{batch.id} 已启动（共 {int(loop_count)} 轮，轮间间隔 {int(interval_seconds)} 秒）"
+                        )
+                        pb.last_schedule_checked_at = now
                     # CR-C02：提交前提前登记本地活跃 token（异常回滚时清理），彻底消除 commit->register 间隙
                     self._active_batch_tokens.add(batch_token)
                     try:
@@ -1266,6 +1314,7 @@ class PlaybookExecutor:
                     total_rounds=int(loop_count),
                     interval_seconds=int(interval_seconds),
                     continue_on_error=bool(continue_on_error),
+                    trigger_source=effective_source,
                     execution_token=batch_token,
                     start_maintenance_generation=start_maintenance_generation,
                     first_run_id=run_id,
@@ -1300,6 +1349,7 @@ class PlaybookExecutor:
         total_rounds: int,
         interval_seconds: int,
         continue_on_error: bool,
+        trigger_source: str = "manual",
         execution_token: str,
         start_maintenance_generation: int,
         first_run_id: int,
@@ -1472,6 +1522,119 @@ class PlaybookExecutor:
                     )
                     return
 
+                # 5b. 定时循环批次进入轮间等待前，提前复核剧本启用状态与每日活跃窗口，避免无效空等
+                if trigger_source == "scheduled":
+                    async with db_factory() as db:
+                        pb_check = await db.get(Playbook, playbook_id)
+                        if pb_check is None:
+                            await db.execute(
+                                update(PlaybookManualBatch)
+                                .where(
+                                    PlaybookManualBatch.id == batch_id,
+                                    PlaybookManualBatch.execution_token == execution_token,
+                                    PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES),
+                                )
+                                .values(
+                                    status=PlaybookManualBatchStatus.FAILED,
+                                    completed_rounds=completed_rounds,
+                                    failed_rounds=failed_rounds,
+                                    next_round_at=None,
+                                    completed_at=now,
+                                    heartbeat_at=now,
+                                    stop_reason="所属剧本已被删除，已终止后续轮次",
+                                )
+                            )
+                            await db.commit()
+                            return
+                        if not pb_check.is_active:
+                            await db.execute(
+                                update(PlaybookManualBatch)
+                                .where(
+                                    PlaybookManualBatch.id == batch_id,
+                                    PlaybookManualBatch.execution_token == execution_token,
+                                    PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES),
+                                )
+                                .values(
+                                    status=PlaybookManualBatchStatus.CANCELLED,
+                                    completed_rounds=completed_rounds,
+                                    failed_rounds=failed_rounds,
+                                    next_round_at=None,
+                                    completed_at=now,
+                                    heartbeat_at=now,
+                                    stop_reason=(
+                                        f"第 {cur_round + 1}/{total_rounds} 轮等待前检测到剧本已停用，已自动停止定时循环"
+                                    ),
+                                )
+                            )
+                            await db.commit()
+                            return
+                        if not is_within_daily_window(
+                            pb_check.daily_window_start, pb_check.daily_window_end
+                        ):
+                            stop_msg = (
+                                f"第 {cur_round + 1}/{total_rounds} 轮等待前已超出每日活跃窗口"
+                                f"（{pb_check.daily_window_start}~{pb_check.daily_window_end}），已自动停止定时循环"
+                            )
+                            upd_res = await db.execute(
+                                update(PlaybookManualBatch)
+                                .where(
+                                    PlaybookManualBatch.id == batch_id,
+                                    PlaybookManualBatch.execution_token == execution_token,
+                                    PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES),
+                                )
+                                .values(
+                                    status=PlaybookManualBatchStatus.CANCELLED,
+                                    completed_rounds=completed_rounds,
+                                    failed_rounds=failed_rounds,
+                                    next_round_at=None,
+                                    completed_at=now,
+                                    heartbeat_at=now,
+                                    stop_reason=stop_msg,
+                                )
+                            )
+                            if (upd_res.rowcount or 0) == 1:
+                                pb_check.last_schedule_status = "skipped_window"
+                                pb_check.last_schedule_message = stop_msg
+                                pb_check.last_schedule_checked_at = now
+                            await db.commit()
+                            return
+                        # CR-01：定时分支进入轮间等待前即时核对本地周期配额与外部冷却，
+                        # 耗尽即刻收口为 quota_stopped，不空占批次也不跨零点重置续跑。
+                        quota_status = await get_playbook_quota_status(
+                            db, pb_check, now=now
+                        )
+                        if quota_status.is_exhausted:
+                            if quota_status.external_cooldown_active:
+                                quota_stop_msg = (
+                                    f"第 {cur_round + 1}/{total_rounds} 轮等待前检测到 Bot 次数已满冷却，"
+                                    f"已自动停止定时循环"
+                                )
+                            else:
+                                quota_stop_msg = (
+                                    f"第 {cur_round + 1}/{total_rounds} 轮等待前周期配额已耗尽"
+                                    f"（{quota_status.used_count}/{quota_status.quota_max_runs}），"
+                                    f"已自动停止定时循环"
+                                )
+                            await db.execute(
+                                update(PlaybookManualBatch)
+                                .where(
+                                    PlaybookManualBatch.id == batch_id,
+                                    PlaybookManualBatch.execution_token == execution_token,
+                                    PlaybookManualBatch.status.in_(ACTIVE_MANUAL_BATCH_STATUSES),
+                                )
+                                .values(
+                                    status=PlaybookManualBatchStatus.QUOTA_STOPPED,
+                                    completed_rounds=completed_rounds,
+                                    failed_rounds=failed_rounds,
+                                    next_round_at=None,
+                                    completed_at=now,
+                                    heartbeat_at=now,
+                                    stop_reason=quota_stop_msg,
+                                )
+                            )
+                            await db.commit()
+                            return
+
                 # 6. 进入轮间等待态（此刻已完全释放独占锁与维护准入句柄）
                 next_round_at = now + timedelta(seconds=interval_seconds)
                 entered_wait = await self._conditional_update_batch(
@@ -1599,7 +1762,9 @@ class PlaybookExecutor:
                         "next_round_at": None,
                         "completed_at": self._now_wall(),
                         "heartbeat_at": self._now_wall(),
-                        "stop_reason": f"手动循环驱动异常：{str(exc)[:500]}",
+                        "stop_reason": (
+                            f"{'定时循环' if trigger_source == 'scheduled' else '手动循环'}驱动异常：{str(exc)[:500]}"
+                        ),
                     },
                 )
             except Exception:
@@ -1717,6 +1882,61 @@ class PlaybookExecutor:
                         await db.commit()
                         return None, None
 
+                    effective_source = (
+                        "scheduled"
+                        if str(getattr(batch, "trigger_source", None) or "manual") == "scheduled"
+                        else "manual"
+                    )
+                    if effective_source == "scheduled":
+                        if not pb.is_active:
+                            await db.execute(
+                                update(PlaybookManualBatch)
+                                .where(
+                                    PlaybookManualBatch.id == batch_id,
+                                    PlaybookManualBatch.execution_token == execution_token,
+                                    PlaybookManualBatch.status == PlaybookManualBatchStatus.WAITING_NEXT_ROUND,
+                                )
+                                .values(
+                                    status=PlaybookManualBatchStatus.CANCELLED,
+                                    next_round_at=None,
+                                    completed_at=now,
+                                    heartbeat_at=now,
+                                    stop_reason=(
+                                        f"第 {expected_round}/{batch.total_rounds} 轮启动前检测到剧本已停用，已自动停止定时循环"
+                                    ),
+                                )
+                            )
+                            await db.commit()
+                            return None, None
+                        if not is_within_daily_window(
+                            pb.daily_window_start, pb.daily_window_end
+                        ):
+                            stop_msg = (
+                                f"第 {expected_round}/{batch.total_rounds} 轮启动前已超出每日活跃窗口"
+                                f"（{pb.daily_window_start}~{pb.daily_window_end}），已自动停止定时循环"
+                            )
+                            upd_res = await db.execute(
+                                update(PlaybookManualBatch)
+                                .where(
+                                    PlaybookManualBatch.id == batch_id,
+                                    PlaybookManualBatch.execution_token == execution_token,
+                                    PlaybookManualBatch.status == PlaybookManualBatchStatus.WAITING_NEXT_ROUND,
+                                )
+                                .values(
+                                    status=PlaybookManualBatchStatus.CANCELLED,
+                                    next_round_at=None,
+                                    completed_at=now,
+                                    heartbeat_at=now,
+                                    stop_reason=stop_msg,
+                                )
+                            )
+                            if (upd_res.rowcount or 0) == 1:
+                                pb.last_schedule_status = "skipped_window"
+                                pb.last_schedule_message = stop_msg
+                                pb.last_schedule_checked_at = now
+                            await db.commit()
+                            return None, None
+
                     # 核对同剧本无活跃 Run 与其他活跃 Batch
                     other_run_id = (
                         await db.execute(
@@ -1778,6 +1998,16 @@ class PlaybookExecutor:
                         return None, None
 
                     # 每轮开始前重新校验配额、任务集合与三层限流预检
+                    effective_ignore_rate_limit = (
+                        False
+                        if effective_source == "scheduled"
+                        else bool(batch.ignore_rate_limit_check)
+                    )
+                    effective_ignore_quota = (
+                        False
+                        if effective_source == "scheduled"
+                        else bool(batch.ignore_quota_check)
+                    )
                     override_vars = parse_json_dict(batch.override_vars_json)
                     try:
                         snapshot = await self._prepare_launch_snapshot(
@@ -1786,10 +2016,10 @@ class PlaybookExecutor:
                             owner_user_id,
                             override_vars=override_vars,
                             enforce_rate_limit_check=True,
-                            ignore_rate_limit_check=bool(batch.ignore_rate_limit_check),
-                            effective_source="manual",
+                            ignore_rate_limit_check=effective_ignore_rate_limit,
+                            effective_source=effective_source,
                             enforce_quota_check=True,
-                            effective_ignore_quota=bool(batch.ignore_quota_check),
+                            effective_ignore_quota=effective_ignore_quota,
                             now=now,
                         )
                     except PlaybookQuotaExceededError as exc:
@@ -1868,8 +2098,8 @@ class PlaybookExecutor:
                         context_vars_json=json.dumps(snapshot["vars"], ensure_ascii=False),
                         current_step_index=0,
                         status=PlaybookRunStatus.PENDING,
-                        trigger_source="manual",
-                        ignore_quota_check=bool(batch.ignore_quota_check),
+                        trigger_source=effective_source,
+                        ignore_quota_check=effective_ignore_quota,
                         manual_batch_id=batch_id,
                         batch_round_index=expected_round,
                         batch_total_rounds=int(batch.total_rounds),
@@ -1935,7 +2165,7 @@ class PlaybookExecutor:
                 )
             ).scalar_one_or_none()
             if probe is None:
-                return False, "手动循环批次不存在", None
+                return False, "循环批次不存在", None
             playbook_id = probe.playbook_id
 
         lock_cm = (
@@ -1968,7 +2198,7 @@ class PlaybookExecutor:
                     )
                 ).scalar_one_or_none()
                 if batch is None:
-                    return False, "手动循环批次不存在", None
+                    return False, "循环批次不存在", None
 
                 if batch.status not in ACTIVE_MANUAL_BATCH_STATUSES:
                     already_terminal_status = str(batch.status)
@@ -1980,12 +2210,16 @@ class PlaybookExecutor:
                     batch.heartbeat_at = now
                     batch.stop_reason = "管理员手动停止循环"
 
+                    batch_is_scheduled = (
+                        str(getattr(batch, "trigger_source", None) or "manual") == "scheduled"
+                    )
+                    batch_label = "定时循环批次" if batch_is_scheduled else "手动循环批次"
                     if batch.current_run_id is not None:
                         cur_run = await db.get(PlaybookRun, batch.current_run_id)
                         if cur_run is not None and cur_run.status in ACTIVE_PLAYBOOK_RUN_STATUSES:
                             cur_run.status = PlaybookRunStatus.CANCELLED
                             cur_run.completed_at = now
-                            cur_run.error_message = "所属手动循环批次已由管理员停止"
+                            cur_run.error_message = f"所属{batch_label}已由管理员停止"
                             run_id_to_cancel = cur_run.id
                             lock_token_to_release = cur_run.lock_token
                     await db.commit()
@@ -2020,7 +2254,12 @@ class PlaybookExecutor:
                 batch_id,
                 options=[selectinload(PlaybookManualBatch.playbook)],
             )
-            return True, "手动循环批次已停止", fresh
+            fresh_label = (
+                "定时循环批次"
+                if fresh is not None and getattr(fresh, "trigger_source", None) == "scheduled"
+                else "手动循环批次"
+            )
+            return True, f"{fresh_label}已停止", fresh
 
     async def cancel_run(
         self,

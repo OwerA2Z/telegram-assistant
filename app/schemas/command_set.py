@@ -85,6 +85,9 @@ class CommandSetPlaybookItem(BaseModel):
     trigger_config: dict[str, Any] | str = Field(default_factory=dict)
     daily_window_start: Optional[str] = None
     daily_window_end: Optional[str] = None
+    schedule_run_count: Optional[int] = Field(default=None, ge=1, le=50)
+    schedule_run_interval_seconds: Optional[int] = Field(default=None, ge=5, le=86400)
+    schedule_continue_on_error: Optional[bool] = None
     quota_period: Literal["none", "daily", "weekly"] = "none"
     quota_max_runs: Optional[int] = Field(default=None, ge=1, le=10000)
     quota_reset_time: str = "00:00"
@@ -114,6 +117,39 @@ class CommandSetPlaybookItem(BaseModel):
     @classmethod
     def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
         return _validate_hhmm(v)
+
+    @field_validator("schedule_run_count", mode="before")
+    @classmethod
+    def check_schedule_run_count(cls, v: Any) -> Optional[int]:
+        if v is None:
+            return None
+        if type(v) is not int:
+            raise ValueError("schedule_run_count 必须为整数（严禁布尔值、浮点数或数字字符串）")
+        if v < 1 or v > 50:
+            raise ValueError("schedule_run_count 必须在 1..50 之间")
+        return v
+
+    @field_validator("schedule_run_interval_seconds", mode="before")
+    @classmethod
+    def check_schedule_run_interval_seconds(cls, v: Any) -> Optional[int]:
+        if v is None:
+            return None
+        if type(v) is not int:
+            raise ValueError(
+                "schedule_run_interval_seconds 必须为整数（严禁布尔值、浮点数或数字字符串）"
+            )
+        if v < 5 or v > 86400:
+            raise ValueError("schedule_run_interval_seconds 必须在 5..86400 之间")
+        return v
+
+    @field_validator("schedule_continue_on_error", mode="before")
+    @classmethod
+    def check_schedule_continue_on_error(cls, v: Any) -> Optional[bool]:
+        if v is None:
+            return None
+        if type(v) is not bool:
+            raise ValueError("schedule_continue_on_error 必须为布尔值")
+        return v
 
     @field_validator("quota_reset_time")
     @classmethod

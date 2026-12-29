@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -253,7 +254,7 @@ async def get_manual_batch_detail(
         db, batch_id, current_user.id
     )
     if not batch:
-        return error_response("手动循环批次不存在")
+        return JSONResponse(status_code=404, content=error_response("循环批次不存在"))
     return success_response(
         PlaybookService.build_manual_batch_detail_out(batch, runs).model_dump()
     )
@@ -269,7 +270,7 @@ async def cancel_manual_batch(
         batch_id, current_user.id, make_session_factory(db)
     )
     if not ok:
-        return error_response(msg)
+        return JSONResponse(status_code=404, content=error_response(msg))
     return success_response(
         PlaybookService.build_manual_batch_out(batch).model_dump()
         if batch
@@ -286,7 +287,7 @@ async def get_playbook(
 ):
     pb = await PlaybookService.get_by_id(db, playbook_id, current_user.id)
     if not pb:
-        return error_response("Playbook not found")
+        return JSONResponse(status_code=404, content=error_response("Playbook not found"))
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [pb])
     tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
@@ -334,7 +335,7 @@ async def update_playbook(
             )
             if not pb:
                 await db.rollback()
-                return error_response("Playbook not found")
+                return JSONResponse(status_code=404, content=error_response("Playbook not found"))
             await db.commit()
     except ValueError as exc:
         await db.rollback()

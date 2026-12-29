@@ -805,6 +805,9 @@ async def _execute_playbook(
         pass
 
     owner_user_id: Optional[int] = None
+    schedule_run_count = 1
+    schedule_run_interval_seconds = 60
+    schedule_continue_on_error = False
     async with db_factory() as db:
         try:
             playbook = await db.get(Playbook, playbook_id)
@@ -824,6 +827,15 @@ async def _execute_playbook(
                 await db.commit()
                 return
             owner_user_id = playbook.owner_user_id
+            schedule_run_count = max(
+                1, int(getattr(playbook, "schedule_run_count", None) or 1)
+            )
+            schedule_run_interval_seconds = max(
+                5, int(getattr(playbook, "schedule_run_interval_seconds", None) or 60)
+            )
+            schedule_continue_on_error = bool(
+                getattr(playbook, "schedule_continue_on_error", False)
+            )
         except Exception as exc:
             logger.error(f"Playbook {playbook_id} precheck error: {exc}")
             return
@@ -840,15 +852,30 @@ async def _execute_playbook(
                 playbook_executor,
             )
 
-            await playbook_executor.trigger_run(
-                playbook_id=playbook_id,
-                owner_user_id=owner_user_id,
-                db_factory=db_factory,
-                trigger_source="scheduled",
-                enforce_quota_check=True,
-                ignore_quota_check=False,
-                enforce_rate_limit_check=True,
-            )
+            if schedule_run_count > 1:
+                await playbook_executor.start_manual_batch(
+                    playbook_id=playbook_id,
+                    owner_user_id=owner_user_id,
+                    db_factory=db_factory,
+                    loop_count=schedule_run_count,
+                    interval_seconds=schedule_run_interval_seconds,
+                    continue_on_error=schedule_continue_on_error,
+                    trigger_source="scheduled",
+                    enforce_quota_check=True,
+                    ignore_quota_check=False,
+                    enforce_rate_limit_check=True,
+                    ignore_rate_limit_check=False,
+                )
+            else:
+                await playbook_executor.trigger_run(
+                    playbook_id=playbook_id,
+                    owner_user_id=owner_user_id,
+                    db_factory=db_factory,
+                    trigger_source="scheduled",
+                    enforce_quota_check=True,
+                    ignore_quota_check=False,
+                    enforce_rate_limit_check=True,
+                )
         except PlaybookAlreadyRunningError as exc:
             logger.info(f"Playbook {playbook_id} scheduled trigger skipped (running): {exc}")
             await _record_playbook_schedule_status(

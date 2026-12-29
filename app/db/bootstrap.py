@@ -667,6 +667,41 @@ def _ensure_transcript_capture_schema(sync_conn) -> None:
         )
 
 
+def _ensure_playbook_schedule_run_count_columns(sync_conn) -> None:
+    """幂等补齐协同剧本定时执行次数配置列与循环批次来源列（兼容 SQLite 与 PostgreSQL）。"""
+    inspector = inspect(sync_conn)
+    table_columns = {
+        table_name: {column["name"] for column in inspector.get_columns(table_name)}
+        for table_name in inspector.get_table_names()
+    }
+
+    def add_missing(table_name: str, columns: dict[str, str]) -> None:
+        if table_name not in table_columns:
+            return
+        existing = table_columns[table_name]
+        for col_name, definition in columns.items():
+            if col_name not in existing:
+                sync_conn.execute(
+                    text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {definition}")
+                )
+                existing.add(col_name)
+
+    add_missing(
+        "playbooks",
+        {
+            "schedule_run_count": "INTEGER NOT NULL DEFAULT 1",
+            "schedule_run_interval_seconds": "INTEGER NOT NULL DEFAULT 60",
+            "schedule_continue_on_error": "BOOLEAN NOT NULL DEFAULT FALSE",
+        },
+    )
+    add_missing(
+        "playbook_manual_batches",
+        {
+            "trigger_source": "VARCHAR(16) NOT NULL DEFAULT 'manual'",
+        },
+    )
+
+
 async def prepare_database() -> None:
     # 每次启动都做一次轻量自检，确保新增表和关键列能自动补齐。
     register_models()
@@ -680,6 +715,7 @@ async def prepare_database() -> None:
         await conn.run_sync(_ensure_output_templates_and_manual_batches_schema)
         await conn.run_sync(_ensure_message_log_indexes)
         await conn.run_sync(_ensure_transcript_capture_schema)
+        await conn.run_sync(_ensure_playbook_schedule_run_count_columns)
 
     async with async_session_factory() as db:
         # 最早执行高敏密钥解析、老库密文验真与原子持久化；失败严格 Fail-Closed 阻断后续密文写入。
