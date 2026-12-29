@@ -1801,7 +1801,7 @@ async def test_ac10_migration_roundtrip_legacy_worker_put_and_validation(tmp_pat
     heads = _run("heads")
     assert heads.returncode == 0, heads.stderr
     head_ids = [line.split()[0].strip() for line in heads.stdout.splitlines() if line.strip()]
-    assert head_ids == ["20261229_pb_sched_run_count"]
+    assert head_ids == ["20261229_account_username"]
     assert len(head_ids[0]) <= 32
 
     register_models()

@@ -1846,21 +1846,37 @@ class MessageEngine:
 
     @staticmethod
     def _extract_account_usernames(account: Any) -> list[str]:
-        """从 account.custom_vars_json 中提取显式 Telegram 用户名（username / tg_username）。"""
-        raw_vars = getattr(account, "custom_vars_json", None)
+        """优先从 Account.username 提取 Telegram 用户名，再合并 custom_vars_json 中的 username / tg_username（去 @ 转小写并去重）。"""
+        usernames: list[str] = []
+
+        # 优先使用持久化列 Account.username（同时兼容 dict 形态对象）
+        col_username = (
+            account.get("username")
+            if isinstance(account, dict)
+            else getattr(account, "username", None)
+        )
+        if isinstance(col_username, str) and col_username.strip():
+            cleaned = col_username.strip().lstrip("@").strip().lower()
+            if cleaned:
+                usernames.append(cleaned)
+
+        raw_vars = (
+            account.get("custom_vars_json", account.get("custom_vars"))
+            if isinstance(account, dict)
+            else getattr(account, "custom_vars_json", None)
+        )
         if not raw_vars:
-            return []
+            return usernames
         custom_vars = raw_vars if isinstance(raw_vars, dict) else parse_json_dict(raw_vars)
         if not isinstance(custom_vars, dict) or not custom_vars:
-            return []
+            return usernames
         lower_map = {str(k).strip().lower(): v for k, v in custom_vars.items()}
-        usernames: list[str] = []
         for key in ("username", "tg_username"):
             val = custom_vars.get(key)
             if val is None:
                 val = lower_map.get(key)
             if isinstance(val, str) and val.strip():
-                cleaned = val.strip().lstrip("@").lower()
+                cleaned = val.strip().lstrip("@").strip().lower()
                 if cleaned and cleaned not in usernames:
                     usernames.append(cleaned)
         return usernames

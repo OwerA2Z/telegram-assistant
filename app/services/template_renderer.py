@@ -33,6 +33,24 @@ def parse_json_list(raw: Optional[str]) -> list[Any]:
         return []
 
 
+def _resolve_account_username(raw_username: Any, custom_vars: dict[str, Any]) -> str:
+    """解析 {{account.username}}：优先持久化列 username，为空时回退 custom_vars 中的 username / tg_username。"""
+    candidates: list[Any] = [raw_username]
+    if custom_vars:
+        lower_map = {str(k).strip().lower(): v for k, v in custom_vars.items()}
+        for key in ("username", "tg_username"):
+            val = custom_vars.get(key)
+            if val is None:
+                val = lower_map.get(key)
+            candidates.append(val)
+    for cand in candidates:
+        if isinstance(cand, str):
+            cleaned = cand.strip().lstrip("@").strip()
+            if cleaned:
+                return cleaned
+    return ""
+
+
 def build_account_template_context(account: Any) -> dict[str, Any]:
     """将 Account ORM 对象或字典统一转换为 {{account.*}} 渲染上下文。"""
     if account is None:
@@ -40,11 +58,16 @@ def build_account_template_context(account: Any) -> dict[str, Any]:
     if isinstance(account, dict):
         data = dict(account)
         custom_vars = data.get("custom_vars")
-        if isinstance(custom_vars, dict):
-            merged = dict(custom_vars)
-            merged.update(data)
-            return merged
-        return data
+        cv_dict = custom_vars if isinstance(custom_vars, dict) else {}
+        merged = dict(cv_dict)
+        merged.update(data)
+        fallback_vars = dict(cv_dict)
+        if "tg_username" in data and "tg_username" not in fallback_vars:
+            fallback_vars["tg_username"] = data["tg_username"]
+        merged["username"] = _resolve_account_username(
+            data.get("username"), fallback_vars
+        )
+        return merged
 
     custom_vars = parse_json_dict(getattr(account, "custom_vars_json", None))
     ctx: dict[str, Any] = {str(k): v for k, v in custom_vars.items()}
@@ -52,6 +75,9 @@ def build_account_template_context(account: Any) -> dict[str, Any]:
         {
             "id": getattr(account, "id", None),
             "name": getattr(account, "name", "") or "",
+            "username": _resolve_account_username(
+                getattr(account, "username", None), custom_vars
+            ),
             "phone": getattr(account, "phone", "") or "",
             "custom_vars": custom_vars,
         }

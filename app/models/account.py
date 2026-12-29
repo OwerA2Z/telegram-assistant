@@ -28,6 +28,8 @@ class Account(Base, TimestampMixin):
     )
     account_type: Mapped[str] = mapped_column(String(10), default=AccountType.USER)
     name: Mapped[str] = mapped_column(String(120), default="")
+    # Telegram 用户名（不带 @ 前缀，保留展示大小写；身份匹配侧统一转小写比对）
+    username: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     phone: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
     api_id: Mapped[int] = mapped_column(Integer, default=0)
     # Fernet 密文会明显长于 Telegram 原始 API HASH，使用 Text 避免新库截断。

@@ -1663,6 +1663,7 @@ export function collectStepVarHints(
     if (k.trim()) addHint(`vars.${k.trim()}`);
   }
   addHint("account.name");
+  addHint("account.username");
   return hints;
 }
 

@@ -73,8 +73,14 @@ function parseElementsValue(raw?: string): {
   return { known, unknown, all };
 }
 
+function normalizeUsernameInput(raw?: string): string | null {
+  const cleaned = (raw ?? "").trim().replace(/^@+/, "").trim();
+  return cleaned ? cleaned : null;
+}
+
 type AccountFormValues = {
   name: string;
+  username?: string;
   phone: string;
   tags?: string[];
   elements?: string[];
@@ -193,6 +199,7 @@ export function Accounts() {
     }
     const payload: Record<string, unknown> = {
       name: vals.name ?? "",
+      username: normalizeUsernameInput(vals.username),
       phone: vals.phone,
       tags: vals.tags ?? [],
       custom_vars: customVars,
@@ -209,7 +216,13 @@ export function Accounts() {
     setEditAccount(null);
     setPreservedUnknownElements([]);
     form.resetFields();
-    form.setFieldsValue({ tags: [], elements: [], custom_vars_list: [], is_active: true });
+    form.setFieldsValue({
+      username: "",
+      tags: [],
+      elements: [],
+      custom_vars_list: [],
+      is_active: true,
+    });
     setOpen(true);
   };
 
@@ -222,6 +235,7 @@ export function Accounts() {
       .map(([key, value]) => ({ key, value: String(value) }));
     form.setFieldsValue({
       name: record.name,
+      username: record.username ?? "",
       phone: record.phone ?? "",
       tags: record.tags ?? [],
       elements: parsedElements.known,
@@ -240,6 +254,19 @@ export function Accounts() {
   const columns = [
     { title: "编号", dataIndex: "id", width: 64 },
     { title: "账号名称", dataIndex: "name", width: 130 },
+    {
+      title: "用户名",
+      dataIndex: "username",
+      width: 150,
+      render: (username?: string | null) => {
+        const cleaned = (username ?? "").trim().replace(/^@+/, "");
+        return cleaned ? (
+          <span>@{cleaned}</span>
+        ) : (
+          <span style={{ color: "#999" }}>-</span>
+        );
+      },
+    },
     { title: "手机号", dataIndex: "phone", width: 140 },
     {
       title: "分组标签",
@@ -418,7 +445,7 @@ export function Accounts() {
         dataSource={accounts}
         loading={isLoading}
         pagination={false}
-        scroll={{ x: 1460 }}
+        scroll={{ x: 1610 }}
       />
 
       <Modal
@@ -440,6 +467,17 @@ export function Accounts() {
         <Form form={form} layout="vertical" onFinish={onFinish}>
           <Form.Item name="name" label="名称">
             <Input placeholder="给发送账号起个便于识别的名称" />
+          </Form.Item>
+          <Form.Item
+            name="username"
+            label="Telegram 用户名"
+            rules={[{ max: 120, message: "用户名最多 120 个字符" }]}
+            extra="可选，不需要输入 @（保存时自动去除前导 @）；登录或检测状态时会自动同步刷新。"
+          >
+            <Input
+              allowClear
+              placeholder="例如：my_telegram_name（留空则自动同步或为空）"
+            />
           </Form.Item>
           <Form.Item
             name="phone"

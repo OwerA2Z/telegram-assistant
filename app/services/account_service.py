@@ -16,6 +16,7 @@ from app.models.task_set_account import TaskSetAccount
 from app.models.task_set_account_override import TaskSetAccountOverride
 from app.models.task_set_item import TaskSetItem
 from app.core.secrets_manager import SecretKeyMismatchError
+from app.schemas.account import normalize_telegram_username
 from app.services.account_lock_service import lock_db_rows_in_order, three_level_serial_guard
 from app.services.session_store import (
     encrypt_secret,
@@ -29,6 +30,7 @@ from app.services.template_renderer import get_app_timezone
 
 class AccountService:
     NON_NULLABLE_UPDATE_FIELDS = {"account_type", "name", "api_id", "api_hash", "status", "is_active"}
+    normalize_telegram_username = staticmethod(normalize_telegram_username)
 
     @staticmethod
     def _serialize_tags(tags: Optional[list[str]]) -> str:
@@ -64,6 +66,7 @@ class AccountService:
         owner_user_id: int,
         account_type: str = AccountType.USER,
         name: str = "",
+        username: Optional[str] = None,
         phone: Optional[str] = None,
         api_id: int = 0,
         api_hash: str = "",
@@ -74,6 +77,7 @@ class AccountService:
             owner_user_id=owner_user_id,
             account_type=account_type,
             name=name,
+            username=normalize_telegram_username(username),
             phone=phone,
             # 兼容旧账户 API 的字段仍可能写入数据库，必须在服务边界加密，
             # 不能依赖调用方自行处理。
@@ -140,6 +144,10 @@ class AccountService:
                 continue
             if key == "custom_vars":
                 account.custom_vars_json = AccountService._serialize_custom_vars(value)
+                continue
+            if key == "username":
+                # username 不在 NON_NULLABLE_UPDATE_FIELDS 中，允许显式传 None/空串清空
+                account.username = normalize_telegram_username(value)
                 continue
             if value is None and key in AccountService.NON_NULLABLE_UPDATE_FIELDS:
                 continue
@@ -711,11 +719,17 @@ class AccountService:
                     return {"success": False, "message": "Account not found"}
                 account.session_data = result["session_data"]
                 account.status = AccountStatus.ACTIVE
-                if result.get("user_info"):
+                user_info = result.get("user_info")
+                if isinstance(user_info, dict):
                     account.name = (
-                        result["user_info"].get("first_name", "")
+                        user_info.get("first_name", "")
                         or account.name
                     )
+                    # 仅在远端返回显式包含 username 键时写入/变更/清空，避免不完整 mock 误清空存量值
+                    if "username" in user_info:
+                        account.username = normalize_telegram_username(
+                            user_info.get("username")
+                        )
                 await db.flush()
                 affected_ids = await AccountService.sync_tasks_for_account_state(
                     db, account, reason="账号登录成功，同步预绑定受管任务"
@@ -770,6 +784,12 @@ class AccountService:
                 if account.session_data == probed_session:
                     if status_res.get("status") == "active":
                         account.status = AccountStatus.ACTIVE
+                        user_info = status_res.get("user_info")
+                        # 活跃巡检且远端返回显式携带 username 键时同步刷新/清空；登出或 mock 无键保留原值
+                        if isinstance(user_info, dict) and "username" in user_info:
+                            account.username = normalize_telegram_username(
+                                user_info.get("username")
+                            )
                     else:
                         account.status = AccountStatus.LOGGED_OUT
                     await db.flush()

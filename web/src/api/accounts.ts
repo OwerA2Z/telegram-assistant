@@ -16,6 +16,7 @@ export interface Account {
   id: number;
   account_type: string;
   name: string;
+  username?: string | null;
   phone?: string;
   status: string;
   is_active: boolean;
