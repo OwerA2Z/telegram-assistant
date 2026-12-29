@@ -4825,3 +4825,167 @@ async def test_guxiu_mixia_real_online_fourth_join_auto_open_and_two_stage_e2e(
     finally:
         await engine.dispose()
 
+
+@pytest.mark.asyncio
+async def test_lieyao_ship_only_pack_consistency_delays_and_import_roundtrip(monkeypatch):
+    """校验出海猎妖优化延迟、5人满编截止窗预算，以及独立命令集 JSON 与主模板一致性和导入导出往返。"""
+    from app.schemas.command_set import CommandSetBundleV1
+
+    only_pack_path = (
+        Path(__file__).resolve().parent.parent
+        / "docs"
+        / "command-sets"
+        / "lieyao-ship-only.v1.json"
+    )
+    assert only_pack_path.is_file(), f"缺少独立命令集文件: {only_pack_path}"
+
+    full_raw = _load_template_bundle()
+    only_raw = json.loads(only_pack_path.read_text(encoding="utf-8"))
+
+    # 1) 独立包顶层规范与默认群名/Bot 约定校验
+    assert only_raw["schema_version"] == "1.0"
+    assert only_raw["defaults"]["group_name"] == "修仙"
+    assert only_raw["defaults"]["bot_identifier"] == "hantianzun*_bot"
+    assert only_raw["defaults"]["normalize_dot_prefix"] is True
+    assert only_raw["defaults"]["human_verify_keywords"] == ["自证", "验证码", "举报机器人"]
+    assert only_raw["tasks"] == []
+    assert len(only_raw["playbooks"]) == 1
+
+    # 2) 与主模板 activity_chuhai_lieyao 全字段严格一致，且双文件均通过严格 Schema 校验
+    pb_only = only_raw["playbooks"][0]
+    pb_full = _get_template_playbook("activity_chuhai_lieyao")
+    assert pb_only["code"] == "activity_chuhai_lieyao"
+    assert pb_only == pb_full
+
+    only_bundle = CommandSetBundleV1.model_validate(only_raw)
+    full_bundle = CommandSetBundleV1.model_validate(full_raw)
+    assert len(only_bundle.playbooks) == 1
+    assert any(pb.code == "activity_chuhai_lieyao" for pb in full_bundle.playbooks)
+
+    # 3) 校验 4 处成员间随机延迟值及 5 人满编在各截止窗内的最大延迟预算
+    top_steps = {s["id"]: s for s in pb_only["steps"]}
+    loop_steps = {s["id"]: s for s in top_steps["voyage_days"]["steps"]}
+
+    assert top_steps["members_board"]["delay_between_members"] == [2.0, 4.5]
+    assert loop_steps["choose_sea"]["delay_between_members"] == [1.2, 2.5]
+    assert loop_steps["special_guard"]["delay_between_members"] == [1.5, 3.0]
+    assert loop_steps["members_action"]["delay_between_members"] == [1.5, 3.0]
+
+    # 5人满编（1队长+4小号）最大成员间隔总耗时须严格留足截止窗余量
+    max_members = int(pb_only["roles"]["members"]["selector"]["limit"])
+    max_crew = int(pb_only["roles"]["leader"]["selector"]["limit"]) + max_members
+    assert max_members == 4 and max_crew == 5
+    # members_board: 4名小号（3段间隔）<< 120s 集结窗
+    assert (max_members - 1) * top_steps["members_board"]["delay_between_members"][1] <= 15.0
+    # choose_sea: 5人全员（4段间隔）< 30s 选海域窗，至少保留 20s 供 5 次发信回执
+    sea_window = loop_steps["choose_sea"]["batch_timeout_seconds"]
+    assert sea_window == 30
+    assert (max_crew - 1) * loop_steps["choose_sea"]["delay_between_members"][1] <= sea_window - 20.0
+    # special_guard: 5人全员（4段间隔）< 45s 征兆窗，至少保留 33s
+    guard_window = loop_steps["special_guard"]["batch_timeout_seconds"]
+    assert guard_window == 45
+    assert (max_crew - 1) * loop_steps["special_guard"]["delay_between_members"][1] <= guard_window - 33.0
+    # members_action: 4名小号（3段间隔）< 45s 征兆窗（同窗含船长 .探路），至少保留 36s
+    action_window = loop_steps["members_action"]["batch_timeout_seconds"]
+    assert action_window == 45
+    assert (max_members - 1) * loop_steps["members_action"]["delay_between_members"][1] <= action_window - 36.0
+
+    # 4) 静态限流容量核算仍为 36 条（5人3日无Bot等待最短跨度仍 <60s）
+    cap = PlaybookService.estimate_rate_capacity(
+        pb_only["roles"],
+        pb_only["steps"],
+        vars_map=pb_only["vars"],
+        group_rate_limit=40,
+        global_rate_limit=40,
+        account_rate_limit=10,
+        rate_window_seconds=60,
+    )
+    assert cap.estimated_peak_group_messages == 36
+    assert cap.is_sufficient is True
+
+    # 5) 通过 FastAPI /api/command-sets/import (dry_run + apply + 幂等更新) 与 /export 实测解析导入
+    engine, raw_factory = await _make_db()
+    monkeypatch.setattr(
+        "app.services.playbook_service.add_playbook_job",
+        lambda pb: asyncio.sleep(0, result=True),
+    )
+    monkeypatch.setattr(
+        "app.services.playbook_service.remove_playbook_job",
+        lambda pid: asyncio.sleep(0, result=True),
+    )
+    async with raw_factory() as db:
+        db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙", is_active=True))
+        await db.commit()
+
+    admin_user = AdminUser(id=1, username="admin1", password_hash="x", is_active=True)
+
+    async def _override_get_db():
+        async with raw_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_current_admin_user] = lambda: admin_user
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
+            # dry_run 预览：返回新增 1 个剧本且数据库零写入
+            resp_dry = await client.post(
+                "/api/command-sets/import",
+                params={"dry_run": "true"},
+                json=only_raw,
+            )
+            assert resp_dry.status_code == 200
+            dry_body = resp_dry.json()
+            assert dry_body["success"] is True
+            assert dry_body["data"]["playbooks_created"] == 1
+            assert dry_body["data"]["tasks_created"] == 0
+            async with raw_factory() as db:
+                assert list((await db.execute(select(Playbook))).scalars().all()) == []
+
+            # 正式导入 apply：继承 defaults.group_name="修仙" 与 bot_identifier="hantianzun*_bot"
+            resp_apply = await client.post(
+                "/api/command-sets/import",
+                params={"dry_run": "false"},
+                json=only_raw,
+            )
+            assert resp_apply.status_code == 200
+            apply_body = resp_apply.json()
+            assert apply_body["success"] is True
+            assert apply_body["data"]["playbooks_created"] == 1
+            assert apply_body["data"]["playbooks_updated"] == 0
+
+            # 再次导入应识别为 update（幂等覆盖更新，不重复新建）
+            resp_reapply = await client.post(
+                "/api/command-sets/import",
+                params={"dry_run": "false"},
+                json=only_raw,
+            )
+            assert resp_reapply.status_code == 200
+            reapply_body = resp_reapply.json()
+            assert reapply_body["success"] is True
+            assert reapply_body["data"]["playbooks_created"] == 0
+            assert reapply_body["data"]["playbooks_updated"] == 1
+
+            # 导出回读校验群组、Bot 与 4 处延迟保真
+            resp_exp = await client.get("/api/command-sets/export")
+            assert resp_exp.status_code == 200
+            exp_pbs = resp_exp.json()["data"]["playbooks"]
+            assert len(exp_pbs) == 1
+            exp_lieyao = exp_pbs[0]
+            assert exp_lieyao["code"] == "activity_chuhai_lieyao"
+            assert exp_lieyao["group_id"] == 1
+            assert exp_lieyao["group_name"] == "修仙"
+            assert exp_lieyao["bot_identifier"] == "hantianzun*_bot"
+            exp_top = {s["id"]: s for s in exp_lieyao["steps"]}
+            exp_loop = {s["id"]: s for s in exp_top["voyage_days"]["steps"]}
+            assert exp_top["members_board"]["delay_between_members"] == [2.0, 4.5]
+            assert exp_loop["choose_sea"]["delay_between_members"] == [1.2, 2.5]
+            assert exp_loop["special_guard"]["delay_between_members"] == [1.5, 3.0]
+            assert exp_loop["members_action"]["delay_between_members"] == [1.5, 3.0]
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+

@@ -1,0 +1,322 @@
+{
+  "schema_version": "1.0",
+  "pack_name": "凡人修仙助手·仅古修秘匣更新包",
+  "defaults": {
+    "group_name": "修仙",
+    "bot_identifier": "hantianzun*_bot",
+    "normalize_dot_prefix": true,
+    "human_verify_keywords": [
+      "自证",
+      "验证码",
+      "举报机器人"
+    ]
+  },
+  "tasks": [],
+  "playbooks": [
+    {
+      "code": "activity_guxiu_mixia",
+      "name": "古修秘匣（3-4人协作分宝）",
+      "description": "通用可编辑示例模板：3-4名不同主魂账号依次 .古修秘匣 -> .共探秘匣 -> 3人局仅发一次 .破匣 / 4人局自动秒开 -> 45秒内全员依次 .分宝 -> 等待和平分宝结算。请确保 leader 与 members 标签池归属不同主魂；建议在后台「系统设置 → 发送限流」实时调整单群限流>=25（或设为 0 不限）、全局限流>=30，保存即时生效免重启。",
+      "trigger_type": "manual",
+      "schedule_run_count": 6,
+      "schedule_run_interval_seconds": 60,
+      "schedule_continue_on_error": false,
+      "quota_period": "daily",
+      "quota_max_runs": 6,
+      "quota_reset_time": "00:00",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 300,
+      "vars": {
+        "stake": 20000
+      },
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": [
+              "大号"
+            ],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": [
+              "秘匣小号"
+            ],
+            "exclude_tags": [
+              "休眠"
+            ],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 3
+          },
+          "min_count": 2
+        }
+      },
+      "steps": [
+        {
+          "id": "open_box",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "pre_send_command": "1",
+          "pre_send_delay_seconds": 1.5,
+          "command": ".古修秘匣 {{vars.stake}}",
+          "save_success_accounts_to": "active_players",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "success_keywords": [
+              "古修秘匣",
+              "共探秘匣",
+              "发起",
+              "押注",
+              "入局",
+              "1/4"
+            ],
+            "failure_keywords": [
+              "冷却",
+              "灵石不足",
+              "筹码不足",
+              "余额不足",
+              "修为不足",
+              "境界不足",
+              "次数不足",
+              "已在",
+              "正在闭关",
+              "失败",
+              "同一主魂"
+            ],
+            "quota_exhausted_keywords": [
+              "已打满",
+              "今日次数已满"
+            ],
+            "quota_exhausted_regex": "今日[^。\\n]{0,40}已打满\\s*[（(]\\s*(\\d+)\\s*/\\s*(\\d+)\\s*局?\\s*[)）]",
+            "quota_exhausted_scope": "playbook",
+            "retry_keywords": [
+              "分赃对峙中",
+              "翻牌后再开下一匣",
+              "后再开下一匣"
+            ],
+            "retry_delay_regex": "稍等\\s*(\\d+)\\s*分钟",
+            "retry_delay_unit": "minutes",
+            "retry_delay_buffer_seconds": 30,
+            "retry_default_delay_seconds": 150,
+            "retry_max_delay_seconds": 600,
+            "max_retry_attempts": 3
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "command": ".共探秘匣",
+          "delay_between_members": [
+            2.0,
+            4.5
+          ],
+          "min_success": 2,
+          "append_success_accounts_to": "active_players",
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "allow_broadcast_keywords": [
+              "禁制轰然开启",
+              "禁制轰开",
+              "秘匣已开",
+              "开启分宝"
+            ],
+            "keep_reply_for_wait": true,
+            "extract_vars": {
+              "join_count": "(?:[\\(（]\\s*|(?=\\d+\\s*人齐聚))(\\d+)(?=\\s*/\\s*4\\s*[\\)）]|\\s*人齐聚)",
+              "box_opened": "(秘匣禁制轰然开启|禁制轰然开启|禁制轰开|秘匣已开|开启分宝)"
+            },
+            "success_keywords": [
+              "入局",
+              "共探",
+              "加入",
+              "/4",
+              "人齐聚",
+              "禁制轰然开启",
+              "禁制轰开",
+              "秘匣已开",
+              "开启分宝"
+            ],
+            "failure_keywords": [
+              "桌位已满",
+              "无法加入",
+              "没有",
+              "灵石不足",
+              "筹码不足",
+              "余额不足",
+              "修为不足",
+              "境界不足",
+              "次数不足",
+              "同一主魂",
+              "正在闭关",
+              "失败",
+              "冷却"
+            ],
+            "quota_exhausted_keywords": [
+              "已打满",
+              "今日次数已满"
+            ],
+            "quota_exhausted_regex": "今日[^。\\n]{0,40}已打满\\s*[（(]\\s*(\\d+)\\s*/\\s*(\\d+)\\s*局?\\s*[)）]",
+            "quota_exhausted_scope": "account"
+          },
+          "start_window_name": "share_loot_window",
+          "start_window_seconds": 45,
+          "start_window_when": {
+            "var": "ctx.box_opened",
+            "op": "exists"
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "break_box",
+          "type": "send_command",
+          "when": {
+            "all": [
+              {
+                "var": "ctx.box_opened",
+                "op": "not_exists"
+              },
+              {
+                "var": "ctx.active_players_count",
+                "op": "eq",
+                "value": 3
+              },
+              {
+                "var": "ctx.join_count",
+                "op": "ne",
+                "value": "4"
+              }
+            ]
+          },
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".破匣",
+          "wait_reply": {
+            "timeout_seconds": 15,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "allow_broadcast_keywords": [
+              "禁制轰然开启",
+              "禁制轰开",
+              "秘匣已开",
+              "开启分宝"
+            ],
+            "keep_reply_for_wait": true,
+            "extract_vars": {
+              "box_opened": "(秘匣禁制轰然开启|禁制轰然开启|禁制轰开|秘匣已开|开启分宝)"
+            },
+            "failure_keywords": [
+              "人数不足",
+              "失败",
+              "无需破匣"
+            ]
+          },
+          "start_window_name": "share_loot_window",
+          "start_window_seconds": 45,
+          "start_window_when": {
+            "var": "ctx.box_opened",
+            "op": "exists"
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_box_open",
+          "type": "wait",
+          "when": {
+            "var": "ctx.box_opened",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 30,
+          "poll_interval_seconds": 1.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": [
+            "禁制轰然开启",
+            "禁制轰开",
+            "秘匣已开",
+            "开启分宝"
+          ],
+          "extract_vars": {
+            "box_opened": "(秘匣禁制轰然开启|禁制轰然开启|禁制轰开|秘匣已开|开启分宝)"
+          },
+          "start_window_name": "share_loot_window",
+          "start_window_seconds": 45,
+          "on_timeout": "fail",
+          "on_error": "abort"
+        },
+        {
+          "id": "share_loot",
+          "type": "send_command",
+          "target_group": "active_players",
+          "execution_mode": "sequential",
+          "command": ".分宝",
+          "delay_between_members": [
+            2.0,
+            4.0
+          ],
+          "require_all_targets": true,
+          "deadline_window": "share_loot_window",
+          "batch_timeout_seconds": 45,
+          "on_deadline_exceeded": "fail",
+          "wait_reply": {
+            "timeout_seconds": 12,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "allow_broadcast_keywords": [
+              "和平分宝",
+              "秘匣结算",
+              "古修秘匣结算",
+              "分宝结束",
+              "平分宝物"
+            ],
+            "keep_reply_for_wait": true,
+            "failure_keywords": [
+              "已结束",
+              "未开启",
+              "不在",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_settle",
+          "type": "wait",
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 60,
+          "poll_interval_seconds": 2.0,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "keywords": [
+            "和平分宝",
+            "秘匣结算",
+            "古修秘匣结算",
+            "分宝结束",
+            "平分宝物"
+          ],
+          "on_timeout": "fail",
+          "on_error": "abort"
+        }
+      ],
+      "on_failure_steps": []
+    }
+  ]
+}
