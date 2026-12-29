@@ -70,7 +70,7 @@ async def _make_db(*, include_xiuxian_group: bool = True):
                 Group(
                     id=1,
                     owner_user_id=1,
-                    name="修仙主群",
+                    name="修仙",
                     chat_id="-100999201",
                     is_active=True,
                 )
@@ -95,8 +95,8 @@ def test_guxiu_mixia_only_pack_schema_and_template_parity():
     # 独立包顶层约定核查
     assert only_raw["schema_version"] == "1.0"
     assert only_raw["pack_name"] == "凡人修仙助手·仅古修秘匣更新包"
-    assert only_raw["defaults"]["group_name"] == "修仙主群"
-    assert only_raw["defaults"]["bot_identifier"] == "@your_xiuxian_bot"
+    assert only_raw["defaults"]["group_name"] == "修仙"
+    assert only_raw["defaults"]["bot_identifier"] == "hantianzun*_bot"
     assert only_raw["defaults"]["normalize_dot_prefix"] is True
     assert only_raw["defaults"]["human_verify_keywords"] == [
         "自证",
@@ -505,7 +505,7 @@ async def test_guxiu_mixia_only_pack_api_import_export_roundtrip_and_errors(monk
             async with session_factory() as db:
                 assert len((await db.execute(select(Playbook))).scalars().all()) == 0
 
-            # 2) dry_run=false 正式新建：继承 defaults.group_name="修仙主群" 与 bot_identifier="@your_xiuxian_bot"
+            # 2) dry_run=false 正式新建：继承 defaults.group_name="修仙" 与 bot_identifier="hantianzun*_bot"
             r_apply_create = await client.post(
                 "/api/command-sets/import",
                 params={"dry_run": "false"},
@@ -523,7 +523,7 @@ async def test_guxiu_mixia_only_pack_api_import_export_roundtrip_and_errors(monk
                 pb = pbs[0]
                 assert pb.code == "activity_guxiu_mixia"
                 assert pb.group_id == 1
-                assert pb.bot_identifier == "@your_xiuxian_bot"
+                assert pb.bot_identifier == "hantianzun*_bot"
                 steps = json.loads(pb.steps_json)
                 assert next(s for s in steps if s["id"] == "members_join")["delay_between_members"] == [2.0, 4.5]
                 assert next(s for s in steps if s["id"] == "share_loot")["delay_between_members"] == [2.0, 4.0]
@@ -584,8 +584,8 @@ async def test_guxiu_mixia_only_pack_api_import_export_roundtrip_and_errors(monk
             exp_pb = exp_data["playbooks"][0]
             assert exp_pb["code"] == "activity_guxiu_mixia"
             assert exp_pb["group_id"] == 1
-            assert exp_pb["group_name"] == "修仙主群"
-            assert exp_pb["bot_identifier"] == "@your_xiuxian_bot"
+            assert exp_pb["group_name"] == "修仙"
+            assert exp_pb["bot_identifier"] == "hantianzun*_bot"
             assert exp_pb["schedule_run_count"] == 6
             assert exp_pb["schedule_run_interval_seconds"] == 60
             assert exp_pb["schedule_continue_on_error"] is False
@@ -610,7 +610,7 @@ async def test_guxiu_mixia_only_pack_api_import_export_roundtrip_and_errors(monk
         app.dependency_overrides.clear()
         await engine.dispose()
 
-    # 6) 负面边界：缺失目标群「修仙主群」时导入明确失败且 DB 零写入
+    # 6) 负面边界：缺失目标群「修仙」时导入明确失败且 DB 零写入
     engine_no_grp, factory_no_grp = await _make_db(include_xiuxian_group=False)
 
     async def _override_no_grp_db():

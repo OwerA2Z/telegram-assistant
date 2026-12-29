@@ -2,8 +2,8 @@
   "schema_version": "1.0",
   "pack_name": "凡人修仙助手·仅古修秘匣更新包",
   "defaults": {
-    "group_name": "修仙主群",
-    "bot_identifier": "@your_xiuxian_bot",
+    "group_name": "修仙",
+    "bot_identifier": "hantianzun*_bot",
     "normalize_dot_prefix": true,
     "human_verify_keywords": [
       "自证",

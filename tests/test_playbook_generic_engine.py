@@ -4842,10 +4842,10 @@ async def test_lieyao_ship_only_pack_consistency_delays_and_import_roundtrip(mon
     full_raw = _load_template_bundle()
     only_raw = json.loads(only_pack_path.read_text(encoding="utf-8"))
 
-    # 1) 独立包顶层规范与通用默认群名/Bot 占位符校验
+    # 1) 独立包顶层规范与默认群名/Bot 约定校验
     assert only_raw["schema_version"] == "1.0"
-    assert only_raw["defaults"]["group_name"] == "修仙主群"
-    assert only_raw["defaults"]["bot_identifier"] == "@your_xiuxian_bot"
+    assert only_raw["defaults"]["group_name"] == "修仙"
+    assert only_raw["defaults"]["bot_identifier"] == "hantianzun*_bot"
     assert only_raw["defaults"]["normalize_dot_prefix"] is True
     assert only_raw["defaults"]["human_verify_keywords"] == ["自证", "验证码", "举报机器人"]
     assert only_raw["tasks"] == []
@@ -4915,7 +4915,7 @@ async def test_lieyao_ship_only_pack_consistency_delays_and_import_roundtrip(mon
     )
     async with raw_factory() as db:
         db.add(AdminUser(id=1, username="admin1", password_hash="x", is_active=True))
-        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙主群", is_active=True))
+        db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙", is_active=True))
         await db.commit()
 
     admin_user = AdminUser(id=1, username="admin1", password_hash="x", is_active=True)
@@ -4945,7 +4945,7 @@ async def test_lieyao_ship_only_pack_consistency_delays_and_import_roundtrip(mon
             async with raw_factory() as db:
                 assert list((await db.execute(select(Playbook))).scalars().all()) == []
 
-            # 正式导入 apply：继承 defaults.group_name="修仙主群" 与 bot_identifier="@your_xiuxian_bot"
+            # 正式导入 apply：继承 defaults.group_name="修仙" 与 bot_identifier="hantianzun*_bot"
             resp_apply = await client.post(
                 "/api/command-sets/import",
                 params={"dry_run": "false"},
@@ -4977,8 +4977,8 @@ async def test_lieyao_ship_only_pack_consistency_delays_and_import_roundtrip(mon
             exp_lieyao = exp_pbs[0]
             assert exp_lieyao["code"] == "activity_chuhai_lieyao"
             assert exp_lieyao["group_id"] == 1
-            assert exp_lieyao["group_name"] == "修仙主群"
-            assert exp_lieyao["bot_identifier"] == "@your_xiuxian_bot"
+            assert exp_lieyao["group_name"] == "修仙"
+            assert exp_lieyao["bot_identifier"] == "hantianzun*_bot"
             exp_top = {s["id"]: s for s in exp_lieyao["steps"]}
             exp_loop = {s["id"]: s for s in exp_top["voyage_days"]["steps"]}
             assert exp_top["members_board"]["delay_between_members"] == [2.0, 4.5]
