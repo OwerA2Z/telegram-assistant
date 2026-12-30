@@ -32,6 +32,19 @@ import {
   getDisplayMeta,
 } from "../utils/displayLabels";
 import {
+  DEFAULT_INTERVAL_SECONDS,
+  INTERVAL_PRESETS,
+  formatIntervalSummary,
+  formatTaskScheduleSummary,
+  isSameIntervalInput,
+  parseIntervalSecondsFromConfig,
+  parseTaskTriggerObject,
+  splitIntervalSeconds,
+  validateIntervalParts,
+  type IntervalInputValue,
+  type IntervalParts,
+} from "../utils/taskSchedule";
+import {
   batchDeleteTasks,
   createTask,
   deleteTask,
@@ -63,7 +76,9 @@ type TaskFormValues = {
   selector_selection_order?: "id_asc" | "id_desc" | "random";
   group_id: number;
   trigger_type: "interval" | "cron" | "date";
-  interval_seconds?: number;
+  interval_hours?: IntervalInputValue;
+  interval_minutes?: IntervalInputValue;
+  interval_seconds?: IntervalInputValue;
   cron_hour?: number;
   cron_minute?: number;
   run_date?: Dayjs;
@@ -87,9 +102,21 @@ type TaskFormValues = {
   is_active?: boolean;
 };
 
+function HiddenValidatorSlot() {
+  return null;
+}
+
 function buildTriggerConfig(values: TaskFormValues) {
   if (values.trigger_type === "interval") {
-    return JSON.stringify({ seconds: values.interval_seconds ?? 3600 });
+    const check = validateIntervalParts(
+      values.interval_hours,
+      values.interval_minutes,
+      values.interval_seconds
+    );
+    if (!check.valid || check.totalSeconds === undefined) {
+      throw new Error(check.error || "固定间隔配置无效");
+    }
+    return JSON.stringify({ seconds: check.totalSeconds });
   }
   if (values.trigger_type === "cron") {
     return JSON.stringify({
@@ -103,15 +130,20 @@ function buildTriggerConfig(values: TaskFormValues) {
 }
 
 function extractTriggerFields(task: Task) {
-  let config: Record<string, unknown> = {};
-  try {
-    config = task.trigger_config ? JSON.parse(task.trigger_config) : {};
-  } catch {
-    config = {};
-  }
+  const config = parseTaskTriggerObject(task.trigger_config);
+
+  const parsedIntervalSeconds =
+    task.trigger_type === "interval"
+      ? parseIntervalSecondsFromConfig(task.trigger_config)
+      : null;
+  const intervalParts = splitIntervalSeconds(
+    parsedIntervalSeconds ?? DEFAULT_INTERVAL_SECONDS
+  );
 
   return {
-    interval_seconds: typeof config.seconds === "number" ? config.seconds : 3600,
+    interval_hours: intervalParts.hours,
+    interval_minutes: intervalParts.minutes,
+    interval_seconds: intervalParts.seconds,
     cron_hour: typeof config.hour === "number" ? config.hour : 9,
     cron_minute: typeof config.minute === "number" ? config.minute : 0,
     run_date: typeof config.run_date === "string" ? dayjs(config.run_date) : undefined,
@@ -148,6 +180,10 @@ export function Tasks() {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [editRecord, setEditRecord] = useState<Task | null>(null);
+  const [legacyIntervalSnapshot, setLegacyIntervalSnapshot] = useState<{
+    totalSeconds: number;
+    parts: IntervalParts;
+  } | null>(null);
   const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
   const [source, setSource] = useState<"manual" | "task_set" | "all">("manual");
   const [page, setPage] = useState(1);
@@ -199,6 +235,7 @@ export function Tasks() {
       qc.invalidateQueries({ queryKey: ["tasks"] });
       setOpen(false);
       setEditRecord(null);
+      setLegacyIntervalSnapshot(null);
       form.resetFields();
     },
     onError: (err: Error) => message.error(err.message || "更新任务失败"),
@@ -298,11 +335,15 @@ export function Tasks() {
       };
     }
 
-    return {
+    const preserveLegacyInterval =
+      Boolean(editRecord && legacyIntervalSnapshot && vals.trigger_type === "interval") &&
+      isSameIntervalInput(vals.interval_hours, legacyIntervalSnapshot!.parts.hours) &&
+      isSameIntervalInput(vals.interval_minutes, legacyIntervalSnapshot!.parts.minutes) &&
+      isSameIntervalInput(vals.interval_seconds, legacyIntervalSnapshot!.parts.seconds);
+
+    const payload: Record<string, unknown> = {
       code: vals.code?.trim() ? vals.code.trim() : null,
       name: vals.name,
-      trigger_type: vals.trigger_type,
-      trigger_config: buildTriggerConfig(vals),
       message_content: vals.messages[0]?.content ?? "",
       messages: vals.messages,
       account_id,
@@ -326,10 +367,23 @@ export function Tasks() {
       max_retries: vals.max_retries ?? 3,
       is_active: vals.is_active ?? true,
     };
+
+    if (!preserveLegacyInterval) {
+      payload.trigger_type = vals.trigger_type;
+      payload.trigger_config = buildTriggerConfig(vals);
+    }
+
+    return payload;
   };
 
   const onFinish = (vals: TaskFormValues) => {
-    const payload = buildPayload(vals);
+    let payload: Record<string, unknown>;
+    try {
+      payload = buildPayload(vals);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : "周期配置无效");
+      return;
+    }
     if (editRecord) {
       updateMut.mutate({ id: editRecord.id, ...payload });
     } else {
@@ -360,12 +414,15 @@ export function Tasks() {
 
   const openCreateModal = () => {
     setEditRecord(null);
+    setLegacyIntervalSnapshot(null);
     form.resetFields();
     form.setFieldsValue({
       account_mode: "single",
       selector_only_active: true,
       trigger_type: "interval",
-      interval_seconds: 3600,
+      interval_hours: 1,
+      interval_minutes: 0,
+      interval_seconds: 0,
       send_strategy: "fixed",
       messages: [{ content: "", delay_after_min: 0, delay_after_max: 0 }],
       stagger_min_seconds: 0,
@@ -384,6 +441,19 @@ export function Tasks() {
 
   const openEditModal = (record: Task) => {
     setEditRecord(record);
+    const parsedLegacySeconds =
+      record.trigger_type === "interval"
+        ? parseIntervalSecondsFromConfig(record.trigger_config)
+        : null;
+    if (parsedLegacySeconds !== null && !Number.isInteger(parsedLegacySeconds)) {
+      setLegacyIntervalSnapshot({
+        totalSeconds: parsedLegacySeconds,
+        parts: splitIntervalSeconds(parsedLegacySeconds),
+      });
+    } else {
+      setLegacyIntervalSnapshot(null);
+    }
+    form.resetFields();
     const sel = record.account_selector;
     const account_mode: AccountMode = sel
       ? sel.mode === "explicit"
@@ -503,16 +573,20 @@ export function Tasks() {
     },
     {
       title: "执行周期 / 发送方式",
-      width: 175,
+      width: 210,
       render: (_: unknown, record: Task) => {
         const trigMeta = getDisplayMeta(TRIGGER_TYPE_LABELS, record.trigger_type);
         const stratMeta = getDisplayMeta(SEND_STRATEGY_LABELS, record.send_strategy);
+        const scheduleSummary = formatTaskScheduleSummary(record);
         return (
           <Space direction="vertical" size={2}>
             <Space size={4} wrap>
               <Tag color={trigMeta.color}>{trigMeta.label}</Tag>
               <Tag color={stratMeta.color}>{stratMeta.label}</Tag>
             </Space>
+            <span style={{ fontSize: 12, color: "#333", fontWeight: 500 }}>
+              {scheduleSummary}
+            </span>
             {record.daily_window_start && record.daily_window_end && (
               <span style={{ fontSize: 12, color: "#666" }}>
                 每日时段 {record.daily_window_start}~{record.daily_window_end}
@@ -607,6 +681,20 @@ export function Tasks() {
   ];
 
   const triggerType = Form.useWatch("trigger_type", form);
+  const intervalHours = Form.useWatch("interval_hours", form);
+  const intervalMinutes = Form.useWatch("interval_minutes", form);
+  const intervalSeconds = Form.useWatch("interval_seconds", form);
+  const isPreservingLegacyInterval =
+    Boolean(editRecord && legacyIntervalSnapshot && triggerType === "interval") &&
+    isSameIntervalInput(intervalHours, legacyIntervalSnapshot!.parts.hours) &&
+    isSameIntervalInput(intervalMinutes, legacyIntervalSnapshot!.parts.minutes) &&
+    isSameIntervalInput(intervalSeconds, legacyIntervalSnapshot!.parts.seconds);
+  const intervalValidation = validateIntervalParts(
+    intervalHours,
+    intervalMinutes,
+    intervalSeconds
+  );
+  const intervalHasError = !isPreservingLegacyInterval && !intervalValidation.valid;
   const accountMode = Form.useWatch("account_mode", form);
   const captureReply = Form.useWatch("capture_reply", form);
   const managedIdSet = new Set(
@@ -706,10 +794,18 @@ export function Tasks() {
         onCancel={() => {
           setOpen(false);
           setEditRecord(null);
+          setLegacyIntervalSnapshot(null);
         }}
         width={900}
         footer={[
-          <Button key="cancel" onClick={() => setOpen(false)}>
+          <Button
+            key="cancel"
+            onClick={() => {
+              setOpen(false);
+              setEditRecord(null);
+              setLegacyIntervalSnapshot(null);
+            }}
+          >
             取消
           </Button>,
           <Button key="test" onClick={() => void handleTestSend()} loading={testSendMut.isPending}>
@@ -888,11 +984,116 @@ export function Tasks() {
 
           {triggerType === "interval" && (
             <Form.Item
-              name="interval_seconds"
-              label="每隔多少秒执行"
-              rules={[{ required: true, message: "请输入间隔秒数" }]}
+              label="固定间隔周期"
+              required
+              validateStatus={intervalHasError ? "error" : undefined}
+              help={intervalHasError ? intervalValidation.error : undefined}
+              style={{ marginBottom: 16 }}
             >
-              <InputNumber min={1} style={{ width: "100%" }} />
+              <Space style={{ width: "100%" }} size="middle" align="start" wrap>
+                <Form.Item name="interval_hours" noStyle>
+                  <Input
+                    inputMode="numeric"
+                    addonAfter="时"
+                    placeholder="0"
+                    style={{ width: 150 }}
+                  />
+                </Form.Item>
+                <Form.Item name="interval_minutes" noStyle>
+                  <Input
+                    inputMode="numeric"
+                    addonAfter="分"
+                    placeholder="0"
+                    style={{ width: 140 }}
+                  />
+                </Form.Item>
+                <Form.Item name="interval_seconds" noStyle>
+                  <Input
+                    inputMode="numeric"
+                    addonAfter="秒"
+                    placeholder="0"
+                    style={{ width: 140 }}
+                  />
+                </Form.Item>
+              </Space>
+
+              <div style={{ marginTop: 8 }}>
+                <Space size={6} wrap>
+                  <span style={{ fontSize: 12, color: "#666" }}>快捷预设：</span>
+                  {INTERVAL_PRESETS.map((preset) => {
+                    const matched =
+                      !isPreservingLegacyInterval &&
+                      intervalValidation.valid &&
+                      intervalValidation.totalSeconds === preset.seconds;
+                    return (
+                      <Button
+                        key={preset.seconds}
+                        size="small"
+                        type={matched ? "primary" : "default"}
+                        ghost={matched}
+                        onClick={() => {
+                          const parts = splitIntervalSeconds(preset.seconds);
+                          form.setFieldsValue({
+                            interval_hours: parts.hours,
+                            interval_minutes: parts.minutes,
+                            interval_seconds: parts.seconds,
+                          });
+                          void form.validateFields(["_interval_guard"]).catch(() => {});
+                        }}
+                      >
+                        {preset.label}
+                      </Button>
+                    );
+                  })}
+                </Space>
+              </div>
+
+              {isPreservingLegacyInterval && legacyIntervalSnapshot && (
+                <div style={{ marginTop: 6, fontSize: 12, color: "#d48806" }}>
+                  保留存量周期：{formatIntervalSummary(legacyIntervalSnapshot.totalSeconds)}（共{" "}
+                  {legacyIntervalSnapshot.totalSeconds} 秒；未修改周期将原样保留，如需调整请改为正整数）
+                </div>
+              )}
+
+              {!isPreservingLegacyInterval &&
+                intervalValidation.valid &&
+                intervalValidation.totalSeconds !== undefined && (
+                  <div style={{ marginTop: 6, fontSize: 12, color: "#1677ff" }}>
+                    执行频率：{formatIntervalSummary(intervalValidation.totalSeconds)}（共{" "}
+                    {intervalValidation.totalSeconds} 秒）
+                  </div>
+                )}
+
+              <Form.Item
+                name="_interval_guard"
+                dependencies={["interval_hours", "interval_minutes", "interval_seconds"]}
+                noStyle
+                rules={[
+                  {
+                    validator: async () => {
+                      const h = form.getFieldValue("interval_hours");
+                      const m = form.getFieldValue("interval_minutes");
+                      const s = form.getFieldValue("interval_seconds");
+                      if (
+                        editRecord &&
+                        legacyIntervalSnapshot &&
+                        form.getFieldValue("trigger_type") === "interval" &&
+                        isSameIntervalInput(h, legacyIntervalSnapshot.parts.hours) &&
+                        isSameIntervalInput(m, legacyIntervalSnapshot.parts.minutes) &&
+                        isSameIntervalInput(s, legacyIntervalSnapshot.parts.seconds)
+                      ) {
+                        return;
+                      }
+                      const check = validateIntervalParts(h, m, s);
+                      if (!check.valid) {
+                        throw new Error(check.error || "固定间隔配置无效");
+                      }
+                    },
+                  },
+                ]}
+              >
+                <HiddenValidatorSlot />
+              </Form.Item>
             </Form.Item>
           )}
           {triggerType === "cron" && (

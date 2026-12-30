@@ -8,12 +8,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.account import Account
-from app.models.task import ConflictPolicy, Task, TaskStatus
+from app.models.task import ConflictPolicy, Task, TaskStatus, TriggerType
 from app.models.task_message import TaskMessage
 from app.models.task_set import TaskSet
 from app.models.task_set_item import TaskSetItem
 from app.services.account_selector_service import AccountSelectorService
 from app.services.task_queue_service import TaskQueueService
+from app.services.task_set_schedule import (
+    DEFAULT_INTERVAL_SECONDS,
+    normalize_manual_interval_config,
+)
 from app.workers.scheduler import (
     add_task_job,
     build_trigger,
@@ -198,8 +202,66 @@ class TaskService:
         return result.scalar_one_or_none()
 
     @staticmethod
+    def validate_and_normalize_schedule_config(
+        trigger_type: str,
+        trigger_config: Optional[str],
+        *,
+        allow_omitted_default: bool = False,
+    ) -> str:
+        """校验并归一化普通定时任务触发器配置；interval 落库统一为 {"seconds": <正整数>}。"""
+        if trigger_type == TriggerType.INTERVAL:
+            if trigger_config is None:
+                if allow_omitted_default:
+                    normalized = {"seconds": DEFAULT_INTERVAL_SECONDS}
+                else:
+                    raise ValueError("固定间隔周期不能为空，请至少配置小时、分钟或秒")
+            else:
+                if not isinstance(trigger_config, str):
+                    raise ValueError("trigger_config 必须为 JSON 字符串")
+                stripped = trigger_config.strip()
+                if not stripped:
+                    raise ValueError("固定间隔周期不能为空，请至少配置小时、分钟或秒")
+                try:
+                    parsed = json.loads(stripped)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"trigger_config JSON 格式无效: {exc}") from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError("trigger_config 必须为 JSON 对象")
+                normalized = normalize_manual_interval_config(parsed)
+
+            normalized_str = json.dumps(normalized, ensure_ascii=False)
+            try:
+                build_trigger(
+                    SimpleNamespace(
+                        trigger_type=trigger_type,
+                        trigger_config=normalized_str,
+                    )
+                )
+            except Exception as exc:
+                raise ValueError(f"调度触发器配置无效 ({trigger_type}): {exc}") from exc
+            return normalized_str
+
+        raw_cfg = trigger_config if trigger_config is not None else "{}"
+        try:
+            parsed = json.loads(raw_cfg) if raw_cfg else {}
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"trigger_config JSON 格式无效: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("trigger_config 必须为 JSON 对象")
+        try:
+            build_trigger(
+                SimpleNamespace(
+                    trigger_type=trigger_type,
+                    trigger_config=json.dumps(parsed, ensure_ascii=False),
+                )
+            )
+        except Exception as exc:
+            raise ValueError(f"调度触发器配置无效 ({trigger_type}): {exc}") from exc
+        return raw_cfg
+
+    @staticmethod
     def validate_schedule_config(trigger_type: str, trigger_config: Optional[str]) -> None:
-        """CR-C08：提交前用与调度器同一 build_trigger 做纯校验，拒绝非法 cron/interval/date 配置持久化。"""
+        """CR-C08：兼容保留原校验签名；用于既有调用方与存量任务非周期字段编辑时的只读兼容校验。"""
         raw_cfg = trigger_config if trigger_config is not None else "{}"
         try:
             parsed = json.loads(raw_cfg) if raw_cfg else {}
@@ -232,10 +294,15 @@ class TaskService:
             code_val = str(kwargs["code"]).strip()
             kwargs["code"] = code_val or None
 
-        # CR-C08：在落库/flush 前校验触发器合法性
-        TaskService.validate_schedule_config(
-            kwargs.get("trigger_type", "interval"),
-            kwargs.get("trigger_config", "{}"),
+        # CR-C08 / R03：在落库/flush 前校验并归一化触发器配置；兼容省略 trigger_config 默认 3600s
+        trigger_type = kwargs.get("trigger_type", TriggerType.INTERVAL)
+        allow_omitted_default = (
+            "trigger_config" not in kwargs or kwargs.get("trigger_config") is None
+        )
+        kwargs["trigger_config"] = TaskService.validate_and_normalize_schedule_config(
+            trigger_type,
+            kwargs.get("trigger_config"),
+            allow_omitted_default=allow_omitted_default,
         )
 
         normalized_messages = TaskService.normalize_messages(
@@ -477,18 +544,25 @@ class TaskService:
         old_status = task.status
         raw_messages = kwargs.pop("messages", None)
 
-        # CR-C08：先基于合并后的完整触发器配置做纯校验，失败时不修改 ORM 属性、不 flush、不破坏旧调度
-        merged_trigger_type = (
-            kwargs["trigger_type"]
-            if "trigger_type" in kwargs and kwargs["trigger_type"] is not None
-            else task.trigger_type
-        )
+        # CR-C08 / R03 / CR-03：先基于合并后的完整触发器配置做校验，失败时不修改 ORM 属性、不 flush、不破坏旧调度
+        # 显式传入 trigger_config=None（如 PUT {"name":"改名","trigger_config":null}）必须按显式修改进入严格校验
+        trigger_type_provided = "trigger_type" in kwargs and kwargs["trigger_type"] is not None
+        trigger_config_provided = "trigger_config" in kwargs
+        trigger_schedule_changed = trigger_type_provided or trigger_config_provided
+        merged_trigger_type = kwargs["trigger_type"] if trigger_type_provided else task.trigger_type
         merged_trigger_config = (
-            kwargs["trigger_config"]
-            if "trigger_config" in kwargs and kwargs["trigger_config"] is not None
-            else task.trigger_config
+            kwargs["trigger_config"] if trigger_config_provided else task.trigger_config
         )
-        TaskService.validate_schedule_config(merged_trigger_type, merged_trigger_config)
+        if trigger_schedule_changed:
+            normalized_trigger_config = TaskService.validate_and_normalize_schedule_config(
+                merged_trigger_type,
+                merged_trigger_config,
+                allow_omitted_default=False,
+            )
+            if merged_trigger_type == TriggerType.INTERVAL:
+                kwargs["trigger_config"] = normalized_trigger_config
+        else:
+            TaskService.validate_schedule_config(merged_trigger_type, merged_trigger_config)
 
         if "account_selector" in kwargs:
             selector_val = kwargs.pop("account_selector")

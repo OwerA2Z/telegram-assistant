@@ -25,6 +25,10 @@ from app.services.playbook_output_template_service import (
 )
 from app.services.playbook_service import PlaybookService
 from app.services.task_service import TaskService
+from app.services.task_set_schedule import (
+    DEFAULT_INTERVAL_SECONDS,
+    normalize_manual_interval_config,
+)
 from app.services.template_renderer import parse_json_dict, parse_json_list
 from app.workers.scheduler import build_trigger
 
@@ -147,6 +151,55 @@ class CommandSetService:
             )
 
     @staticmethod
+    def _validate_and_normalize_task_trigger(
+        trigger_type: str,
+        raw_trigger_config: Optional[dict[str, Any] | str],
+        label: str,
+        *,
+        omitted: bool = False,
+    ) -> str:
+        if raw_trigger_config is None:
+            if omitted:
+                try:
+                    return TaskService.validate_and_normalize_schedule_config(
+                        trigger_type,
+                        None,
+                        allow_omitted_default=True,
+                    )
+                except ValueError as exc:
+                    raise CommandSetValidationError(f"{label}: 触发器配置无效: {exc}") from exc
+            if trigger_type == "interval":
+                raise CommandSetValidationError(
+                    f"{label}: 触发器配置无效: 固定间隔周期不能为空，请至少配置小时、分钟或秒"
+                )
+            raw_trigger_config = {}
+
+        if trigger_type == "interval":
+            if isinstance(raw_trigger_config, str):
+                raw_str = raw_trigger_config
+            elif isinstance(raw_trigger_config, dict):
+                raw_str = json.dumps(raw_trigger_config, ensure_ascii=False)
+            else:
+                raise CommandSetValidationError(
+                    f"{label}: 触发器配置无效: trigger_config 格式无效"
+                )
+            try:
+                return TaskService.validate_and_normalize_schedule_config(
+                    trigger_type,
+                    raw_str,
+                    allow_omitted_default=False,
+                )
+            except ValueError as exc:
+                raise CommandSetValidationError(f"{label}: 触发器配置无效: {exc}") from exc
+
+        try:
+            normalized_str = CommandSetService._normalize_trigger_config(raw_trigger_config)
+        except Exception as exc:
+            raise CommandSetValidationError(f"{label}: 触发器配置无效: {exc}") from exc
+        CommandSetService._validate_trigger(trigger_type, normalized_str, label)
+        return normalized_str
+
+    @staticmethod
     def _validate_trigger(trigger_type: str, trigger_config: str, label: str) -> None:
         if trigger_type == "manual":
             return
@@ -263,8 +316,12 @@ class CommandSetService:
             if not messages_norm:
                 raise CommandSetValidationError(f"{label}: 至少需配置一条非空消息")
 
-            trigger_cfg_str = CommandSetService._normalize_trigger_config(t_item.trigger_config)
-            CommandSetService._validate_trigger(t_item.trigger_type, trigger_cfg_str, label)
+            trigger_cfg_str = CommandSetService._validate_and_normalize_task_trigger(
+                t_item.trigger_type,
+                t_item.trigger_config,
+                label,
+                omitted="trigger_config" not in t_item.model_fields_set,
+            )
 
             effective_normalize_dot = (
                 t_item.normalize_dot_prefix
@@ -656,6 +713,44 @@ class CommandSetService:
         return result, affected_tasks, affected_playbooks
 
     @staticmethod
+    def _export_task_trigger_config(
+        trigger_type: str,
+        raw_trigger_config: Optional[str],
+    ) -> dict[str, Any]:
+        """CR-02：导出普通任务触发器配置；interval 存量空 {} 按运行语义导出 {"seconds": 3600}，
+        合法时分秒组合归一化为 {"seconds": N}，损坏 JSON/非法配置不洗白为合法值。"""
+        if trigger_type != "interval":
+            try:
+                parsed = json.loads(raw_trigger_config or "{}")
+                return parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                return {}
+
+        if raw_trigger_config is None or (
+            isinstance(raw_trigger_config, str) and not raw_trigger_config.strip()
+        ):
+            return {"seconds": DEFAULT_INTERVAL_SECONDS}
+
+        try:
+            parsed = json.loads(raw_trigger_config)
+        except (TypeError, ValueError):
+            # 损坏 JSON 绝不洗白为合法 3600
+            return {}
+
+        if not isinstance(parsed, dict):
+            return {}
+
+        if len(parsed) == 0:
+            # 存量老库 {} 按运行期 3600s 语义导出，保证回导不中断
+            return {"seconds": DEFAULT_INTERVAL_SECONDS}
+
+        try:
+            return normalize_manual_interval_config(parsed)
+        except ValueError:
+            # 非法/超界/未知键等配置原样导出，不伪装为有效默认配置
+            return parsed
+
+    @staticmethod
     def _legacy_task_fingerprint(task: Task) -> str:
         """为历史无 code 任务生成同源校验指纹，防止异源环境同数字 ID 误覆盖。"""
         created_part = (
@@ -725,10 +820,9 @@ class CommandSetService:
         exported_tasks: list[dict[str, Any]] = []
         for t in tasks:
             out = TaskService.build_task_out(t)
-            try:
-                trig_cfg = json.loads(out.trigger_config or "{}")
-            except (TypeError, ValueError):
-                trig_cfg = {}
+            trig_cfg = CommandSetService._export_task_trigger_config(
+                out.trigger_type, out.trigger_config
+            )
 
             is_legacy_no_code = not (out.code and out.code.strip())
             export_code = (

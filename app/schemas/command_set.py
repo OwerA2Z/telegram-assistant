@@ -26,7 +26,7 @@ class CommandSetTaskItem(BaseModel):
     account_id: Optional[int] = None
     account_selector: Optional[AccountSelectorSchema] = None
     trigger_type: Literal["interval", "cron", "date"] = "interval"
-    trigger_config: dict[str, Any] | str = Field(default_factory=dict)
+    trigger_config: Optional[dict[str, Any] | str] = None
     daily_window_start: Optional[str] = None
     daily_window_end: Optional[str] = None
     stagger_min_seconds: float = Field(default=0.0, ge=0)

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class AccountSelectorSchema(BaseModel):
@@ -41,7 +41,7 @@ class TaskCreate(BaseModel):
     code: Optional[str] = Field(default=None, max_length=100)
     name: str
     trigger_type: str = Field(default="interval", pattern="^(interval|cron|date)$")
-    trigger_config: str = Field(default="{}")
+    trigger_config: Optional[str] = Field(default=None)
     message_content: str = Field(default="")
     messages: list[TaskMessageItem] = Field(default_factory=list)
     account_id: Optional[int] = None
@@ -69,6 +69,17 @@ class TaskCreate(BaseModel):
     @classmethod
     def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
         return _validate_hhmm(v)
+
+    @model_validator(mode="after")
+    def preserve_explicit_null_trigger_config(self) -> "TaskCreate":
+        # 区分“省略 trigger_config”（兼容默认 3600s）与“显式传 trigger_config: null”（交由 Service 严格拒绝）
+        if (
+            self.trigger_type == "interval"
+            and "trigger_config" in self.model_fields_set
+            and self.trigger_config is None
+        ):
+            self.trigger_config = ""
+        return self
 
 
 class TaskUpdate(BaseModel):
@@ -104,6 +115,17 @@ class TaskUpdate(BaseModel):
     @classmethod
     def check_hhmm(cls, v: Optional[str]) -> Optional[str]:
         return _validate_hhmm(v)
+
+    @model_validator(mode="after")
+    def preserve_explicit_null_trigger_config(self) -> "TaskCreate":
+        # 区分“省略 trigger_config”（兼容默认 3600s）与“显式传 trigger_config: null”（交由 Service 严格拒绝）
+        if (
+            self.trigger_type == "interval"
+            and "trigger_config" in self.model_fields_set
+            and self.trigger_config is None
+        ):
+            self.trigger_config = ""
+        return self
 
 
 class TaskOut(BaseModel):

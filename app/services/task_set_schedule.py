@@ -15,6 +15,11 @@ from app.models.task import TriggerType
 from app.services.template_renderer import get_app_timezone, is_within_daily_window
 
 ALLOWED_CRON_KEYS = frozenset({"year", "month", "day", "day_of_week", "hour", "minute", "second"})
+ALLOWED_MANUAL_INTERVAL_KEYS = frozenset({"hours", "minutes", "seconds"})
+ALLOWED_SCHEDULER_INTERVAL_KEYS = frozenset({"hours", "minutes", "seconds", "start_date"})
+MIN_INTERVAL_SECONDS = 1
+MAX_INTERVAL_SECONDS = 86400 * 30  # 2592000 秒（30 天 / 720 小时）
+DEFAULT_INTERVAL_SECONDS = 3600
 SIMPLE_CRON_WILDCARD_KEYS = ("year", "month", "day", "day_of_week")
 HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 INT_STR_PATTERN = re.compile(r"^\d+$")
@@ -350,22 +355,100 @@ def compute_next_windowed_fire_time(
     return None, True
 
 
+def normalize_manual_interval_config(config: dict[str, Any]) -> dict[str, int]:
+    """校验并归一化普通定时任务（及命令集任务）的固定间隔配置为 {"seconds": <正整数>}。"""
+    if not isinstance(config, dict):
+        raise ValueError("固定间隔配置必须为 JSON 对象")
+
+    unknown_keys = set(config.keys()) - ALLOWED_MANUAL_INTERVAL_KEYS
+    if unknown_keys:
+        raise ValueError(f"固定间隔配置包含不支持的字段：{', '.join(sorted(unknown_keys))}")
+
+    if all(config.get(k) is None for k in ("hours", "minutes", "seconds")):
+        raise ValueError("固定间隔周期不能为空，请至少配置小时、分钟或秒")
+
+    parts: dict[str, int] = {}
+    for key in ("hours", "minutes", "seconds"):
+        val = config.get(key)
+        if val is None:
+            parts[key] = 0
+            continue
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"固定间隔的 {key} 必须为非负整数")
+        if val < 0:
+            raise ValueError(f"固定间隔的 {key} 不能为负数")
+        parts[key] = val
+
+    total_seconds = parts["hours"] * 3600 + parts["minutes"] * 60 + parts["seconds"]
+    if total_seconds < MIN_INTERVAL_SECONDS:
+        raise ValueError("固定间隔总周期必须大于 0 秒")
+    if total_seconds > MAX_INTERVAL_SECONDS:
+        raise ValueError(f"固定间隔总周期不能超过 30 天（{MAX_INTERVAL_SECONDS} 秒）")
+
+    return {"seconds": total_seconds}
+
+
 def build_apscheduler_trigger(
     trigger_type: str,
     trigger_config: dict[str, Any],
     *,
     allow_interval_start_date: bool = False,
+    max_interval_seconds: Optional[int | float] = None,
     tz=None,
 ):
     tz = tz or get_app_timezone()
     if trigger_type == TriggerType.INTERVAL:
-        seconds = trigger_config.get("seconds", 3600)
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds <= 0:
-            raise ValueError(f"Invalid interval seconds: {seconds}")
-        if allow_interval_start_date and trigger_config.get("start_date"):
-            start_dt = parse_iso_datetime(trigger_config["start_date"], tz=tz)
-            return IntervalTrigger(seconds=seconds, start_date=start_dt, timezone=tz)
-        return IntervalTrigger(seconds=seconds, timezone=tz)
+        if not isinstance(trigger_config, dict):
+            raise ValueError("Invalid interval trigger config: must be an object")
+
+        unknown_keys = set(trigger_config.keys()) - ALLOWED_SCHEDULER_INTERVAL_KEYS
+        if unknown_keys:
+            raise ValueError(
+                f"Invalid interval trigger keys: {', '.join(sorted(unknown_keys))}"
+            )
+
+        interval_keys_present = any(
+            k in trigger_config for k in ("hours", "minutes", "seconds")
+        )
+        if not interval_keys_present:
+            # 存量老库空 {} 或仅含 start_date 的旧夹具保持运行期 3600s 兼容兜底
+            total_seconds: int | float = DEFAULT_INTERVAL_SECONDS
+        else:
+            if all(trigger_config.get(k) is None for k in ("hours", "minutes", "seconds")):
+                raise ValueError(
+                    "Invalid interval config: hours/minutes/seconds cannot all be null"
+                )
+            unit_multipliers = (("hours", 3600), ("minutes", 60), ("seconds", 1))
+            total_seconds = 0
+            for key, multiplier in unit_multipliers:
+                val = trigger_config.get(key)
+                if val is None:
+                    continue
+                if (
+                    isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or not math.isfinite(val)
+                    or val < 0
+                ):
+                    raise ValueError(f"Invalid interval {key}: {val}")
+                total_seconds += val * multiplier
+
+            if not math.isfinite(total_seconds) or total_seconds <= 0:
+                raise ValueError(f"Invalid interval seconds: {total_seconds}")
+            if max_interval_seconds is not None and total_seconds > max_interval_seconds:
+                raise ValueError(
+                    f"Invalid interval seconds (must be <= {max_interval_seconds}): {total_seconds}"
+                )
+            if isinstance(total_seconds, float) and total_seconds.is_integer():
+                total_seconds = int(total_seconds)
+
+        try:
+            if allow_interval_start_date and trigger_config.get("start_date"):
+                start_dt = parse_iso_datetime(trigger_config["start_date"], tz=tz)
+                return IntervalTrigger(seconds=total_seconds, start_date=start_dt, timezone=tz)
+            return IntervalTrigger(seconds=total_seconds, timezone=tz)
+        except OverflowError as exc:
+            raise ValueError(f"Invalid interval seconds (overflow): {total_seconds}") from exc
 
     if trigger_type == TriggerType.CRON:
         return CronTrigger(
