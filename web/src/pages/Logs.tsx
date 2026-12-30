@@ -12,7 +12,7 @@ import {
   Typography,
   message,
 } from "antd";
-import { DeleteOutlined } from "@ant-design/icons";
+import { DeleteOutlined, RobotOutlined } from "@ant-design/icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import dayjs from "dayjs";
 import {
@@ -24,6 +24,10 @@ import {
 } from "../api/logs";
 import { fetchTasks, type Task } from "../api/tasks";
 import { fetchAccounts, type Account } from "../api/accounts";
+import {
+  type AiDrawerScopeMode,
+  LogAiDiagnosisDrawer,
+} from "../components/LogAiDiagnosisDrawer";
 import { LOG_STATUS_LABELS, getDisplayMeta } from "../utils/displayLabels";
 
 export function Logs() {
@@ -35,12 +39,15 @@ export function Logs() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [aiScopeMode, setAiScopeMode] = useState<AiDrawerScopeMode>("filter");
+  const [aiTargetLogId, setAiTargetLogId] = useState<number | null>(null);
 
   const { data, isLoading } = useQuery({
     queryKey: ["logs", status, taskId, accountId, playbookRunId, page, pageSize],
     queryFn: () =>
       fetchLogs((page - 1) * pageSize, pageSize, taskId, status, accountId, playbookRunId),
-    refetchInterval: 5000,
+    refetchInterval: aiDrawerOpen ? false : 5000,
   });
 
   const { data: tasksData } = useQuery({
@@ -202,17 +209,32 @@ export function Logs() {
     {
       title: "操作",
       key: "actions",
-      width: 80,
+      width: 130,
       fixed: "right" as const,
       render: (_: unknown, record: MessageLog) => (
-        <Popconfirm
-          title="确认删除这条发送日志？"
-          onConfirm={() => deleteMut.mutate(record.id)}
-        >
-          <Button size="small" danger type="link" loading={deleteMut.isPending}>
-            删除
-          </Button>
-        </Popconfirm>
+        <Space size={0}>
+          {record.status === "failed" && (
+            <Button
+              size="small"
+              type="link"
+              onClick={() => {
+                setAiTargetLogId(record.id);
+                setAiScopeMode("single");
+                setAiDrawerOpen(true);
+              }}
+            >
+              诊断
+            </Button>
+          )}
+          <Popconfirm
+            title="确认删除这条发送日志？"
+            onConfirm={() => deleteMut.mutate(record.id)}
+          >
+            <Button size="small" danger type="link" loading={deleteMut.isPending}>
+              删除
+            </Button>
+          </Popconfirm>
+        </Space>
       ),
     },
   ];
@@ -275,6 +297,16 @@ export function Logs() {
             setSelectedRowKeys([]);
           }}
         />
+        <Button
+          icon={<RobotOutlined />}
+          onClick={() => {
+            setAiTargetLogId(null);
+            setAiScopeMode(selectedIds.length > 0 ? "selected" : "filter");
+            setAiDrawerOpen(true);
+          }}
+        >
+          AI 失败诊断{selectedIds.length > 0 ? ` (已选 ${selectedIds.length} 条)` : ""}
+        </Button>
         <Popconfirm
           title={`确认删除选中的 ${selectedIds.length} 条发送日志？`}
           disabled={selectedIds.length === 0}
@@ -325,7 +357,27 @@ export function Logs() {
             setSelectedRowKeys([]);
           },
         }}
-        scroll={{ x: 1620 }}
+        scroll={{ x: 1670 }}
+      />
+      <LogAiDiagnosisDrawer
+        open={aiDrawerOpen}
+        onClose={() => {
+          setAiDrawerOpen(false);
+          setAiTargetLogId(null);
+        }}
+        scopeMode={aiScopeMode}
+        onScopeModeChange={(nextMode) => {
+          setAiTargetLogId(null);
+          setAiScopeMode(nextMode);
+        }}
+        targetLogId={aiTargetLogId}
+        selectedLogIds={selectedIds}
+        filters={{
+          status,
+          taskId,
+          accountId,
+          playbookRunId,
+        }}
       />
     </div>
   );

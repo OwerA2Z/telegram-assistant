@@ -30,6 +30,10 @@ _BLANK_FALLBACK_FIELDS = (
     "LOG_RETENTION_DAYS",
     "SYSTEM_UPDATE_ENABLED",
     "SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS",
+    "DIFY_ENABLED",
+    "DIFY_TIMEOUT_SECONDS",
+    "DIFY_MAX_LOGS",
+    "DIFY_MAX_CHARS",
     # non-secret critical string fields
     "APP_NAME",
     "APP_TIMEZONE",
@@ -44,6 +48,7 @@ _BLANK_FALLBACK_FIELDS = (
     "SYSTEM_UPDATE_SOCKET_PATH",
     "SYSTEM_UPDATE_CHANNEL",
     "SYSTEM_UPDATE_BRANCH",
+    "DIFY_BASE_URL",
 )
 
 
@@ -120,6 +125,14 @@ class Settings(BaseSettings):
     SYSTEM_UPDATE_BRANCH: str = "main"
     SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS: int = 60
 
+    # ── AI Log Diagnosis (Dify Workflow Sidecar) ──
+    DIFY_ENABLED: bool = False
+    DIFY_BASE_URL: str = ""
+    DIFY_API_KEY: str = ""
+    DIFY_TIMEOUT_SECONDS: int = 45
+    DIFY_MAX_LOGS: int = 30
+    DIFY_MAX_CHARS: int = 24000
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
     @field_validator(*_BLANK_FALLBACK_FIELDS, mode="before")
@@ -144,6 +157,27 @@ class Settings(BaseSettings):
     def validate_drain_timeout(cls, v: int) -> int:
         if v < 5 or v > 600:
             raise ValueError("SYSTEM_UPDATE_DRAIN_TIMEOUT_SECONDS 必须在 5 ~ 600 之间")
+        return v
+
+    @field_validator("DIFY_TIMEOUT_SECONDS")
+    @classmethod
+    def validate_dify_timeout(cls, v: int) -> int:
+        if v < 5 or v > 120:
+            raise ValueError("DIFY_TIMEOUT_SECONDS 必须在 5 ~ 120 之间")
+        return v
+
+    @field_validator("DIFY_MAX_LOGS")
+    @classmethod
+    def validate_dify_max_logs(cls, v: int) -> int:
+        if v < 1 or v > 100:
+            raise ValueError("DIFY_MAX_LOGS 必须在 1 ~ 100 之间")
+        return v
+
+    @field_validator("DIFY_MAX_CHARS")
+    @classmethod
+    def validate_dify_max_chars(cls, v: int) -> int:
+        if v < 4000 or v > 60000:
+            raise ValueError("DIFY_MAX_CHARS 必须在 4000 ~ 60000 之间")
         return v
 
     @property

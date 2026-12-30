@@ -13,6 +13,7 @@ from sqlalchemy import select, text
 
 from app.api.accounts import router as accounts_router
 from app.api.admin_users import router as admin_users_router
+from app.api.ai import router as ai_router
 from app.api.auth import router as auth_router
 from app.api.command_sets import router as command_sets_router
 from app.api.groups import router as groups_router
@@ -330,6 +331,7 @@ app.include_router(output_templates_router)
 app.include_router(playbooks_router)
 app.include_router(command_sets_router)
 app.include_router(logs_router)
+app.include_router(ai_router)
 app.include_router(transcript_captures_router)
 app.include_router(system_settings_router)
 app.include_router(system_updates_router)
