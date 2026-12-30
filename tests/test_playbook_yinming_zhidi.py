@@ -1695,12 +1695,13 @@ async def test_template_quota_full_bundle_import_export_and_static_scan():
             assert apply_res.playbooks_created == expected_pb_count
             await db.commit()
 
-            # 3. 重复导入幂等更新
+            # 3. 重复导入幂等更新（默认 preserve 模式跳过已有普通任务，剧本保留配置升级逻辑）
             reimport_res = await CommandSetService.import_bundle(
                 db, owner_user_id=1, bundle=bundle, dry_run=False
             )
             assert reimport_res.tasks_created == 0
-            assert reimport_res.tasks_updated == 5
+            assert reimport_res.tasks_updated == 0
+            assert reimport_res.tasks_skipped == 5
             assert reimport_res.playbooks_created == 0
             assert reimport_res.playbooks_updated == expected_pb_count
             await db.commit()

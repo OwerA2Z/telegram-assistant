@@ -1281,7 +1281,9 @@ async def test_cr06_blank_cron_field_rejected_and_active_job_stays_consistent(mo
             }
         )
         async with sf() as db:
-            imp_res = await CommandSetService.import_bundle(db, user.id, good_import_bundle, dry_run=False)
+            imp_res = await CommandSetService.import_bundle(
+                db, user.id, good_import_bundle, dry_run=False, conflict_mode="overwrite"
+            )
             assert imp_res.playbooks_updated == 1
 
         job_after_import = scheduler_module.scheduler.get_job(f"playbook_{pb_id}")

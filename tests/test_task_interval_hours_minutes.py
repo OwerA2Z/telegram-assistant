@@ -554,7 +554,9 @@ async def test_command_set_import_export_interval_hours_minutes(monkeypatch):
             "interval_omitted": {"seconds": 3600},
         }
 
-        reimp_resp = await client.post("/api/command-sets/import?dry_run=false", json=exported)
+        reimp_resp = await client.post(
+            "/api/command-sets/import?dry_run=false&conflict_mode=overwrite", json=exported
+        )
         assert reimp_resp.status_code == 200
         assert reimp_resp.json()["success"] is True
         assert reimp_resp.json()["data"]["tasks_created"] == 0
@@ -623,28 +625,31 @@ async def test_command_set_export_and_reimport_legacy_db_rows(monkeypatch):
         assert exported_map["legacy_hm_cfg"] == {"seconds": 5400}
         assert exported_map["legacy_corrupt_cfg"] == {}
 
-        # 包含损坏 JSON 的完整包回导仍应被拒绝（不把损坏 JSON 当有效）
+        # 包含损坏 JSON 的完整包覆盖回导仍应被拒绝（不把损坏 JSON 当有效）
         for dry_flag in ("true", "false"):
             corrupt_reimp = await client.post(
-                f"/api/command-sets/import?dry_run={dry_flag}", json=exported
+                f"/api/command-sets/import?dry_run={dry_flag}&conflict_mode=overwrite",
+                json=exported,
             )
             assert corrupt_reimp.status_code == 200
             assert corrupt_reimp.json()["success"] is False
 
-        # 仅含合法存量行（{} 与时分组合）的导出包：预检与正式回导均成功并归一化落库
+        # 仅含合法存量行（{} 与时分组合）的导出包：覆盖预检与正式回导均成功并归一化落库
         valid_legacy_bundle = {
             **exported,
             "tasks": [t for t in exported["tasks"] if t["code"] != "legacy_corrupt_cfg"],
         }
         dry_ok = await client.post(
-            "/api/command-sets/import?dry_run=true", json=valid_legacy_bundle
+            "/api/command-sets/import?dry_run=true&conflict_mode=overwrite",
+            json=valid_legacy_bundle,
         )
         assert dry_ok.status_code == 200
         assert dry_ok.json()["success"] is True
         assert dry_ok.json()["data"]["tasks_updated"] == 2
 
         real_ok = await client.post(
-            "/api/command-sets/import?dry_run=false", json=valid_legacy_bundle
+            "/api/command-sets/import?dry_run=false&conflict_mode=overwrite",
+            json=valid_legacy_bundle,
         )
         assert real_ok.status_code == 200
         assert real_ok.json()["success"] is True

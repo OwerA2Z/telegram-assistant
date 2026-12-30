@@ -558,11 +558,12 @@ async def test_ac07_pagination_100_101_110_managed_readonly_and_command_set_isol
             exported = await CommandSetService.export_bundle(db, 1, pack_name="roundtrip")
             assert len(exported["tasks"]) == 5  # 仅 5 条普通手动任务，105 条受管任务全部排除
 
-            # 往返导入不产生新普通任务
+            # 往返导入不产生新普通任务（默认 preserve 模式跳过已有普通任务）
             bundle = CommandSetBundleV1.model_validate(exported)
             imp_res = await CommandSetService.import_bundle(db, 1, bundle, dry_run=False)
             assert imp_res.tasks_created == 0
-            assert imp_res.tasks_updated == 5
+            assert imp_res.tasks_updated == 0
+            assert imp_res.tasks_skipped == 5
 
             # 伪造 legacy_task_id 指向受管任务：dry_run=True 与 dry_run=False 均一致拒绝
             managed_obj = await db.get(Task, managed_task_id)

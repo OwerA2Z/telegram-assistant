@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import get_current_admin_user
 from app.db.session import get_db
 from app.models.admin_user import AdminUser
-from app.schemas.command_set import CommandSetBundleV1
+from app.schemas.command_set import CommandSetBundleV1, CommandSetConflictMode
 from app.services.command_set_service import (
     CommandSetSchedulerSyncError,
     CommandSetService,
@@ -19,17 +19,22 @@ router = APIRouter(prefix="/api/command-sets", tags=["CommandSets"])
 async def import_command_set(
     body: CommandSetBundleV1,
     dry_run: bool = Query(default=False),
+    conflict_mode: CommandSetConflictMode = Query(default="preserve"),
     current_user: AdminUser = Depends(get_current_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     """
     CR-05 统一契约：
-    - dry_run 固定在 Query 参数 (?dry_run=true/false)；
+    - dry_run 与 conflict_mode 固定在 Query 参数 (?dry_run=true/false&conflict_mode=preserve|skip|overwrite)；
     - Request Body 直接接收原始 CommandSetBundleV1 JSON（根键 schema_version）。
     """
     try:
         result = await CommandSetService.import_bundle(
-            db, current_user.id, body, dry_run=dry_run
+            db,
+            current_user.id,
+            body,
+            dry_run=dry_run,
+            conflict_mode=conflict_mode,
         )
     except CommandSetSchedulerSyncError as exc:
         return error_response(

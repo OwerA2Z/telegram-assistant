@@ -169,20 +169,27 @@ class CommandSetBundleV1(BaseModel):
     playbooks: list[CommandSetPlaybookItem] = Field(default_factory=list)
 
 
+CommandSetConflictMode = Literal["preserve", "skip", "overwrite"]
+
+
 class CommandSetDiffItem(BaseModel):
     resource_type: Literal["task", "playbook"]
     code: str
     name: str
-    action: Literal["create", "update"]
+    action: Literal["create", "update", "skip"]
     id: Optional[int] = None
+    preserved_fields: list[str] = Field(default_factory=list)
 
 
 class CommandSetImportResult(BaseModel):
     dry_run: bool
+    conflict_mode: CommandSetConflictMode = "preserve"
     pack_name: str
     tasks_created: int = 0
     tasks_updated: int = 0
+    tasks_skipped: int = 0
     playbooks_created: int = 0
     playbooks_updated: int = 0
+    playbooks_skipped: int = 0
     items: list[CommandSetDiffItem] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

@@ -14,6 +14,7 @@ from app.models.playbook_output_template import PlaybookOutputTemplate
 from app.models.task import Task, TaskStatus
 from app.schemas.command_set import (
     CommandSetBundleV1,
+    CommandSetConflictMode,
     CommandSetDiffItem,
     CommandSetImportResult,
 )
@@ -31,6 +32,22 @@ from app.services.task_set_schedule import (
 )
 from app.services.template_renderer import parse_json_dict, parse_json_list
 from app.workers.scheduler import build_trigger
+
+
+VALID_CONFLICT_MODES: tuple[str, ...] = ("preserve", "skip", "overwrite")
+PRESERVED_TASK_FIELDS: tuple[str, ...] = ("all_task_config",)
+PRESERVED_PLAYBOOK_SKIP_FIELDS: tuple[str, ...] = ("all_playbook_config",)
+PRESERVED_PLAYBOOK_MERGE_FIELDS: tuple[str, ...] = (
+    "name",
+    "schedule",
+    "roles",
+    "group_bot",
+    "is_active",
+    "quota",
+    "vars",
+    "lock_policy",
+    "output_template_mounts",
+)
 
 
 class CommandSetValidationError(ValueError):
@@ -216,7 +233,12 @@ class CommandSetService:
         bundle: CommandSetBundleV1,
         *,
         dry_run: bool = False,
+        conflict_mode: CommandSetConflictMode = "preserve",
     ) -> CommandSetImportResult:
+        if conflict_mode not in VALID_CONFLICT_MODES:
+            raise CommandSetValidationError(
+                f"不支持的冲突处理模式 conflict_mode='{conflict_mode}'，仅支持 preserve / skip / overwrite"
+            )
         # CR-04：正式导入（dry_run=False）与模板删除共享同 owner 串行保护直至 commit，
         # dry_run=True 纯只读不加写锁。
         guard_cm = (
@@ -227,7 +249,11 @@ class CommandSetService:
         async with guard_cm:
             result, affected_tasks, affected_playbooks = (
                 await CommandSetService._import_bundle_core(
-                    db, owner_user_id, bundle, dry_run=dry_run
+                    db,
+                    owner_user_id,
+                    bundle,
+                    dry_run=dry_run,
+                    conflict_mode=conflict_mode,
                 )
             )
 
@@ -263,15 +289,29 @@ class CommandSetService:
         bundle: CommandSetBundleV1,
         *,
         dry_run: bool = False,
+        conflict_mode: CommandSetConflictMode = "preserve",
     ) -> tuple[CommandSetImportResult, list[Task], list[Playbook]]:
+        if conflict_mode not in VALID_CONFLICT_MODES:
+            raise CommandSetValidationError(
+                f"不支持的冲突处理模式 conflict_mode='{conflict_mode}'，仅支持 preserve / skip / overwrite"
+            )
+
         defaults = bundle.defaults
         seen_task_codes: set[str] = set()
         seen_playbook_codes: set[str] = set()
         diff_items: list[CommandSetDiffItem] = []
         warnings: list[str] = []
 
-        prepared_tasks: list[tuple[Optional[Task], dict[str, Any]]] = []
-        prepared_playbooks: list[tuple[Optional[Playbook], dict[str, Any]]] = []
+        prepared_tasks: list[tuple[Optional[Task], dict[str, Any], CommandSetDiffItem]] = []
+        prepared_playbooks: list[
+            tuple[Optional[Playbook], dict[str, Any], CommandSetDiffItem, bool]
+        ] = []
+        tasks_created = 0
+        tasks_updated = 0
+        tasks_skipped = 0
+        playbooks_created = 0
+        playbooks_updated = 0
+        playbooks_skipped = 0
 
         # 预加载当前 owner 模板 code -> 对象映射（位于锁内，防并发删模板 TOCTOU）
         tpl_res = await db.execute(
@@ -291,53 +331,10 @@ class CommandSetService:
             seen_task_codes.add(code)
 
             label = f"任务[{code}]"
-            group = await CommandSetService._resolve_group(
-                db,
-                owner_user_id,
-                t_item.group_id,
-                t_item.group_name,
-                defaults.group_id,
-                defaults.group_name,
-                label,
-            )
-
-            if t_item.account_selector is None and t_item.account_id is None:
-                raise CommandSetValidationError(f"{label}: 必须指定 account_selector 或 account_id")
-            if t_item.account_id is not None:
-                await CommandSetService._validate_owned_accounts(
-                    db, owner_user_id, [t_item.account_id], label
-                )
-            if t_item.account_selector is not None and t_item.account_selector.mode == "explicit":
-                await CommandSetService._validate_owned_accounts(
-                    db, owner_user_id, t_item.account_selector.account_ids, label
-                )
-
-            messages_norm = TaskService.normalize_messages(t_item.messages, t_item.message_content)
-            if not messages_norm:
-                raise CommandSetValidationError(f"{label}: 至少需配置一条非空消息")
-
-            trigger_cfg_str = CommandSetService._validate_and_normalize_task_trigger(
-                t_item.trigger_type,
-                t_item.trigger_config,
-                label,
-                omitted="trigger_config" not in t_item.model_fields_set,
-            )
-
-            effective_normalize_dot = (
-                t_item.normalize_dot_prefix
-                if t_item.normalize_dot_prefix is not None
-                else (
-                    defaults.normalize_dot_prefix
-                    if defaults.normalize_dot_prefix is not None
-                    else False
-                )
-            )
-            effective_bot = (
-                t_item.bot_identifier if t_item.bot_identifier is not None else defaults.bot_identifier
-            )
 
             # CR-C06：严格按 (owner_user_id, code) 匹配；普通 code 绝不凭数字 id 覆盖历史无 code 任务；
-            # 仅当显式携带同源 legacy_task_id + 匹配的 legacy_source_fingerprint 且 code 为 legacy_task_{id} 前缀时才允许回绑旧任务
+            # 仅当显式携带同源 legacy_task_id + 匹配的 legacy_source_fingerprint 且 code 为 legacy_task_{id} 前缀时才允许回绑旧任务。
+            # 所有 conflict_mode 均强制先执行上述安全校验。
             existing = await TaskService.get_by_code(db, owner_user_id, code)
             if existing is None and t_item.legacy_task_id is not None:
                 expected_prefix = f"legacy_task_{t_item.legacy_task_id}"
@@ -370,6 +367,66 @@ class CommandSetService:
                         f"{label}: 历史任务 id={candidate.id} 同源指纹不匹配（可能来自其他环境），拒绝静默覆盖"
                     )
                 existing = candidate
+
+            # preserve / skip 模式下命中已有普通任务直接跳过，保留全部运行配置且不因模板默认群/账号缺失误报错
+            if existing is not None and conflict_mode in ("preserve", "skip"):
+                tasks_skipped += 1
+                diff_items.append(
+                    CommandSetDiffItem(
+                        resource_type="task",
+                        code=code,
+                        name=existing.name,
+                        action="skip",
+                        id=existing.id,
+                        preserved_fields=list(PRESERVED_TASK_FIELDS),
+                    )
+                )
+                continue
+
+            group = await CommandSetService._resolve_group(
+                db,
+                owner_user_id,
+                t_item.group_id,
+                t_item.group_name,
+                defaults.group_id,
+                defaults.group_name,
+                label,
+            )
+
+            if t_item.account_selector is None and t_item.account_id is None:
+                raise CommandSetValidationError(f"{label}: 必须指定 account_selector 或 account_id")
+            if t_item.account_id is not None:
+                await CommandSetService._validate_owned_accounts(
+                    db, owner_user_id, [t_item.account_id], label
+                )
+            if t_item.account_selector is not None and t_item.account_selector.mode == "explicit":
+                await CommandSetService._validate_owned_accounts(
+                    db, owner_user_id, t_item.account_selector.account_ids, label
+                )
+
+            messages_norm = TaskService.normalize_messages(t_item.messages, t_item.message_content)
+            if not messages_norm:
+                raise CommandSetValidationError(f"{label}: 至少需配置一条非空消息")
+
+            trigger_cfg_str = CommandSetService._validate_and_normalize_task_trigger(
+                t_item.trigger_type,
+                t_item.trigger_config,
+                label,
+                omitted="trigger_config" not in getattr(t_item, "model_fields_set", set()),
+            )
+
+            effective_normalize_dot = (
+                t_item.normalize_dot_prefix
+                if t_item.normalize_dot_prefix is not None
+                else (
+                    defaults.normalize_dot_prefix
+                    if defaults.normalize_dot_prefix is not None
+                    else False
+                )
+            )
+            effective_bot = (
+                t_item.bot_identifier if t_item.bot_identifier is not None else defaults.bot_identifier
+            )
 
             # CR-C06：暂停状态保真，防止已暂停任务回导复活为运行态
             if t_item.status == TaskStatus.PAUSED or not t_item.is_active:
@@ -411,16 +468,20 @@ class CommandSetService:
                 "is_active": effective_is_active,
                 "messages": messages_norm,
             }
-            prepared_tasks.append((existing, payload))
-            diff_items.append(
-                CommandSetDiffItem(
-                    resource_type="task",
-                    code=code,
-                    name=t_item.name,
-                    action="update" if existing else "create",
-                    id=existing.id if existing else None,
-                )
+            diff_item = CommandSetDiffItem(
+                resource_type="task",
+                code=code,
+                name=t_item.name,
+                action="update" if existing else "create",
+                id=existing.id if existing else None,
+                preserved_fields=[],
             )
+            if existing is not None:
+                tasks_updated += 1
+            else:
+                tasks_created += 1
+            prepared_tasks.append((existing, payload, diff_item))
+            diff_items.append(diff_item)
 
         for pb_item in bundle.playbooks:
             code = pb_item.code.strip()
@@ -431,6 +492,176 @@ class CommandSetService:
             seen_playbook_codes.add(code)
 
             label = f"剧本[{code}]"
+            existing = await PlaybookService.get_by_code(db, owner_user_id, code)
+
+            # skip 模式命中已有剧本直接跳过
+            if existing is not None and conflict_mode == "skip":
+                playbooks_skipped += 1
+                diff_items.append(
+                    CommandSetDiffItem(
+                        resource_type="playbook",
+                        code=code,
+                        name=existing.name,
+                        action="skip",
+                        id=existing.id,
+                        preserved_fields=list(PRESERVED_PLAYBOOK_SKIP_FIELDS),
+                    )
+                )
+                continue
+
+            # preserve 模式命中已有剧本：保留本地全部运行配置与名称，按名合并 roles、按键合并 vars，仅升级模板步骤与描述
+            if existing is not None and conflict_mode == "preserve":
+                existing_roles = parse_json_dict(existing.roles_json)
+                existing_vars = parse_json_dict(existing.vars_json)
+                incoming_roles = {k: v.model_dump() for k, v in pb_item.roles.items()}
+                incoming_vars = dict(pb_item.vars)
+
+                merged_roles: dict[str, Any] = dict(existing_roles)
+                added_role_names: list[str] = []
+                for role_name, role_cfg in incoming_roles.items():
+                    if role_name not in merged_roles:
+                        merged_roles[role_name] = role_cfg
+                        added_role_names.append(role_name)
+
+                merged_vars: dict[str, Any] = dict(incoming_vars)
+                merged_vars.update(existing_vars)
+
+                new_steps = [s.model_dump() for s in pb_item.steps]
+                new_cleanup = [s.model_dump() for s in pb_item.on_failure_steps]
+
+                existing_trigger_config = existing.trigger_config or "{}"
+                existing_sched_count = int(getattr(existing, "schedule_run_count", None) or 1)
+                existing_sched_interval = int(
+                    getattr(existing, "schedule_run_interval_seconds", None) or 60
+                )
+                existing_sched_continue = bool(
+                    getattr(existing, "schedule_continue_on_error", False)
+                )
+                existing_quota_period = getattr(existing, "quota_period", None) or "none"
+                existing_quota_max_runs = (
+                    None
+                    if existing_quota_period == "none"
+                    else getattr(existing, "quota_max_runs", None)
+                )
+                existing_quota_reset_time = getattr(existing, "quota_reset_time", None) or "00:00"
+                existing_quota_week_start_day = int(
+                    getattr(existing, "quota_week_start_day", None) or 1
+                )
+
+                try:
+                    PlaybookService.validate_playbook_config(
+                        code=code,
+                        trigger_type=existing.trigger_type,
+                        trigger_config=existing_trigger_config,
+                        roles=merged_roles,
+                        steps=new_steps,
+                        on_failure_steps=new_cleanup,
+                        vars=merged_vars,
+                        exclusive_lock=bool(existing.exclusive_lock),
+                        schedule_run_count=existing_sched_count,
+                        schedule_run_interval_seconds=existing_sched_interval,
+                        schedule_continue_on_error=existing_sched_continue,
+                        quota_period=existing_quota_period,
+                        quota_max_runs=existing_quota_max_runs,
+                        quota_reset_time=existing_quota_reset_time,
+                        quota_week_start_day=existing_quota_week_start_day,
+                    )
+                except ValueError as exc:
+                    raise CommandSetValidationError(f"{label}: {exc}") from exc
+
+                # 统一校验保留的本地 output_template_mounts 与新版 steps 展开后的兼容性（dry_run 与 apply 100% 对齐）
+                existing_mounts = parse_playbook_mounts(
+                    getattr(existing, "output_template_mounts_json", "[]")
+                )
+                try:
+                    _, mounted_entries = (
+                        await PlaybookOutputTemplateService.validate_and_resolve_mounts(
+                            db, owner_user_id, existing_mounts
+                        )
+                    )
+                except ValueError as exc:
+                    raise CommandSetValidationError(
+                        f"{label}（校验本地共用输出模板挂载）: {exc}"
+                    ) from exc
+
+                if mounted_entries:
+                    from app.services.playbook_output_template_service import (
+                        expand_playbook_with_output_templates,
+                    )
+
+                    expanded = expand_playbook_with_output_templates(
+                        new_steps, mounted_entries
+                    )
+                    try:
+                        PlaybookService.validate_playbook_config(
+                            code=code,
+                            trigger_type=existing.trigger_type,
+                            trigger_config=existing_trigger_config,
+                            roles=merged_roles,
+                            steps=expanded["effective_steps"],
+                            on_failure_steps=new_cleanup,
+                            vars=merged_vars,
+                            exclusive_lock=bool(existing.exclusive_lock),
+                            schedule_run_count=existing_sched_count,
+                            schedule_run_interval_seconds=existing_sched_interval,
+                            schedule_continue_on_error=existing_sched_continue,
+                            quota_period=existing_quota_period,
+                            quota_max_runs=existing_quota_max_runs,
+                            quota_reset_time=existing_quota_reset_time,
+                            quota_week_start_day=existing_quota_week_start_day,
+                        )
+                    except ValueError as exc:
+                        raise CommandSetValidationError(
+                            f"{label}（展开共用输出模板后）: {exc}"
+                        ) from exc
+
+                try:
+                    ts_refs = await PlaybookService.validate_roles_resources(
+                        db,
+                        owner_user_id,
+                        merged_roles,
+                        check_explicit=bool(added_role_names),
+                        check_task_set=True,
+                        label_prefix=f"{label}.",
+                    )
+                except ValueError as exc:
+                    raise CommandSetValidationError(str(exc)) from exc
+
+                added_role_set = set(added_role_names)
+                for r_name in added_role_names:
+                    warnings.append(
+                        f"{label}: 新版模板新增角色 '{r_name}'，已按模板默认补入，请前往剧本配置核对并绑定账号"
+                    )
+                for r_name, ts_id, ts_name in ts_refs:
+                    if r_name in added_role_set:
+                        warnings.append(
+                            f"{label}.角色[{r_name}] 引用任务集合 #{ts_id}（{ts_name}），跨环境导入请核对目标任务集合是否一致"
+                        )
+
+                payload: dict[str, Any] = {
+                    "description": pb_item.description,
+                    "vars": merged_vars,
+                    "steps": new_steps,
+                    "on_failure_steps": new_cleanup,
+                }
+                if added_role_names:
+                    payload["roles"] = merged_roles
+
+                diff_item = CommandSetDiffItem(
+                    resource_type="playbook",
+                    code=code,
+                    name=existing.name,
+                    action="update",
+                    id=existing.id,
+                    preserved_fields=list(PRESERVED_PLAYBOOK_MERGE_FIELDS),
+                )
+                playbooks_updated += 1
+                # preserve 模式未修改调度与启停，sync_scheduler_after=False 避免冗余刷新 APScheduler
+                prepared_playbooks.append((existing, payload, diff_item, False))
+                diff_items.append(diff_item)
+                continue
+
+            # 创建新剧本 或 overwrite 全量覆盖已有剧本
             group = await CommandSetService._resolve_group(
                 db,
                 owner_user_id,
@@ -443,21 +674,12 @@ class CommandSetService:
 
             roles_dumped = {k: v.model_dump() for k, v in pb_item.roles.items()}
             trigger_cfg_str = CommandSetService._normalize_trigger_config(pb_item.trigger_config)
-            eff_sched_count = (
-                pb_item.schedule_run_count
-                if pb_item.schedule_run_count is not None
-                else 1
-            )
-            eff_sched_interval = (
-                pb_item.schedule_run_interval_seconds
-                if pb_item.schedule_run_interval_seconds is not None
-                else 60
-            )
-            eff_sched_continue = (
-                pb_item.schedule_continue_on_error
-                if pb_item.schedule_continue_on_error is not None
-                else False
-            )
+            raw_sched_count = getattr(pb_item, "schedule_run_count", None)
+            raw_sched_interval = getattr(pb_item, "schedule_run_interval_seconds", None)
+            raw_sched_continue = getattr(pb_item, "schedule_continue_on_error", None)
+            eff_sched_count = raw_sched_count if raw_sched_count is not None else 1
+            eff_sched_interval = raw_sched_interval if raw_sched_interval is not None else 60
+            eff_sched_continue = raw_sched_continue if raw_sched_continue is not None else False
             try:
                 PlaybookService.validate_playbook_config(
                     code=code,
@@ -518,8 +740,6 @@ class CommandSetService:
                 )
             )
 
-            existing = await PlaybookService.get_by_code(db, owner_user_id, code)
-
             # R09：output_template_mounts=None（旧版 JSON 省略该字段）更新已有剧本时保留原挂载，
             # 显式传 [] 清空挂载；传入非空列表时按 (owner_user_id, template_code) 解析。
             resolved_mounts: Optional[list[dict[str, Any]]] = None
@@ -554,7 +774,7 @@ class CommandSetService:
             elif existing is None:
                 resolved_mounts = []
 
-            payload: dict[str, Any] = {
+            payload = {
                 "code": code,
                 "name": pb_item.name,
                 "description": pb_item.description,
@@ -579,19 +799,20 @@ class CommandSetService:
                 "steps": [s.model_dump() for s in pb_item.steps],
                 "on_failure_steps": [s.model_dump() for s in pb_item.on_failure_steps],
             }
-            if pb_item.schedule_run_count is not None:
-                payload["schedule_run_count"] = pb_item.schedule_run_count
+            if raw_sched_count is not None:
+                payload["schedule_run_count"] = raw_sched_count
             elif existing is None:
                 payload["schedule_run_count"] = 1
-            if pb_item.schedule_run_interval_seconds is not None:
-                payload["schedule_run_interval_seconds"] = pb_item.schedule_run_interval_seconds
+            if raw_sched_interval is not None:
+                payload["schedule_run_interval_seconds"] = raw_sched_interval
             elif existing is None:
                 payload["schedule_run_interval_seconds"] = 60
-            if pb_item.schedule_continue_on_error is not None:
-                payload["schedule_continue_on_error"] = pb_item.schedule_continue_on_error
+            if raw_sched_continue is not None:
+                payload["schedule_continue_on_error"] = raw_sched_continue
             elif existing is None:
                 payload["schedule_continue_on_error"] = False
 
+            mounted_entries: list[tuple[dict[str, Any], PlaybookOutputTemplate]] = []
             if resolved_mounts is not None:
                 payload["output_template_mounts"] = resolved_mounts
                 # 同步校验展开后的步骤与剧本角色兼容性（防止片段引用了不存在的角色）
@@ -601,54 +822,80 @@ class CommandSetService:
                     for m in resolved_mounts
                     if m["template_id"] in tpl_id_map
                 ]
-                if mounted_entries:
-                    from app.services.playbook_output_template_service import (
-                        expand_playbook_with_output_templates,
-                    )
-
-                    expanded = expand_playbook_with_output_templates(
-                        payload["steps"], mounted_entries
-                    )
-                    try:
-                        PlaybookService.validate_playbook_config(
-                            code=code,
-                            trigger_type=pb_item.trigger_type,
-                            trigger_config=trigger_cfg_str,
-                            roles=roles_dumped,
-                            steps=expanded["effective_steps"],
-                            on_failure_steps=payload["on_failure_steps"],
-                            vars=dict(pb_item.vars),
-                            exclusive_lock=pb_item.exclusive_lock,
-                            schedule_run_count=eff_sched_count,
-                            schedule_run_interval_seconds=eff_sched_interval,
-                            schedule_continue_on_error=eff_sched_continue,
-                            quota_period=pb_item.quota_period,
-                            quota_max_runs=pb_item.quota_max_runs,
-                            quota_reset_time=pb_item.quota_reset_time,
-                            quota_week_start_day=pb_item.quota_week_start_day,
-                        )
-                    except ValueError as exc:
-                        raise CommandSetValidationError(
-                            f"{label}（展开共用输出模板后）: {exc}"
-                        ) from exc
-            prepared_playbooks.append((existing, payload))
-            diff_items.append(
-                CommandSetDiffItem(
-                    resource_type="playbook",
-                    code=code,
-                    name=pb_item.name,
-                    action="update" if existing else "create",
-                    id=existing.id if existing else None,
+            elif existing is not None:
+                # CR-01：overwrite 更新已有剧本且省略 output_template_mounts 时，
+                # 仍保留本地挂载不写入 payload，但须在 dry_run 与正式导入预检中统一展开本地挂载校验，
+                # 确保与 PlaybookService.update 校验结果 100% 一致。
+                existing_mounts = parse_playbook_mounts(
+                    getattr(existing, "output_template_mounts_json", "[]")
                 )
+                try:
+                    _, mounted_entries = (
+                        await PlaybookOutputTemplateService.validate_and_resolve_mounts(
+                            db, owner_user_id, existing_mounts
+                        )
+                    )
+                except ValueError as exc:
+                    raise CommandSetValidationError(
+                        f"{label}（校验本地共用输出模板挂载）: {exc}"
+                    ) from exc
+
+            if mounted_entries:
+                from app.services.playbook_output_template_service import (
+                    expand_playbook_with_output_templates,
+                )
+
+                expanded = expand_playbook_with_output_templates(
+                    payload["steps"], mounted_entries
+                )
+                try:
+                    PlaybookService.validate_playbook_config(
+                        code=code,
+                        trigger_type=pb_item.trigger_type,
+                        trigger_config=trigger_cfg_str,
+                        roles=roles_dumped,
+                        steps=expanded["effective_steps"],
+                        on_failure_steps=payload["on_failure_steps"],
+                        vars=dict(pb_item.vars),
+                        exclusive_lock=pb_item.exclusive_lock,
+                        schedule_run_count=eff_sched_count,
+                        schedule_run_interval_seconds=eff_sched_interval,
+                        schedule_continue_on_error=eff_sched_continue,
+                        quota_period=pb_item.quota_period,
+                        quota_max_runs=pb_item.quota_max_runs,
+                        quota_reset_time=pb_item.quota_reset_time,
+                        quota_week_start_day=pb_item.quota_week_start_day,
+                    )
+                except ValueError as exc:
+                    raise CommandSetValidationError(
+                        f"{label}（展开共用输出模板后）: {exc}"
+                    ) from exc
+
+            diff_item = CommandSetDiffItem(
+                resource_type="playbook",
+                code=code,
+                name=pb_item.name,
+                action="update" if existing else "create",
+                id=existing.id if existing else None,
+                preserved_fields=[],
             )
+            if existing is not None:
+                playbooks_updated += 1
+            else:
+                playbooks_created += 1
+            prepared_playbooks.append((existing, payload, diff_item, True))
+            diff_items.append(diff_item)
 
         result = CommandSetImportResult(
             dry_run=dry_run,
+            conflict_mode=conflict_mode,
             pack_name=bundle.pack_name,
-            tasks_created=sum(1 for e, _ in prepared_tasks if e is None),
-            tasks_updated=sum(1 for e, _ in prepared_tasks if e is not None),
-            playbooks_created=sum(1 for e, _ in prepared_playbooks if e is None),
-            playbooks_updated=sum(1 for e, _ in prepared_playbooks if e is not None),
+            tasks_created=tasks_created,
+            tasks_updated=tasks_updated,
+            tasks_skipped=tasks_skipped,
+            playbooks_created=playbooks_created,
+            playbooks_updated=playbooks_updated,
+            playbooks_skipped=playbooks_skipped,
             items=diff_items,
             warnings=warnings,
         )
@@ -660,7 +907,7 @@ class CommandSetService:
         affected_tasks: list[Task] = []
         affected_playbooks: list[Playbook] = []
         try:
-            for idx, (existing, payload) in enumerate(prepared_tasks):
+            for existing, payload, diff_item in prepared_tasks:
                 if existing is not None:
                     updated = await TaskService.update(
                         db,
@@ -671,7 +918,7 @@ class CommandSetService:
                     )
                     if updated:
                         affected_tasks.append(updated)
-                        result.items[idx].id = updated.id
+                        diff_item.id = updated.id
                 else:
                     created = await TaskService.create(
                         db,
@@ -680,10 +927,9 @@ class CommandSetService:
                         **payload,
                     )
                     affected_tasks.append(created)
-                    result.items[idx].id = created.id
+                    diff_item.id = created.id
 
-            pb_offset = len(prepared_tasks)
-            for idx, (existing, payload) in enumerate(prepared_playbooks):
+            for existing, payload, diff_item, sync_scheduler_after in prepared_playbooks:
                 if existing is not None:
                     updated = await PlaybookService.update(
                         db,
@@ -693,8 +939,9 @@ class CommandSetService:
                         **payload,
                     )
                     if updated:
-                        affected_playbooks.append(updated)
-                        result.items[pb_offset + idx].id = updated.id
+                        if sync_scheduler_after:
+                            affected_playbooks.append(updated)
+                        diff_item.id = updated.id
                 else:
                     created = await PlaybookService.create(
                         db,
@@ -702,8 +949,9 @@ class CommandSetService:
                         sync_scheduler=False,
                         **payload,
                     )
-                    affected_playbooks.append(created)
-                    result.items[pb_offset + idx].id = created.id
+                    if sync_scheduler_after:
+                        affected_playbooks.append(created)
+                    diff_item.id = created.id
 
             await db.commit()
         except Exception:

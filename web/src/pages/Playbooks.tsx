@@ -95,6 +95,8 @@ import {
 import {
   exportCommandSet,
   importCommandSet,
+  type CommandSetConflictMode,
+  type CommandSetDiffItem,
   type CommandSetImportResult,
 } from "../api/commandSets";
 import { fetchAccounts, type Account } from "../api/accounts";
@@ -159,6 +161,26 @@ const VAR_TYPE_OPTIONS: { label: string; value: VarValueType }[] = [
   { label: "布尔", value: "boolean" },
   { label: "空值", value: "null" },
 ];
+
+const IMPORT_CONFLICT_MODE_LABELS: Record<CommandSetConflictMode, string> = {
+  preserve: "保留本地配置（推荐）",
+  skip: "仅导入新增项（跳过全部已有）",
+  overwrite: "全量覆盖已有配置（备份恢复）",
+};
+
+const PRESERVED_FIELD_LABELS: Record<string, string> = {
+  all_task_config: "保留全部定时任务配置",
+  all_playbook_config: "保留全部协同剧本配置",
+  name: "剧本名称",
+  schedule: "定时触发与连跑配置",
+  roles: "已有角色与账号绑定",
+  group_bot: "目标群组与 Bot 标识",
+  is_active: "启停开关",
+  quota: "周期配额规则",
+  vars: "本地已配变量值",
+  lock_policy: "独占锁与风控策略",
+  output_template_mounts: "共用输出模板挂载",
+};
 
 const RUN_VAR_TYPE_OPTIONS: { label: string; value: VarValueType | "json" }[] = [
   ...VAR_TYPE_OPTIONS,
@@ -499,6 +521,8 @@ export function Playbooks() {
   // 命令集 JSON 导入/导出弹窗
   const [importOpen, setImportOpen] = useState(false);
   const [importJsonText, setImportJsonText] = useState("");
+  const [importConflictMode, setImportConflictMode] =
+    useState<CommandSetConflictMode>("preserve");
   const [importPreview, setImportPreview] = useState<CommandSetImportResult | null>(null);
   const [importError, setImportError] = useState<{
     title: string;
@@ -892,6 +916,7 @@ export function Playbooks() {
   type ImportMutationVars = {
     bundle: Record<string, unknown>;
     dryRun: boolean;
+    conflictMode: CommandSetConflictMode;
     sessionId: number;
     inputRevision: number;
     requestSeq: number;
@@ -903,7 +928,8 @@ export function Playbooks() {
     importRequestSeqRef.current === vars.requestSeq;
 
   const importMut = useMutation({
-    mutationFn: ({ bundle, dryRun }: ImportMutationVars) => importCommandSet(bundle, dryRun),
+    mutationFn: ({ bundle, dryRun, conflictMode }: ImportMutationVars) =>
+      importCommandSet(bundle, dryRun, conflictMode),
     onSuccess: (res, variables) => {
       const isCurrent = isCurrentImportContext(variables);
       if (res.dry_run) {
@@ -917,7 +943,12 @@ export function Playbooks() {
       // 正式导入已真实落库：无论弹窗是否已关闭或输入已修改，都必须刷新列表缓存并给出明确反馈
       qc.invalidateQueries({ queryKey: ["playbooks"] });
       qc.invalidateQueries({ queryKey: ["tasks"] });
-      const summaryText = `任务 +${res.tasks_created}/更新 ${res.tasks_updated}，剧本 +${res.playbooks_created}/更新 ${res.playbooks_updated}`;
+      const baseSummary = `任务 +${res.tasks_created} / 更新 ${res.tasks_updated} / 跳过 ${res.tasks_skipped ?? 0}，剧本 +${res.playbooks_created} / 更新 ${res.playbooks_updated} / 跳过 ${res.playbooks_skipped ?? 0}`;
+      const preserveSuffix =
+        res.conflict_mode === "preserve" && res.playbooks_updated > 0
+          ? "（已保留本地定时与账号配置）"
+          : "";
+      const summaryText = `${baseSummary}${preserveSuffix}`;
 
       if (!isCurrent) {
         message.success(`先前提交的命令集导入已完成：${summaryText}`);
@@ -926,6 +957,7 @@ export function Playbooks() {
 
       setImportError(null);
       setImportPreview(null);
+      setImportConflictMode("preserve");
       setImportOpen(false);
       importSessionRef.current += 1;
       message.success(`导入成功：${summaryText}`);
@@ -959,7 +991,7 @@ export function Playbooks() {
         typeof savedResult.tasks_updated === "number" &&
         typeof savedResult.playbooks_created === "number" &&
         typeof savedResult.playbooks_updated === "number"
-          ? `配置已写入数据库（任务 +${savedResult.tasks_created}/更新 ${savedResult.tasks_updated}，剧本 +${savedResult.playbooks_created}/更新 ${savedResult.playbooks_updated}），以下任务调度对账失败：`
+          ? `配置已写入数据库（任务 +${savedResult.tasks_created} / 更新 ${savedResult.tasks_updated} / 跳过 ${savedResult.tasks_skipped ?? 0}，剧本 +${savedResult.playbooks_created} / 更新 ${savedResult.playbooks_updated} / 跳过 ${savedResult.playbooks_skipped ?? 0}），以下任务调度对账失败：`
           : undefined;
 
       if (isSchedulerSyncFailed) {
@@ -1584,6 +1616,7 @@ export function Playbooks() {
 
   const openImportModal = () => {
     importSessionRef.current += 1;
+    setImportConflictMode("preserve");
     setImportError(null);
     setImportPreview(null);
     setPendingImport(null);
@@ -1593,9 +1626,25 @@ export function Playbooks() {
   const closeImportModal = () => {
     importSessionRef.current += 1;
     setImportOpen(false);
+    setImportConflictMode("preserve");
     setImportError(null);
     setImportPreview(null);
     setPendingImport(null);
+  };
+
+  const handleImportConflictModeChange = (nextMode: CommandSetConflictMode) => {
+    // 切换冲突模式时递增版本并清空陈旧预览/报错/待提交状态，避免旧模式预览误导后续应用（R-IMP-06）
+    importInputRevisionRef.current += 1;
+    setImportConflictMode(nextMode);
+    if (importError) {
+      setImportError(null);
+    }
+    if (importPreview) {
+      setImportPreview(null);
+    }
+    if (pendingImport) {
+      setPendingImport(null);
+    }
   };
 
   const handleImportSubmit = (dryRun: boolean) => {
@@ -1633,6 +1682,7 @@ export function Playbooks() {
     importMut.mutate({
       bundle: parsed as Record<string, unknown>,
       dryRun,
+      conflictMode: importConflictMode,
       sessionId: importSessionRef.current,
       inputRevision: importInputRevisionRef.current,
       requestSeq,
@@ -3981,6 +4031,7 @@ export function Playbooks() {
           <Button
             key="apply"
             type="primary"
+            danger={importConflictMode === "overwrite"}
             loading={pendingImport?.dryRun === false}
             disabled={Boolean(pendingImport)}
             onClick={() => handleImportSubmit(false)}
@@ -3993,8 +4044,59 @@ export function Playbooks() {
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="请直接粘贴以 schema_version: '1.0' 为根键的原始命令集 JSON；支持先预览新增/更新 Diff 再正式落库（单事务提交后刷新调度）。"
+          message="请直接粘贴以 schema_version: '1.0' 为根键的原始命令集 JSON；支持先预览新增/更新/跳过 Diff 再正式落库（默认保护已有定时与账号配置）。"
         />
+        <Card size="small" title="冲突处理模式（命中本地已有 code 时）" style={{ marginBottom: 12 }}>
+          <Radio.Group
+            value={importConflictMode}
+            onChange={(e) =>
+              handleImportConflictModeChange(e.target.value as CommandSetConflictMode)
+            }
+            style={{ width: "100%" }}
+          >
+            <Space direction="vertical" size={8} style={{ width: "100%" }}>
+              <Radio value="preserve">
+                <Space size={6} wrap>
+                  <Typography.Text strong>保留本地配置，仅升级剧本步骤</Typography.Text>
+                  <Tag color="green">推荐</Tag>
+                </Space>
+                <div>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    已有定时任务直接跳过；已有协同剧本保留定时、账号/角色、群组、Bot、启停、配额、本地变量与名称，仅更新步骤逻辑并补入新增角色/变量。
+                  </Typography.Text>
+                </div>
+              </Radio>
+              <Radio value="skip">
+                <Typography.Text strong>仅导入新增项（跳过全部已有）</Typography.Text>
+                <div>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    所有本地已存在的定时任务与协同剧本均跳过不动，仅创建导入包中的新条目。
+                  </Typography.Text>
+                </div>
+              </Radio>
+              <Radio value="overwrite">
+                <Space size={6} wrap>
+                  <Typography.Text strong>全量覆盖已有配置（用于备份恢复）</Typography.Text>
+                  <Tag color="orange">谨慎</Tag>
+                </Space>
+                <div>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    按导入 JSON 全量覆盖已有任务与剧本的定时、账号、群组、启停等配置，并重新同步调度器。
+                  </Typography.Text>
+                </div>
+              </Radio>
+            </Space>
+          </Radio.Group>
+          {importConflictMode === "overwrite" && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginTop: 10 }}
+              message="高风险提示：当前已选择「全量覆盖」模式"
+              description="将覆盖已有任务与剧本的定时配置、账号绑定、群组与启停开关，请确认这是备份恢复操作。"
+            />
+          )}
+        </Card>
         {importError && (
           <Alert
             type="error"
@@ -4048,19 +4150,29 @@ export function Playbooks() {
           style={{ fontFamily: "monospace" }}
         />
         {importPreview && (
-          <Card size="small" title={`变更预览：${importPreview.pack_name}`} style={{ marginTop: 12 }}>
-            <Space style={{ marginBottom: 8 }}>
+          <Card
+            size="small"
+            title={`变更预览：${importPreview.pack_name}（${IMPORT_CONFLICT_MODE_LABELS[importPreview.conflict_mode] ?? importPreview.conflict_mode}）`}
+            style={{ marginTop: 12 }}
+          >
+            <Space wrap style={{ marginBottom: 8 }}>
               <Tag color="green">新增任务 {importPreview.tasks_created}</Tag>
-              <Tag color="blue">更新任务 {importPreview.tasks_updated}</Tag>
+              <Tag color={importPreview.conflict_mode === "overwrite" ? "orange" : "blue"}>
+                更新任务 {importPreview.tasks_updated}
+              </Tag>
+              <Tag>跳过任务 {importPreview.tasks_skipped ?? 0}</Tag>
               <Tag color="green">新增剧本 {importPreview.playbooks_created}</Tag>
-              <Tag color="blue">更新剧本 {importPreview.playbooks_updated}</Tag>
+              <Tag color={importPreview.conflict_mode === "overwrite" ? "orange" : "blue"}>
+                更新剧本 {importPreview.playbooks_updated}
+              </Tag>
+              <Tag>跳过剧本 {importPreview.playbooks_skipped ?? 0}</Tag>
             </Space>
             {importPreview.warnings && importPreview.warnings.length > 0 && (
               <Alert
                 type="warning"
                 showIcon
                 style={{ marginBottom: 10 }}
-                message={`跨环境核对提醒（${importPreview.warnings.length} 条）`}
+                message={`导入与核对提醒（${importPreview.warnings.length} 条）`}
                 description={
                   <ul style={{ margin: 0, paddingLeft: 18 }}>
                     {importPreview.warnings.map((w, idx) => (
@@ -4089,12 +4201,34 @@ export function Playbooks() {
                 {
                   title: "变更动作",
                   dataIndex: "action",
-                  width: 90,
-                  render: (v: string) => (
-                    <Tag color={v === "create" ? "green" : "blue"}>
-                      {v === "create" ? "新增" : v === "update" ? "更新" : v}
-                    </Tag>
-                  ),
+                  width: 165,
+                  render: (v: CommandSetDiffItem["action"], record: CommandSetDiffItem) => {
+                    const preserved = record.preserved_fields ?? [];
+                    if (v === "create") {
+                      return <Tag color="green">新增</Tag>;
+                    }
+                    if (v === "skip") {
+                      const tip = preserved
+                        .map((k) => PRESERVED_FIELD_LABELS[k] ?? k)
+                        .join("、");
+                      return (
+                        <Tooltip title={tip || "保留原有全部配置，不做修改"}>
+                          <Tag>跳过（保留原配置）</Tag>
+                        </Tooltip>
+                      );
+                    }
+                    if (preserved.length > 0) {
+                      const tip = `已保留：${preserved
+                        .map((k) => PRESERVED_FIELD_LABELS[k] ?? k)
+                        .join("、")}`;
+                      return (
+                        <Tooltip title={tip}>
+                          <Tag color="blue">更新（保留配置）</Tag>
+                        </Tooltip>
+                      );
+                    }
+                    return <Tag color="orange">覆盖更新</Tag>;
+                  },
                 },
               ]}
             />

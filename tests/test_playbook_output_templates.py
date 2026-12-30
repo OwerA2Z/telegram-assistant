@@ -916,16 +916,24 @@ async def test_ac11_command_set_export_import_backwards_compatibility():
                 {"template_code": "warm_cs", "mount_point": "before_first_send", "enabled": True}
             ]
 
-            # 2. 旧版 JSON 省略 output_template_mounts 更新已有剧本 -> 保留原挂载！
+            # 2. 旧版 JSON 省略 output_template_mounts 覆盖更新已有剧本 -> 保留原挂载！
             legacy_bundle_dict = json.loads(json.dumps(exported))
             legacy_bundle_dict["playbooks"][0].pop("output_template_mounts", None)
             legacy_bundle_dict["playbooks"][0]["name"] = "命令集剧本-旧包更新"
             res_dry = await CommandSetService.import_bundle(
-                db, user.id, CommandSetBundleV1.model_validate(legacy_bundle_dict), dry_run=True
+                db,
+                user.id,
+                CommandSetBundleV1.model_validate(legacy_bundle_dict),
+                dry_run=True,
+                conflict_mode="overwrite",
             )
             assert res_dry.playbooks_updated == 1
             await CommandSetService.import_bundle(
-                db, user.id, CommandSetBundleV1.model_validate(legacy_bundle_dict), dry_run=False
+                db,
+                user.id,
+                CommandSetBundleV1.model_validate(legacy_bundle_dict),
+                dry_run=False,
+                conflict_mode="overwrite",
             )
             pb_reloaded = await PlaybookService.get_by_code(db, user.id, "pb_cs")
             assert pb_reloaded is not None and pb_reloaded.name == "命令集剧本-旧包更新"
@@ -935,7 +943,11 @@ async def test_ac11_command_set_export_import_backwards_compatibility():
             clear_bundle_dict = json.loads(json.dumps(exported))
             clear_bundle_dict["playbooks"][0]["output_template_mounts"] = []
             await CommandSetService.import_bundle(
-                db, user.id, CommandSetBundleV1.model_validate(clear_bundle_dict), dry_run=False
+                db,
+                user.id,
+                CommandSetBundleV1.model_validate(clear_bundle_dict),
+                dry_run=False,
+                conflict_mode="overwrite",
             )
             pb_cleared = await PlaybookService.get_by_code(db, user.id, "pb_cs")
             assert pb_cleared is not None
@@ -943,7 +955,11 @@ async def test_ac11_command_set_export_import_backwards_compatibility():
 
             # 4. 再用导出包回导 -> 无损恢复挂载
             await CommandSetService.import_bundle(
-                db, user.id, CommandSetBundleV1.model_validate(exported), dry_run=False
+                db,
+                user.id,
+                CommandSetBundleV1.model_validate(exported),
+                dry_run=False,
+                conflict_mode="overwrite",
             )
             pb_restored = await PlaybookService.get_by_code(db, user.id, "pb_cs")
             assert pb_restored is not None
@@ -958,7 +974,11 @@ async def test_ac11_command_set_export_import_backwards_compatibility():
             ]
             with pytest.raises(CommandSetValidationError, match="non_existent_tpl"):
                 await CommandSetService.import_bundle(
-                    db, user.id, CommandSetBundleV1.model_validate(bad_bundle_dict), dry_run=True
+                    db,
+                    user.id,
+                    CommandSetBundleV1.model_validate(bad_bundle_dict),
+                    dry_run=True,
+                    conflict_mode="overwrite",
                 )
     finally:
         await engine.dispose()

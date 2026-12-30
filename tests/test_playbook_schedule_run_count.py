@@ -1235,7 +1235,7 @@ async def test_v05_command_set_v1_compat_and_guxiu_template(monkeypatch):
             reloaded.playbooks[0].schedule_run_interval_seconds = 30
             reloaded.playbooks[0].schedule_continue_on_error = False
             res3 = await CommandSetService.import_bundle(
-                db, user.id, reloaded, dry_run=False
+                db, user.id, reloaded, dry_run=False, conflict_mode="overwrite"
             )
             assert res3.playbooks_updated == 1
             pb3 = await PlaybookService.get_by_code(db, user.id, "pb_legacy_import")

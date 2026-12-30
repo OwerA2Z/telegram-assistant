@@ -541,9 +541,11 @@ async def test_ac02_ac03_ac10_ac11_api_routes_isolation_and_command_set_import_e
             r_reimp_apply = await client.post("/api/command-sets/import?dry_run=false", json=exported)
             assert r_reimp_apply.json()["success"] is True
             assert r_reimp_apply.json()["data"]["tasks_created"] == 0
+            assert r_reimp_apply.json()["data"]["tasks_updated"] == 0
+            assert r_reimp_apply.json()["data"]["tasks_skipped"] == task_count_before
             assert r_reimp_apply.json()["data"]["playbooks_created"] == 0
-            assert r_reimp_apply.json()["data"]["tasks_updated"] == task_count_before
             assert r_reimp_apply.json()["data"]["playbooks_updated"] == pb_count_before
+            assert r_reimp_apply.json()["data"]["playbooks_skipped"] == 0
 
             async with session_factory() as db:
                 assert len((await db.execute(select(Task).where(Task.owner_user_id == 1))).scalars().all()) == task_count_before
