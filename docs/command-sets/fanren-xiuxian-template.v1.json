@@ -4103,6 +4103,394 @@
         }
       ],
       "on_failure_steps": []
+    },
+    {
+      "code": "dungeon_luoyun_mipu",
+      "name": "落云秘圃（3-5人灵活组队+掌天瓶默认路线）",
+      "description": "3-5人灵活组队落云秘圃全流程剧本：队长（大号）预缴420贡献发 .开启落云秘圃 提取副本ID -> 2-4名副本小号（min_count=2, limit=4, min_success=2）依次错峰 .加入落云秘圃 <ID> 达3-5人即开本 -> 队长 .进入落云秘圃 进入第一幕并标记 entered_dungeon -> 队长三幕依次发 .落云抉择（默认 vars.act1_choice/act2_choice/act3_choice 均为 3 掌天瓶路线；无掌天瓶账号可在后台直接改为 1 通用路线，免改代码）-> 第三幕采用 reply_match_mode=any + match_contains=落云秘圃 配合 wait_final_settle（同设 match_contains=落云秘圃）双保险，既根治终局群广播无 Reply 且仅 @ 获奖队员不 @ 队长时的超时误拦截，又以落云专属终局锚点隔离同群其他副本广播串台与泛词误杀；仅在已建房（ctx.room_id 存在）且未入本（ctx.entered_dungeon 不存在）失败时自动发 .解散落云秘圃 清理残队。全程5人满编最多9条玩家消息（队长5条），建议参与账号区分昵称并补全 Telegram username。",
+      "group_name": "修仙",
+      "bot_identifier": "hantianzun*_bot",
+      "trigger_type": "manual",
+      "quota_period": "none",
+      "is_active": true,
+      "exclusive_lock": true,
+      "max_lock_ttl_seconds": 900,
+      "cancel_queued_conflict_tasks": false,
+      "vars": {
+        "act1_choice": "3",
+        "act2_choice": "3",
+        "act3_choice": "3"
+      },
+      "roles": {
+        "leader": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": [
+              "大号"
+            ],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 1
+          },
+          "min_count": 1
+        },
+        "members": {
+          "selector": {
+            "mode": "by_tags",
+            "required_tags": [
+              "副本小号"
+            ],
+            "exclude_tags": [
+              "休眠"
+            ],
+            "only_active": true,
+            "only_idle": true,
+            "limit": 4
+          },
+          "min_count": 2
+        }
+      },
+      "steps": [
+        {
+          "id": "open_room",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".开启落云秘圃",
+          "save_success_accounts_to": "party_all",
+          "wait_reply": {
+            "timeout_seconds": 30,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "extract_vars": {
+              "room_id": "(?:副本ID|房间ID|房间号|加入落云秘圃)[：:\\s#`]+([A-Za-z0-9_-]+)"
+            },
+            "required_vars": [
+              "room_id"
+            ],
+            "quota_exhausted_scope": "account",
+            "quota_exhausted_keywords": [
+              "次数已用完",
+              "今日次数已用完",
+              "本周次数已用完",
+              "已达上限",
+              "次数已满",
+              "已打满"
+            ],
+            "success_keywords": [
+              "落云秘圃·集结",
+              "落云秘圃",
+              "副本ID",
+              "加入落云秘圃"
+            ],
+            "failure_keywords": [
+              "贡献不足",
+              "冷却",
+              "不足",
+              "已在副本",
+              "已有队伍",
+              "已在队伍",
+              "正在闭关",
+              "境界不足",
+              "无法开启",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "members_join",
+          "type": "send_command",
+          "target_role": "members",
+          "execution_mode": "sequential",
+          "min_success": 2,
+          "require_all_targets": false,
+          "delay_between_members": [
+            1.5,
+            3.0
+          ],
+          "command": ".加入落云秘圃 {{ctx.room_id}}",
+          "save_success_accounts_to": "joined_members",
+          "append_success_accounts_to": "party_all",
+          "wait_reply": {
+            "timeout_seconds": 25,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "quota_exhausted_scope": "account",
+            "quota_exhausted_keywords": [
+              "次数已用完",
+              "今日次数已用完",
+              "本周次数已用完",
+              "已达上限",
+              "次数已满",
+              "已打满"
+            ],
+            "success_keywords": [
+              "已加入落云秘圃队伍",
+              "已加入",
+              "加入成功",
+              "当前队伍"
+            ],
+            "failure_keywords": [
+              "已满",
+              "队伍已满",
+              "人数已满",
+              "不存在",
+              "未找到",
+              "已在副本",
+              "已在队伍",
+              "正在闭关",
+              "冷却",
+              "境界不足",
+              "贡献不足",
+              "不足",
+              "无法加入",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "enter_dungeon",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".进入落云秘圃",
+          "wait_reply": {
+            "timeout_seconds": 30,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【落云秘圃·第一幕",
+              "破禁入圃",
+              "落云抉择"
+            ],
+            "extract_vars": {
+              "entered_dungeon": "(【落云秘圃·第一幕|破禁入圃|第一幕|落云抉择)"
+            },
+            "success_keywords": [
+              "【落云秘圃·第一幕",
+              "破禁入圃",
+              "第一幕",
+              "落云抉择"
+            ],
+            "failure_keywords": [
+              "人数不足",
+              "未满",
+              "没有队伍",
+              "未发起",
+              "不在队伍",
+              "不是队长",
+              "无法进入",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "pause_before_act1",
+          "type": "wait",
+          "mode": "fixed",
+          "duration_seconds": 2.0,
+          "on_error": "continue"
+        },
+        {
+          "id": "act1_decision",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".落云抉择 {{vars.act1_choice}}",
+          "wait_reply": {
+            "timeout_seconds": 30,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【第一幕·破禁入圃·结果】",
+              "【落云秘圃·第二幕",
+              "护根稳压"
+            ],
+            "success_keywords": [
+              "【第一幕·破禁入圃·结果】",
+              "第一幕",
+              "【落云秘圃·第二幕",
+              "护根稳压",
+              "当前状态：伤根值"
+            ],
+            "failure_keywords": [
+              "不在队伍",
+              "已结束",
+              "无效",
+              "不是队长",
+              "仅队长",
+              "全军覆没",
+              "挑战失败",
+              "探险失败",
+              "副本失败",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "pause_before_act2",
+          "type": "wait",
+          "mode": "fixed",
+          "duration_seconds": 2.0,
+          "on_error": "continue"
+        },
+        {
+          "id": "act2_decision",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".落云抉择 {{vars.act2_choice}}",
+          "wait_reply": {
+            "timeout_seconds": 30,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "direct_or_mention",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【第二幕·护根稳压·结果】",
+              "【落云秘圃·第三幕",
+              "截枝封灵"
+            ],
+            "success_keywords": [
+              "【第二幕·护根稳压·结果】",
+              "第二幕",
+              "【落云秘圃·第三幕",
+              "截枝封灵",
+              "当前状态：伤根值"
+            ],
+            "failure_keywords": [
+              "不在队伍",
+              "已结束",
+              "无效",
+              "不是队长",
+              "仅队长",
+              "全军覆没",
+              "挑战失败",
+              "探险失败",
+              "副本失败",
+              "失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "pause_before_act3",
+          "type": "wait",
+          "mode": "fixed",
+          "duration_seconds": 2.0,
+          "on_error": "continue"
+        },
+        {
+          "id": "act3_decision",
+          "type": "send_command",
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".落云抉择 {{vars.act3_choice}}",
+          "wait_reply": {
+            "timeout_seconds": 35,
+            "poll_interval_seconds": 1.0,
+            "reply_match_mode": "any",
+            "match_contains": "落云秘圃",
+            "keep_reply_for_wait": true,
+            "allow_broadcast_keywords": [
+              "【落云秘圃·无损截枝】",
+              "最终伤根值",
+              "树胚机缘",
+              "【落云秘圃·"
+            ],
+            "extract_vars": {
+              "dungeon_settled": "(最终伤根值|树胚机缘|【落云秘圃·无损截枝】|【落云秘圃·(?!集结|第[一二三]幕)[^】\\n]{1,24}】)"
+            },
+            "success_keywords": [
+              "【落云秘圃·无损截枝】",
+              "最终伤根值",
+              "树胚机缘",
+              "【第三幕",
+              "截枝封灵",
+              "已选择"
+            ],
+            "failure_keywords": [
+              "不在队伍",
+              "已结束",
+              "无效",
+              "不是队长",
+              "仅队长",
+              "护根失败",
+              "灵压失控",
+              "截枝失败",
+              "抉择失败",
+              "操作失败",
+              "全军覆没",
+              "挑战失败",
+              "探险失败",
+              "副本失败"
+            ]
+          },
+          "on_error": "abort"
+        },
+        {
+          "id": "wait_final_settle",
+          "type": "wait",
+          "when": {
+            "var": "ctx.dungeon_settled",
+            "op": "not_exists"
+          },
+          "mode": "bot_keyword_or_timeout",
+          "observer_role": "leader",
+          "duration_seconds": 60,
+          "poll_interval_seconds": 1.5,
+          "cursor_mode": "continue",
+          "ignore_replies_to_others": true,
+          "match_contains": "落云秘圃",
+          "keywords": [
+            "【落云秘圃·无损截枝】",
+            "最终伤根值",
+            "树胚机缘"
+          ],
+          "failure_keywords": [
+            "护根失败",
+            "灵压失控",
+            "截枝失败",
+            "全军覆没",
+            "挑战失败",
+            "探险失败",
+            "副本失败"
+          ],
+          "extract_vars": {
+            "dungeon_settled": "([\\s\\S]+)"
+          },
+          "on_timeout": "fail",
+          "on_error": "abort"
+        }
+      ],
+      "on_failure_steps": [
+        {
+          "id": "disband_on_fail",
+          "type": "send_command",
+          "when": {
+            "all": [
+              {
+                "var": "ctx.room_id",
+                "op": "exists"
+              },
+              {
+                "var": "ctx.entered_dungeon",
+                "op": "not_exists"
+              }
+            ]
+          },
+          "target_role": "leader",
+          "execution_mode": "single",
+          "command": ".解散落云秘圃",
+          "wait_reply": null,
+          "on_error": "continue"
+        }
+      ]
     }
   ]
 }
