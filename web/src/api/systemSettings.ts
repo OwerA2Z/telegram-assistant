@@ -84,6 +84,66 @@ export interface LoggingSettings extends LoggingConfigValues {
   env_defaults: LoggingConfigValues;
 }
 
+export interface AiDiagnosisEnvDefaults {
+  dify_enabled: boolean;
+  dify_base_url: string;
+  has_api_key: boolean;
+  dify_timeout_seconds: number;
+  dify_max_logs: number;
+  dify_max_chars: number;
+}
+
+export interface AiDiagnosisSettings {
+  dify_enabled: boolean;
+  dify_base_url: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  api_key_decrypt_error: boolean;
+  configured: boolean;
+  dify_timeout_seconds: number;
+  dify_max_logs: number;
+  dify_max_chars: number;
+  source: "db" | "env";
+  env_defaults: AiDiagnosisEnvDefaults;
+}
+
+export interface AiDiagnosisSettingsUpdatePayload {
+  dify_enabled: boolean;
+  dify_base_url: string;
+  dify_api_key?: string | null;
+  clear_api_key?: boolean;
+  restore_api_key_from_env?: boolean;
+  dify_timeout_seconds: number;
+  dify_max_logs: number;
+  dify_max_chars: number;
+}
+
+export interface AiDiagnosisSettingsPatchPayload {
+  dify_enabled?: boolean;
+  dify_base_url?: string;
+  dify_api_key?: string | null;
+  clear_api_key?: boolean;
+  restore_api_key_from_env?: boolean;
+  dify_timeout_seconds?: number;
+  dify_max_logs?: number;
+  dify_max_chars?: number;
+}
+
+export interface AiDiagnosisTestPayload {
+  dify_base_url?: string | null;
+  dify_api_key?: string | null;
+  timeout_seconds?: number | null;
+}
+
+export interface AiDiagnosisTestResult {
+  ok: boolean;
+  http_status: number | null;
+  elapsed_ms: number;
+  normalized_base_url: string;
+  message: string;
+  error_code: string | null;
+}
+
 export async function fetchPublicSystemSettings() {
   const res = await api.get("/api/system-settings/public");
   return res.data.data as PublicSystemSettings;
@@ -153,6 +213,32 @@ export async function fetchLoggingSettings() {
 export async function updateLoggingSettings(data: LoggingConfigValues) {
   const res = await api.put("/api/system-settings/logging", data);
   return res.data.data as LoggingSettings;
+}
+
+export async function fetchAiDiagnosisSettings() {
+  const res = await api.get("/api/system-settings/ai-diagnosis");
+  return res.data.data as AiDiagnosisSettings;
+}
+
+export async function updateAiDiagnosisSettings(
+  data: AiDiagnosisSettingsUpdatePayload,
+) {
+  const res = await api.put("/api/system-settings/ai-diagnosis", data);
+  return res.data.data as AiDiagnosisSettings;
+}
+
+export async function patchAiDiagnosisSettings(
+  data: AiDiagnosisSettingsPatchPayload,
+) {
+  const res = await api.patch("/api/system-settings/ai-diagnosis", data);
+  return res.data.data as AiDiagnosisSettings;
+}
+
+export async function testAiDiagnosisConnection(data: AiDiagnosisTestPayload) {
+  const res = await api.post("/api/system-settings/ai-diagnosis/test", data, {
+    timeout: 20000,
+  });
+  return res.data.data as AiDiagnosisTestResult;
 }
 
 export function extractApiErrorMessage(err: unknown, fallback: string): string {

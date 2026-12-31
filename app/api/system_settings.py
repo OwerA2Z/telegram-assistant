@@ -1,11 +1,16 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import get_current_admin_user
-from app.db.session import get_db, make_session_factory
+from app.core.config import get_settings
+from app.core.security import get_current_admin_user, get_current_user
+from app.db.session import get_db, get_db_session_factory, make_session_factory
 from app.models.admin_user import AdminUser
 from app.schemas.system_setting import (
+    AiDiagnosisSettingsPatch,
+    AiDiagnosisSettingsUpdate,
+    AiDiagnosisTestRequest,
+    AiDiagnosisTestResultOut,
     AppGeneralSettingsUpdate,
     LoggingSettingsUpdate,
     PlaybookEngineSettingsUpdate,
@@ -13,6 +18,8 @@ from app.schemas.system_setting import (
     TelegramTaskQueueSettingsUpdate,
     WorkerSettingsUpdate,
 )
+from app.services.admin_user_service import AdminUserService
+from app.services.dify_client import dify_client
 from app.services.system_setting_service import SystemSettingService
 from app.services.template_renderer import set_runtime_app_timezone
 from app.utils.logger import configure_logging, log_security_audit
@@ -207,3 +214,127 @@ async def update_logging_settings(
     SystemSettingService.invalidate_logging_cache()
     configure_logging(level=settings.log_level, retention_days=settings.log_retention_days)
     return success_response(settings.model_dump(), message="日志策略已保存并即时热生效")
+
+
+@router.get("/ai-diagnosis")
+async def get_ai_diagnosis_settings(
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _ = current_user
+    settings = await SystemSettingService.get_ai_diagnosis_settings(db)
+    return success_response(settings.model_dump())
+
+
+@router.put("/ai-diagnosis")
+async def update_ai_diagnosis_settings(
+    body: AiDiagnosisSettingsUpdate,
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        settings, audit_message = (
+            await SystemSettingService.update_ai_diagnosis_settings_with_audit(
+                db, body, operator=current_user.username
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await db.commit()
+    # 严格在 commit() 成功后记录脱敏审计日志并失效进程内缓存
+    log_security_audit(audit_message)
+    SystemSettingService.invalidate_ai_diagnosis_cache()
+    return success_response(settings.model_dump(), message="AI 诊断接入设置已保存并即时生效")
+
+
+@router.patch("/ai-diagnosis")
+async def patch_ai_diagnosis_settings(
+    body: AiDiagnosisSettingsPatch,
+    current_user: AdminUser = Depends(get_current_admin_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        settings, audit_message = (
+            await SystemSettingService.patch_ai_diagnosis_settings_with_audit(
+                db, body, operator=current_user.username
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await db.commit()
+    # 严格在 commit() 成功后记录脱敏审计日志并失效进程内缓存
+    log_security_audit(audit_message)
+    SystemSettingService.invalidate_ai_diagnosis_cache()
+    return success_response(settings.model_dump(), message="AI 诊断接入设置已更新并即时生效")
+
+
+@router.post("/ai-diagnosis/test")
+async def test_ai_diagnosis_connection(
+    body: AiDiagnosisTestRequest,
+    payload: dict = Depends(get_current_user),
+    db_factory=Depends(get_db_session_factory),
+):
+    """
+    在线只读连通性测试（GET /parameters）：
+    - 独立短事务完成管理员验活与配置读取后立即关闭 DB Session，严禁持锁等待外部网络 I/O；
+    - 探测超时硬上限 10s，显式禁重定向，响应绝不泄露明文 API Key。
+    """
+    user_id = payload.get("uid")
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token payload",
+        )
+
+    cfg = get_settings()
+    async with db_factory() as db:
+        user = await AdminUserService.get_by_id(db, int(user_id))
+        if not user or not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User not found or inactive",
+            )
+        overrides = await SystemSettingService.get_ai_diagnosis_overrides(db, env_cfg=cfg)
+        runtime_cfg = SystemSettingService._build_runtime_ai_diagnosis_config(
+            overrides, env_cfg=cfg
+        )
+
+    target_base_url = (
+        body.dify_base_url if body.dify_base_url is not None else runtime_cfg.base_url
+    )
+    using_saved_key = body.dify_api_key is None
+    if using_saved_key and runtime_cfg.api_key_decrypt_error:
+        return success_response(
+            AiDiagnosisTestResultOut(
+                ok=False,
+                http_status=None,
+                elapsed_ms=0,
+                normalized_base_url="",
+                message="数据库中的 Dify API Key 密文无法解密，请重新输入新密钥后再测试或保存",
+                error_code="decrypt_error",
+            ).model_dump()
+        )
+
+    target_api_key = (
+        body.dify_api_key if body.dify_api_key is not None else runtime_cfg.api_key
+    )
+    target_timeout = (
+        body.timeout_seconds
+        if body.timeout_seconds is not None
+        else runtime_cfg.timeout_seconds
+    )
+
+    outcome = await dify_client.test_connection(
+        base_url=target_base_url,
+        api_key=target_api_key,
+        timeout_seconds=min(float(target_timeout), 10.0),
+    )
+    result = AiDiagnosisTestResultOut(
+        ok=outcome.ok,
+        http_status=outcome.http_status,
+        elapsed_ms=outcome.elapsed_ms,
+        normalized_base_url=outcome.normalized_base_url,
+        message=outcome.message,
+        error_code=outcome.error_code,
+    )
+    return success_response(result.model_dump())

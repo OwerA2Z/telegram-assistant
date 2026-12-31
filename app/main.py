@@ -226,10 +226,11 @@ app = FastAPI(
 )
 
 _SENSITIVE_VALIDATION_FIELDS = frozenset(
-    {"telegram_api_hash", "password", "secret_key", "session_encrypt_key"}
+    {"telegram_api_hash", "dify_api_key", "password", "secret_key", "session_encrypt_key"}
 )
 _SENSITIVE_VALIDATION_PATH_PREFIXES = (
     "/api/system-settings/app-general",
+    "/api/system-settings/ai-diagnosis",
     "/api/auth/",
     "/api/admin-users",
 )

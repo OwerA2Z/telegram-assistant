@@ -19,10 +19,12 @@ import {
   ClockCircleOutlined,
   ExclamationCircleOutlined,
   RobotOutlined,
+  SettingOutlined,
   StopOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
 import { useQuery } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 import {
   diagnoseLogs,
   fetchAiStatus,
@@ -93,6 +95,7 @@ export function LogAiDiagnosisDrawer({
   selectedLogIds,
   filters,
 }: LogAiDiagnosisDrawerProps) {
+  const navigate = useNavigate();
   const [includeContextLogs, setIncludeContextLogs] = useState(false);
   const [userQuestion, setUserQuestion] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -276,6 +279,11 @@ export function LogAiDiagnosisDrawer({
     );
   };
 
+  const handleGoToAiSettings = () => {
+    onClose();
+    navigate("/system-settings?tab=ai-diagnosis");
+  };
+
   const result = diagnosisData?.result;
 
   return (
@@ -320,24 +328,21 @@ export function LogAiDiagnosisDrawer({
             description={
               <Space direction="vertical" size={8} style={{ width: "100%" }}>
                 <Typography.Text>
-                  请在项目根目录 <Typography.Text code>.env</Typography.Text> 中配置以下后端环境变量并重建{" "}
-                  <Typography.Text code>app</Typography.Text> 容器（密钥仅后端持有，绝不暴露给前端）：
+                  请前往「系统设置 → AI 诊断接入」一键开启并配置 Dify API 地址与 Workflow App API Key（保存后零重启即时生效，密钥在服务端加密存储）。
                 </Typography.Text>
-                <pre
-                  style={{
-                    margin: 0,
-                    padding: "8px 12px",
-                    background: "#fafafa",
-                    border: "1px solid #f0f0f0",
-                    borderRadius: 6,
-                    fontSize: 12,
-                    overflowX: "auto",
-                  }}
-                >
-                  {`DIFY_ENABLED=true\nDIFY_BASE_URL=http://host.docker.internal/v1\nDIFY_API_KEY=app-your-workflow-api-key`}
-                </pre>
+                <div>
+                  <Button
+                    type="primary"
+                    size="small"
+                    icon={<SettingOutlined />}
+                    onClick={handleGoToAiSettings}
+                  >
+                    前往系统设置配置
+                  </Button>
+                </div>
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  详细本地 Docker 搭建、Workflow Prompt 模板与联调清单请见{" "}
+                  未在系统设置中保存过前，后端仍自动读取根目录 <Typography.Text code>.env</Typography.Text> 中的{" "}
+                  <Typography.Text code>DIFY_*</Typography.Text> 作为默认兜底；Workflow 编排与 Prompt 模板见{" "}
                   <Typography.Text code>docs/solution/logs-dify-mvp-guide.md</Typography.Text>。
                 </Typography.Text>
               </Space>
@@ -349,8 +354,24 @@ export function LogAiDiagnosisDrawer({
           <Alert
             type="warning"
             showIcon
-            message="Dify 旁路配置不完整或地址协议非法"
-            description="已开启 DIFY_ENABLED=true，但检测到 DIFY_BASE_URL（仅支持 http/https）或 DIFY_API_KEY 未正确配置，发起诊断将返回优雅降级提示。"
+            message="Dify 接入配置不完整或地址未通过安全校验"
+            description={
+              <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                <Typography.Text>
+                  已开启 AI 日志诊断，但检测到 Dify Base URL（仅支持 http/https 且须通过防 SSRF 校验）或 API Key 尚未配置完整，发起诊断将返回优雅降级提示。
+                </Typography.Text>
+                <div>
+                  <Button
+                    type="primary"
+                    size="small"
+                    icon={<SettingOutlined />}
+                    onClick={handleGoToAiSettings}
+                  >
+                    前往系统设置配置
+                  </Button>
+                </div>
+              </Space>
+            }
           />
         )}
 

@@ -33,10 +33,27 @@ docker compose ps
 
 ### 1.2 在 `telegram-assistant` 中启用旁路配置
 
-在 `telegram-assistant` 项目根目录 `.env` 中新增（或取消注释）以下配置。**切勿将 `DIFY_API_KEY` 写入前端代码或数据库**：
+#### 方式一（推荐 / 首选）：后台「系统设置 → AI 诊断接入」可视化配置（零重启即时生效）
+
+直接登录后台，前往 **系统设置（`/system-settings?tab=ai-diagnosis`）→「AI 诊断接入」**（或从 `/logs` AI 诊断抽屉点击「前往系统设置配置」直达）：
+
+1. 填写 **Dify API Base URL**（自动去尾斜杠并补齐 `/v1`，内置防 SSRF 护栏，放行 Dify Cloud 与本机/Docker 地址）：
+   - Dify Cloud：`https://api.dify.ai/v1`
+   - 容器访问宿主机 Dify：`http://host.docker.internal:18088/v1`
+   - 本机非容器运行 uvicorn：`http://127.0.0.1:18088/v1`
+   - 同 Docker Bridge 网络服务名：`http://dify-nginx:80/v1`
+2. 填写 **Dify Workflow App API Key**（服务端使用 Fernet 加密存入 `system_settings` 表，页面仅回显脱敏掩码，留空保存可保留原密钥，支持显式清空或从 `.env` 恢复）。
+3. 按需调整单次超时（5~120 秒，默认 45）、最大日志条数（1~100，默认 30）与脱敏字符预算（4000~60000，默认 24000）。
+4. 点击 **「测试连通性」** 验证网络与 API Key 鉴权（只读探测 `GET /parameters`，零 LLM Token 消耗），点击 **「保存 AI 诊断设置」** 并拨动顶部 **「启用 AI 日志诊断」** 总开关即可**零重启即时生效**。
+
+**一键关闭 / 回滚**：在「系统设置 → AI 诊断接入」拨动顶部开关关闭即可秒级停用，原有发送日志与核心调度 100% 不受影响。
+
+#### 方式二（备选 / 初始默认兜底）：通过 `.env` 环境变量配置
+
+在未在后台「系统设置 → AI 诊断接入」保存过配置前，系统会自动读取项目根目录 `.env` 中的 `DIFY_*` 作为默认兜底（一旦在后台保存，则以数据库运行时配置为准）：
 
 ```dotenv
-# ── Dify Workflow 发送日志 AI 失败诊断（外挂旁路） ──
+# ── Dify Workflow 发送日志 AI 失败诊断（外挂旁路，后台未保存时的默认兜底） ──
 DIFY_ENABLED=true
 
 # 场景 A：telegram-assistant 运行在 Docker 容器中，Dify 暴露在宿主机 18088 端口
@@ -58,13 +75,11 @@ DIFY_MAX_CHARS=24000
 
 > **Linux 宿主机注意**：Linux Docker 引擎若需在容器内访问 `host.docker.internal`，可在 `docker-compose.override.yml` 的 `app` 服务下添加 `extra_hosts: ["host.docker.internal:host-gateway"]`，或直接让两个 Compose 接入同一个外置 Docker Bridge 网络并用容器服务名访问（例如 `http://dify-nginx:80/v1`）。
 
-修改 `.env` 后必须**重建** `app` 容器以刷新环境变量（`docker compose restart` 不会重载 `.env`）：
+若仅通过 `.env` 方式配置，修改 `.env` 后需**重建** `app` 容器以刷新环境变量（`docker compose restart` 不会重载 `.env`）：
 
 ```bash
 docker compose up -d --force-recreate app
 ```
-
-**一键关闭 / 回滚**：将 `.env` 中 `DIFY_ENABLED=false` 并重新执行 `docker compose up -d --force-recreate app` 即可秒级切回未启用态，原有发送日志与核心调度 100% 不受影响。
 
 ---
 
@@ -154,7 +169,7 @@ docker compose up -d --force-recreate app
    - 变量名：`result`（后端同时兼容 `json_output` / `output` / `text` / `answer` 或原生 5 字段直出）
    - 变量值：选择 `LLM` 节点的 `text` 输出
 2. 点击右上角 **发布**（Publish）生效；
-3. 进入左侧 **访问 API** 页面，点击 **API 密钥** -> **创建密钥**，复制 `app-...` 填入 `telegram-assistant` 的 `.env` 中 `DIFY_API_KEY`。
+3. 进入左侧 **访问 API** 页面，点击 **API 密钥** -> **创建密钥**，复制 `app-...` 填入后台 **系统设置 → AI 诊断接入** 中的 Dify API Key（或在 `.env` 中配置 `DIFY_API_KEY` 作为初始默认兜底）。
 
 ---
 
@@ -196,14 +211,15 @@ docker compose up -d --force-recreate app
 
 ## 4. 端到端联调与验证清单（上线前检查）
 
-完成 Dify 启动与 `.env` 配置后，在 `telegram-assistant` 后台进入 **发送日志（`/logs`）** 逐项验证：
+完成 Dify 启动与后台「系统设置 → AI 诊断接入」（或 `.env` 默认兜底）配置后，在 `telegram-assistant` 后台进入 **发送日志（`/logs`）** 逐项验证：
 
 | 检查项 | 操作步骤 | 验收预期 | 结果 |
 | --- | --- | --- | --- |
-| **1. 未启用态降级** | 保持 `DIFY_ENABLED=false`，打开 `/logs` 点击「AI 失败诊断」 | Drawer 展示「AI 辅助诊断，仅供参考」横幅与 `.env` 配置说明，发起按钮禁用，原有日志列表/筛选/删除完全正常 | [ ] |
-| **2. 诊断准确度（3 类场景）** | 启用 `DIFY_ENABLED=true`，分别针对发送失败、正则提取失败、限流失败日志触发诊断 | 5 段结构化卡片准确归纳根因、`evidence_log_ids` 真实存在、给出可操作排查步骤与不确定项提示 | [ ] |
-| **3. JSON 输出稳定性** | 对同组失败日志连续触发 5 次诊断 | 5/5 次均返回 `status=ok` 且正常渲染 5 段结构化卡片（或极少数非标输出自动被后端围栏/大括号容错修复） | [ ] |
-| **4. 单次响应耗时** | 记录 5 次诊断在 Drawer 中展示的 `耗时` 标签与后端日志 `elapsed_ms` | 常规模型下响应耗时满足预期（建议 `< 30s`，不超过 `DIFY_TIMEOUT_SECONDS` 且远低于前端/Nginx `130s`） | [ ] |
-| **5. 脱敏核查** | 查看 Dify 控制台 ->「日志与标注」中该 Workflow 实际收到的 `logs_payload` | 账号显示为 `账号#<id>`、群组显示为 `群组#<id>`，无手机号、无真人 `@username`、无 `chat_id`/邀请链接/Token/密钥、`snapshot_json` | [ ] |
-| **6. 错误 Key / 断网 / 超时降级** | 分别配置错误 `DIFY_API_KEY`、停止 Dify 容器、或临时调小 `DIFY_TIMEOUT_SECONDS=5` | 页面不报 500 崩溃，Drawer 清晰展示对应降级原因标签（`Dify 接口异常`/`网络不可达`/`请求超时`），原有发送日志与调度 100% 正常运行 | [ ] |
-| **7. 轮询暂停与恢复** | 打开 Drawer 后打开浏览器 DevTools Network 观察 >6 秒，关闭 Drawer 后再观察 >6 秒 | Drawer 打开期间零 `/api/logs` 自动刷新请求；关闭后恢复每 5 秒刷新 | [ ] |
+| **1. 未启用态降级与直达引导** | 保持未启用态，打开 `/logs` 点击「AI 失败诊断」 | Drawer 展示「AI 辅助诊断，仅供参考」横幅与「前往系统设置配置」直达按钮，发起按钮禁用，原有日志列表/筛选/删除完全正常 | [ ] |
+| **2. 后台配置、连通性测试与一键启停** | 在 `/system-settings?tab=ai-diagnosis` 填入 Base URL 与 API Key，点击「测试连通性」、保存并拨动顶部开关 | 连通性测试返回通过与耗时；保存后 API Key 仅展示脱敏掩码；拨动顶部开关零重启即时生效 | [ ] |
+| **3. 诊断准确度（3 类场景）** | 启用 AI 诊断，分别针对发送失败、正则提取失败、限流失败日志触发诊断 | 5 段结构化卡片准确归纳根因、`evidence_log_ids` 真实存在、给出可操作排查步骤与不确定项提示 | [ ] |
+| **4. JSON 输出稳定性** | 对同组失败日志连续触发 5 次诊断 | 5/5 次均返回 `status=ok` 且正常渲染 5 段结构化卡片（或极少数非标输出自动被后端围栏/大括号容错修复） | [ ] |
+| **5. 单次响应耗时** | 记录 5 次诊断在 Drawer 中展示的 `耗时` 标签与后端日志 `elapsed_ms` | 常规模型下响应耗时满足预期（建议 `< 30s`，不超过 `DIFY_TIMEOUT_SECONDS` 且远低于前端/Nginx `130s`） | [ ] |
+| **6. 脱敏核查** | 查看 Dify 控制台 ->「日志与标注」中该 Workflow 实际收到的 `logs_payload` | 账号显示为 `账号#<id>`、群组显示为 `群组#<id>`，无手机号、无真人 `@username`、无 `chat_id`/邀请链接/Token/密钥、`snapshot_json` | [ ] |
+| **7. 错误 Key / 断网 / 超时降级** | 分别配置错误 API Key、停止 Dify 容器、或临时调小超时为 5 秒 | 页面不报 500 崩溃，Drawer 清晰展示对应降级原因标签（`Dify 接口异常`/`网络不可达`/`请求超时`），原有发送日志与调度 100% 正常运行 | [ ] |
+| **8. 轮询暂停与恢复** | 打开 Drawer 后打开浏览器 DevTools Network 观察 >6 秒，关闭 Drawer 后再观察 >6 秒 | Drawer 打开期间零 `/api/logs` 自动刷新请求；关闭后恢复每 5 秒刷新 | [ ] |

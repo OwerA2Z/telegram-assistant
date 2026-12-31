@@ -1,9 +1,11 @@
 import math
-from typing import Optional
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator, model_validator
 from pydantic_core import PydanticCustomError
+
+from app.services.dify_client import validate_and_normalize_dify_base_url
 
 
 class TelegramTaskQueueSettingsUpdate(BaseModel):
@@ -270,3 +272,190 @@ class LoggingSettingsUpdate(BaseModel):
 
 class LoggingSettingsOut(LoggingConfigValues):
     env_defaults: LoggingConfigValues
+
+
+# ── AI Diagnosis (Dify Workflow) ─────────────────────────────────
+
+
+class AiDiagnosisEnvDefaults(BaseModel):
+    dify_enabled: bool = False
+    dify_base_url: str = ""
+    has_api_key: bool = False
+    dify_timeout_seconds: int = Field(default=45, ge=5, le=120)
+    dify_max_logs: int = Field(default=30, ge=1, le=100)
+    dify_max_chars: int = Field(default=24000, ge=4000, le=60000)
+
+
+class AiDiagnosisSettingsOut(BaseModel):
+    dify_enabled: bool
+    dify_base_url: str
+    has_api_key: bool
+    api_key_masked: str
+    api_key_decrypt_error: bool = False
+    configured: bool
+    dify_timeout_seconds: int = Field(ge=5, le=120)
+    dify_max_logs: int = Field(ge=1, le=100)
+    dify_max_chars: int = Field(ge=4000, le=60000)
+    source: Literal["db", "env"]
+    env_defaults: AiDiagnosisEnvDefaults
+
+
+def _validate_dify_base_url_value(v, *, allow_empty: bool = True) -> str:
+    if v is None:
+        return ""
+    if not isinstance(v, str):
+        raise ValueError("Dify Base URL 必须为字符串")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in v):
+        raise ValueError("Dify Base URL 不能包含控制字符或换行符")
+    cleaned = v.strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError("Dify Base URL 不能为空")
+    normalized, err = validate_and_normalize_dify_base_url(v)
+    if not normalized:
+        raise ValueError(err or "Dify Base URL 格式非法或目标地址被安全策略禁止")
+    return normalized
+
+
+def _validate_dify_api_key_value(v) -> Optional[str]:
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise PydanticCustomError(
+            "dify_api_key_invalid",
+            "DIFY_API_KEY 格式非法（需为 8 ~ 256 位不含空白字符的可见 ASCII 字符串）",
+        )
+    if v == "":
+        # 留空表示保持原密钥不变
+        return None
+    if len(v) < 8 or len(v) > 256 or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in v):
+        # 严禁在错误文案中回显原始敏感输入
+        raise PydanticCustomError(
+            "dify_api_key_invalid",
+            "DIFY_API_KEY 格式非法（需为 8 ~ 256 位不含空白字符的可见 ASCII 字符串）",
+        )
+    return v
+
+
+class AiDiagnosisSettingsUpdate(BaseModel):
+    dify_enabled: StrictBool
+    dify_base_url: str = ""
+    dify_api_key: Optional[str] = None
+    clear_api_key: StrictBool = False
+    restore_api_key_from_env: StrictBool = False
+    dify_timeout_seconds: StrictInt = Field(ge=5, le=120)
+    dify_max_logs: StrictInt = Field(ge=1, le=100)
+    dify_max_chars: StrictInt = Field(ge=4000, le=60000)
+
+    @field_validator("dify_base_url", mode="before")
+    @classmethod
+    def validate_dify_base_url(cls, v):
+        return _validate_dify_base_url_value(v, allow_empty=True)
+
+    @field_validator("dify_api_key", mode="before")
+    @classmethod
+    def validate_dify_api_key(cls, v):
+        return _validate_dify_api_key_value(v)
+
+    @model_validator(mode="after")
+    def validate_api_key_actions_exclusive(self):
+        actions = sum(
+            [
+                self.dify_api_key is not None,
+                bool(self.clear_api_key),
+                bool(self.restore_api_key_from_env),
+            ]
+        )
+        if actions > 1:
+            raise PydanticCustomError(
+                "dify_api_key_conflict",
+                "设置新 DIFY_API_KEY、清空密钥与从环境变量恢复三项操作互斥，不能同时指定",
+            )
+        return self
+
+
+class AiDiagnosisSettingsPatch(BaseModel):
+    """CR-03：局部更新契约，仅修改显式传入的目标字段，避免多页签并发提交时用过期基线覆盖其他字段。"""
+
+    dify_enabled: Optional[StrictBool] = None
+    dify_base_url: Optional[str] = None
+    dify_api_key: Optional[str] = None
+    clear_api_key: StrictBool = False
+    restore_api_key_from_env: StrictBool = False
+    dify_timeout_seconds: Optional[StrictInt] = Field(default=None, ge=5, le=120)
+    dify_max_logs: Optional[StrictInt] = Field(default=None, ge=1, le=100)
+    dify_max_chars: Optional[StrictInt] = Field(default=None, ge=4000, le=60000)
+
+    @field_validator("dify_base_url", mode="before")
+    @classmethod
+    def validate_optional_dify_base_url(cls, v):
+        if v is None:
+            return None
+        return _validate_dify_base_url_value(v, allow_empty=True)
+
+    @field_validator("dify_api_key", mode="before")
+    @classmethod
+    def validate_optional_dify_api_key(cls, v):
+        return _validate_dify_api_key_value(v)
+
+    @model_validator(mode="after")
+    def validate_patch_actions(self):
+        key_actions = sum(
+            [
+                self.dify_api_key is not None,
+                bool(self.clear_api_key),
+                bool(self.restore_api_key_from_env),
+            ]
+        )
+        if key_actions > 1:
+            raise PydanticCustomError(
+                "dify_api_key_conflict",
+                "设置新 DIFY_API_KEY、清空密钥与从环境变量恢复三项操作互斥，不能同时指定",
+            )
+        has_any_field = any(
+            [
+                self.dify_enabled is not None,
+                self.dify_base_url is not None,
+                self.dify_api_key is not None,
+                bool(self.clear_api_key),
+                bool(self.restore_api_key_from_env),
+                self.dify_timeout_seconds is not None,
+                self.dify_max_logs is not None,
+                self.dify_max_chars is not None,
+            ]
+        )
+        if not has_any_field:
+            raise ValueError("至少需要指定一项待更新的 AI 诊断配置字段")
+        return self
+
+
+class AiDiagnosisTestRequest(BaseModel):
+    dify_base_url: Optional[str] = None
+    dify_api_key: Optional[str] = None
+    timeout_seconds: Optional[StrictInt] = Field(default=None, ge=5, le=120)
+
+    @field_validator("dify_base_url", mode="before")
+    @classmethod
+    def normalize_optional_base_url(cls, v):
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("Dify Base URL 必须为字符串")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in v):
+            raise ValueError("Dify Base URL 不能包含控制字符或换行符")
+        return v.strip()
+
+    @field_validator("dify_api_key", mode="before")
+    @classmethod
+    def validate_optional_api_key(cls, v):
+        return _validate_dify_api_key_value(v)
+
+
+class AiDiagnosisTestResultOut(BaseModel):
+    ok: bool
+    http_status: Optional[int] = None
+    elapsed_ms: int = 0
+    normalized_base_url: str = ""
+    message: str
+    error_code: Optional[str] = None

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import ipaddress
 import json
 import re
+import socket
 import time
 from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
@@ -31,6 +33,25 @@ _STRUCTURED_KEYS = frozenset(
     }
 )
 _PREFERRED_OUTPUT_KEYS = ("result", "json_output", "output", "text", "answer")
+_HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$")
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+        "metadata.tencentyun.com",
+        "metadata.aliyun.internal",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+_BLOCKED_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("100.100.100.200"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+_MAX_CONNECTION_TEST_TIMEOUT_SECONDS = 10.0
 
 
 @dataclass
@@ -44,23 +65,135 @@ class DifyDiagnosisOutcome:
     raw_output_preview: Optional[str] = None
 
 
-def normalize_dify_base_url(raw_url: Optional[str]) -> Optional[str]:
-    """仅允许 http/https 且具备合法主机的地址，去除尾斜杠并归一化 /v1 前缀。"""
+@dataclass
+class DifyConnectionTestOutcome:
+    ok: bool
+    http_status: Optional[int]
+    elapsed_ms: int
+    normalized_base_url: str
+    message: str
+    error_code: Optional[str] = None
+
+
+def _parse_static_ip(host_for_ip: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """纯静态解析 IP 字面量（含 IPv4 映射 IPv6 与数字/八进制/十六进制 IPv4 简写），绝不触发 DNS 解析。"""
+    try:
+        ip = ipaddress.ip_address(host_for_ip)
+    except ValueError:
+        try:
+            packed = socket.inet_aton(host_for_ip)
+            ip = ipaddress.IPv4Address(packed)
+        except OSError:
+            return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_valid_non_ip_hostname(normalized_hostname: str) -> bool:
+    """校验已剥离单根点的非 IP 主机名（支持标准域名、localhost、host.docker.internal 及 Docker 服务名，拒绝空标签/双点/非法字符）。"""
+    if (
+        not normalized_hostname
+        or len(normalized_hostname) > 253
+        or normalized_hostname.startswith(".")
+        or normalized_hostname.endswith(".")
+    ):
+        return False
+    labels = normalized_hostname.split(".")
+    for label in labels:
+        if not label or len(label) > 63:
+            return False
+        if not _HOSTNAME_LABEL_RE.match(label):
+            return False
+    return True
+
+
+def validate_and_normalize_dify_base_url(
+    raw_url: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """
+    静态校验并归一化 Dify Base URL：
+    - 仅允许 http/https，在原始输入先拒绝控制字符/换行符，再拒绝空白、嵌入式凭据、查询参数与锚点；
+    - 先拒绝多余尾点，再对单根点统一规范化后分类校验静态 IP 字面量与规范非 IP 主机名/标签；
+    - 静态拦截云平台元数据主机名/IP、链路本地地址（169.254.0.0/16、fe80::/10）、0.0.0.0/:: 及组播地址（含 IPv4 映射 IPv6 与单根点形态）；
+    - 放行公网域名/FQDN/IP、localhost、127.0.0.1、::1、host.docker.internal 及 Docker 服务名/私有内网；
+    - 自动去除尾斜杠并补齐 /v1。
+    """
     if not raw_url or not isinstance(raw_url, str):
-        return None
+        return None, "Dify Base URL 不能为空"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+        return None, "Dify Base URL 不能包含控制字符或换行符"
     cleaned = raw_url.strip()
-    if not cleaned or any(ch.isspace() for ch in cleaned):
-        return None
-    parsed = urlsplit(cleaned)
+    if not cleaned:
+        return None, "Dify Base URL 不能为空"
+    if any(ch.isspace() for ch in cleaned):
+        return None, "Dify Base URL 不能包含空白字符"
+
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None, "Dify Base URL 格式非法"
+
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
-        return None
+        return None, "Dify Base URL 仅支持 http:// 或 https:// 协议"
+    if parsed.username is not None or parsed.password is not None:
+        return None, "Dify Base URL 禁止包含嵌入式用户名或密码凭据"
+    if parsed.query or parsed.fragment:
+        return None, "Dify Base URL 不能包含查询参数或锚点（? / #）"
     if not parsed.netloc or not parsed.hostname:
-        return None
+        return None, "Dify Base URL 缺少合法主机名"
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, "Dify Base URL 端口号非法（需为 1 ~ 65535）"
+    if port is not None and (port < 1 or port > 65535):
+        return None, "Dify Base URL 端口号非法（需为 1 ~ 65535）"
+
+    raw_hostname = parsed.hostname.strip()
+    if not raw_hostname:
+        return None, "Dify Base URL 缺少合法主机名"
+
+    host_lower = raw_hostname.lower()
+    # CR-05：先拒绝多余尾点，再对单根点统一规范化后执行静态 IP 分类与元数据域名校验
+    if host_lower == "." or host_lower.endswith(".."):
+        return None, "Dify Base URL 主机名格式非法"
+    normalized_host = host_lower[:-1] if host_lower.endswith(".") else host_lower
+    if not normalized_host:
+        return None, "Dify Base URL 缺少合法主机名"
+
+    host_for_ip = normalized_host.split("%", 1)[0]
+    static_ip = _parse_static_ip(host_for_ip)
+    if static_ip is not None:
+        if static_ip.is_unspecified:
+            return None, "Dify Base URL 禁止指向未指定地址（0.0.0.0 / ::）"
+        if static_ip.is_link_local:
+            return None, "Dify Base URL 禁止指向链路本地或云元数据地址（169.254.0.0/16 / fe80::/10）"
+        if static_ip in _BLOCKED_METADATA_IPS:
+            return None, "Dify Base URL 禁止指向云平台元数据服务地址"
+        if static_ip.is_multicast:
+            return None, "Dify Base URL 禁止指向组播地址"
+    else:
+        if "[" in parsed.netloc or "]" in parsed.netloc:
+            return None, "Dify Base URL IPv6 地址格式非法"
+        if not _is_valid_non_ip_hostname(normalized_host):
+            return None, "Dify Base URL 主机名格式非法"
+        if normalized_host in _BLOCKED_METADATA_HOSTS:
+            return None, "Dify Base URL 禁止指向云平台元数据服务地址"
+
+    host_part = f"[{raw_hostname}]" if ":" in raw_hostname else raw_hostname
+    host_port = f"{host_part}:{port}" if port is not None else host_part
     path = (parsed.path or "").rstrip("/")
     if not path.endswith("/v1"):
         path = f"{path}/v1"
-    return f"{scheme}://{parsed.netloc}{path}"
+    return f"{scheme}://{host_port}{path}", None
+
+
+def normalize_dify_base_url(raw_url: Optional[str]) -> Optional[str]:
+    """仅允许通过静态安全校验的 http/https 地址，去除尾斜杠并归一化 /v1 前缀。"""
+    normalized, _ = validate_and_normalize_dify_base_url(raw_url)
+    return normalized
 
 
 def is_dify_configured(settings_obj: Settings) -> bool:
@@ -418,6 +551,7 @@ class DifyClient:
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(deadline_seconds),
                     trust_env=False,
+                    follow_redirects=False,
                 ) as client:
                     resp = await client.post(endpoint, json=request_body, headers=headers)
         except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError):
@@ -426,7 +560,7 @@ class DifyClient:
                 status="degraded",
                 elapsed_ms=elapsed_ms,
                 degraded_code="timeout",
-                degraded_message=f"Dify 诊断请求超时（超过 {timeout_seconds} 秒），请稍后重试或适当调整 DIFY_TIMEOUT_SECONDS",
+                degraded_message=f"Dify 诊断请求超时（超过 {timeout_seconds} 秒），请稍后重试或适当调整超时配置",
             )
         except httpx.HTTPError:
             elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -438,6 +572,16 @@ class DifyClient:
             )
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
+
+        if 300 <= resp.status_code < 400:
+            return DifyDiagnosisOutcome(
+                status="degraded",
+                elapsed_ms=elapsed_ms,
+                degraded_code="upstream_http_error",
+                degraded_message=(
+                    f"Dify 服务返回重定向（HTTP {resp.status_code}），出于安全策略已禁止自动跳转，请核对 Dify Base URL"
+                ),
+            )
 
         if resp.status_code >= 400:
             if resp.status_code in (401, 403):
@@ -537,6 +681,140 @@ class DifyClient:
             elapsed_ms=elapsed_ms,
             workflow_run_id=workflow_run_id_str,
             result=_sanitize_diagnosis_result(parsed_result, extra_secrets=extra_secrets),
+        )
+
+    async def test_connection(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        timeout_seconds: float = _MAX_CONNECTION_TEST_TIMEOUT_SECONDS,
+    ) -> DifyConnectionTestOutcome:
+        """只读探测 Dify 应用元信息（GET /parameters），零 LLM Token 消耗，显式禁重定向与超时硬上限 10s。"""
+        normalized_base, url_err = validate_and_normalize_dify_base_url(base_url)
+        if not normalized_base:
+            return DifyConnectionTestOutcome(
+                ok=False,
+                http_status=None,
+                elapsed_ms=0,
+                normalized_base_url="",
+                message=url_err or "Dify Base URL 格式非法或被安全策略禁止",
+                error_code="invalid_config",
+            )
+
+        cleaned_key = (api_key or "").strip()
+        if not cleaned_key:
+            return DifyConnectionTestOutcome(
+                ok=False,
+                http_status=None,
+                elapsed_ms=0,
+                normalized_base_url=normalized_base,
+                message="未检测到可用的 Dify API Key，请先输入密钥或保存后再测试连通性",
+                error_code="invalid_config",
+            )
+
+        probe_timeout = min(
+            max(float(timeout_seconds), 1.0),
+            _MAX_CONNECTION_TEST_TIMEOUT_SECONDS,
+        )
+        endpoint = f"{normalized_base}/parameters"
+        headers = {"Authorization": f"Bearer {cleaned_key}"}
+        started = time.monotonic()
+
+        try:
+            async with asyncio.timeout(probe_timeout):
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(probe_timeout),
+                    trust_env=False,
+                    follow_redirects=False,
+                ) as client:
+                    resp = await client.get(endpoint, headers=headers)
+        except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError):
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            return DifyConnectionTestOutcome(
+                ok=False,
+                http_status=None,
+                elapsed_ms=elapsed_ms,
+                normalized_base_url=normalized_base,
+                message=f"连接 Dify 超时（超过 {probe_timeout:g} 秒），请检查地址、端口与网络连通性",
+                error_code="timeout",
+            )
+        except httpx.HTTPError:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            return DifyConnectionTestOutcome(
+                ok=False,
+                http_status=None,
+                elapsed_ms=elapsed_ms,
+                normalized_base_url=normalized_base,
+                message="无法连接到 Dify 服务，请确认 Base URL、端口与容器网络可达",
+                error_code="network_error",
+            )
+
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+
+        if 300 <= resp.status_code < 400:
+            return DifyConnectionTestOutcome(
+                ok=False,
+                http_status=resp.status_code,
+                elapsed_ms=elapsed_ms,
+                normalized_base_url=normalized_base,
+                message=(
+                    f"目标地址返回重定向（HTTP {resp.status_code}），出于安全策略已禁止自动跳转，请填写最终直连 API 地址"
+                ),
+                error_code="redirect_blocked",
+            )
+
+        if resp.status_code in (401, 403):
+            return DifyConnectionTestOutcome(
+                ok=False,
+                http_status=resp.status_code,
+                elapsed_ms=elapsed_ms,
+                normalized_base_url=normalized_base,
+                message=f"Dify 鉴权失败（HTTP {resp.status_code}），请核对 Workflow App API Key 是否有效",
+                error_code="auth_failed",
+            )
+
+        if resp.status_code == 404:
+            return DifyConnectionTestOutcome(
+                ok=False,
+                http_status=404,
+                elapsed_ms=elapsed_ms,
+                normalized_base_url=normalized_base,
+                message="Dify 接口返回 404，请确认 Base URL 是否指向 Dify API 入口（如 https://api.dify.ai/v1）",
+                error_code="upstream_http_error",
+            )
+
+        if resp.status_code >= 400:
+            return DifyConnectionTestOutcome(
+                ok=False,
+                http_status=resp.status_code,
+                elapsed_ms=elapsed_ms,
+                normalized_base_url=normalized_base,
+                message=f"Dify 服务返回异常状态（HTTP {resp.status_code}），请检查 Dify 服务状态与 Workflow 发布状态",
+                error_code="upstream_http_error",
+            )
+
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return DifyConnectionTestOutcome(
+                ok=False,
+                http_status=resp.status_code,
+                elapsed_ms=elapsed_ms,
+                normalized_base_url=normalized_base,
+                message="目标地址返回 200 但响应非预期 Dify JSON，请确认 Base URL 是否指向正确的 Dify API",
+                error_code="invalid_response",
+            )
+
+        return DifyConnectionTestOutcome(
+            ok=True,
+            http_status=resp.status_code,
+            elapsed_ms=elapsed_ms,
+            normalized_base_url=normalized_base,
+            message="连接 Dify 成功，API Key 鉴权通过且应用接口可访问",
+            error_code=None,
         )
 
 

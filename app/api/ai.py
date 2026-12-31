@@ -12,11 +12,12 @@ from app.schemas.ai import (
     LogDiagnoseResponseData,
 )
 from app.services.admin_user_service import AdminUserService
-from app.services.dify_client import dify_client, is_dify_configured
+from app.services.dify_client import dify_client
 from app.services.log_diagnosis_service import (
     LogDiagnosisValidationError,
     collect_sanitized_logs_snapshot,
 )
+from app.services.system_setting_service import SystemSettingService
 from app.utils.response import error_response, success_response
 
 router = APIRouter(prefix="/api/ai", tags=["AI"])
@@ -46,14 +47,16 @@ async def get_ai_status(
     db_factory=Depends(get_db_session_factory),
 ):
     await _resolve_active_admin_user_id(payload, db_factory)
-    cfg = get_settings()
+    runtime_cfg = await SystemSettingService.get_cached_ai_diagnosis_config(
+        db_factory, env_cfg=get_settings()
+    )
     out = AiStatusOut(
-        enabled=bool(cfg.DIFY_ENABLED),
-        configured=is_dify_configured(cfg),
+        enabled=runtime_cfg.enabled,
+        configured=runtime_cfg.is_configured,
         provider="dify",
-        timeout_seconds=cfg.DIFY_TIMEOUT_SECONDS,
-        max_logs=cfg.DIFY_MAX_LOGS,
-        max_chars=cfg.DIFY_MAX_CHARS,
+        timeout_seconds=int(runtime_cfg.timeout_seconds),
+        max_logs=runtime_cfg.max_logs,
+        max_chars=runtime_cfg.max_chars,
     )
     return success_response(out.model_dump())
 
@@ -64,27 +67,45 @@ async def diagnose_logs(
     payload: dict = Depends(get_current_user),
     db_factory=Depends(get_db_session_factory),
 ):
-    # 短事务 1：校验激活管理员并立即释放连接
+    # 短事务 1：校验激活管理员并读取运行时配置后立即释放连接
     admin_user_id = await _resolve_active_admin_user_id(payload, db_factory)
-    cfg = get_settings()
+    runtime_cfg = await SystemSettingService.get_cached_ai_diagnosis_config(
+        db_factory, env_cfg=get_settings()
+    )
 
-    # 未启用或配置不完整时早退（无需查库，也不外呼 Dify）
-    if not cfg.DIFY_ENABLED:
-        return success_response(
-            LogDiagnoseResponseData(
-                status="disabled",
-                degraded_code="ai_disabled",
-                degraded_message="AI 发送日志失败诊断当前未启用，请在后端 .env 配置 DIFY_ENABLED=true 及 Dify 参数后重建服务",
-                elapsed_ms=0,
-            ).model_dump()
-        )
-
-    if not is_dify_configured(cfg):
+    # CR-01：DB 配置查询异常时严格 Fail-Closed，绝不回退旧 .env 或发起外呼
+    if runtime_cfg.config_load_error:
         return success_response(
             LogDiagnoseResponseData(
                 status="degraded",
                 degraded_code="invalid_config",
-                degraded_message="Dify 服务配置不完整或地址协议非法（仅支持 http/https），请检查 DIFY_BASE_URL 与 DIFY_API_KEY",
+                degraded_message="读取 AI 诊断配置失败（数据库暂不可用），出于安全策略已拒绝外呼，请稍后重试",
+                elapsed_ms=0,
+            ).model_dump()
+        )
+
+    # 未启用或配置不完整时早退（无需查日志表，也不外呼 Dify）
+    if not runtime_cfg.enabled:
+        return success_response(
+            LogDiagnoseResponseData(
+                status="disabled",
+                degraded_code="ai_disabled",
+                degraded_message="AI 发送日志失败诊断当前未启用，请前往「系统设置 → AI 诊断接入」开启并完成配置（也可通过后端 .env 提供默认兜底）",
+                elapsed_ms=0,
+            ).model_dump()
+        )
+
+    if not runtime_cfg.is_configured:
+        msg = (
+            "数据库中的 Dify API Key 密文无法解密，请前往「系统设置 → AI 诊断接入」重新保存密钥"
+            if runtime_cfg.api_key_decrypt_error
+            else "Dify 服务配置不完整或地址被安全策略拦截，请前往「系统设置 → AI 诊断接入」检查 Base URL 与 API Key"
+        )
+        return success_response(
+            LogDiagnoseResponseData(
+                status="degraded",
+                degraded_code="invalid_config",
+                degraded_message=msg,
                 elapsed_ms=0,
             ).model_dump()
         )
@@ -95,17 +116,17 @@ async def diagnose_logs(
             db_factory,
             owner_user_id=admin_user_id,
             request=body,
-            max_logs=cfg.DIFY_MAX_LOGS,
-            max_chars=cfg.DIFY_MAX_CHARS,
+            max_logs=runtime_cfg.max_logs,
+            max_chars=runtime_cfg.max_chars,
         )
     except LogDiagnosisValidationError as exc:
         return error_response(str(exc))
 
     # 零 DB 持锁出网调用 Dify Workflow
     outcome = await dify_client.run_log_diagnosis(
-        base_url=cfg.DIFY_BASE_URL,
-        api_key=cfg.DIFY_API_KEY,
-        timeout_seconds=cfg.DIFY_TIMEOUT_SECONDS,
+        base_url=runtime_cfg.base_url,
+        api_key=runtime_cfg.api_key,
+        timeout_seconds=runtime_cfg.timeout_seconds,
         admin_user_id=admin_user_id,
         logs_payload=prepared.logs_payload,
         scope_summary=prepared.scope_summary,

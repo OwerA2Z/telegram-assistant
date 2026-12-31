@@ -1,18 +1,25 @@
+from dataclasses import dataclass
 import math
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 from weakref import WeakKeyDictionary
 from zoneinfo import ZoneInfo
 
 from loguru import logger
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.models.system_setting import SystemSetting
 from app.schemas.system_setting import (
     ALLOWED_LOG_LEVELS,
+    AiDiagnosisEnvDefaults,
+    AiDiagnosisSettingsOut,
+    AiDiagnosisSettingsPatch,
+    AiDiagnosisSettingsUpdate,
     AppGeneralEnvDefaults,
     AppGeneralSettingsOut,
     AppGeneralSettingsUpdate,
@@ -32,6 +39,7 @@ from app.schemas.system_setting import (
     WorkerSettingsOut,
     WorkerSettingsUpdate,
 )
+from app.services.dify_client import normalize_dify_base_url
 from app.services.session_store import decrypt_secret, encrypt_secret
 
 # ── 统一安全默认值与边界（全链路唯一事实源，与 PUT 强校验边界一致） ──
@@ -70,6 +78,12 @@ SAFE_REGEX_TEST_TIMEOUT = 1.5
 SAFE_LOG_LEVEL = "INFO"
 SAFE_LOG_RETENTION_DAYS = 30
 
+SAFE_DIFY_ENABLED = False
+SAFE_DIFY_BASE_URL = ""
+SAFE_DIFY_TIMEOUT_SECONDS = 45
+SAFE_DIFY_MAX_LOGS = 30
+SAFE_DIFY_MAX_CHARS = 24000
+
 SETTINGS_CACHE_TTL_SECONDS = 3.0
 RATE_LIMIT_CACHE_TTL_SECONDS = SETTINGS_CACHE_TTL_SECONDS
 
@@ -97,6 +111,29 @@ _playbook_engine_cache_epoch: int = 0
 _logging_cache: WeakKeyDictionary[object, tuple[dict[str, Any], float]] = WeakKeyDictionary()
 _logging_fallback_cache: dict[int, tuple[dict[str, Any], float]] = {}
 _logging_cache_epoch: int = 0
+
+_ai_diagnosis_cache: WeakKeyDictionary[object, tuple[dict[str, Any], float]] = WeakKeyDictionary()
+_ai_diagnosis_fallback_cache: dict[int, tuple[dict[str, Any], float]] = {}
+_ai_diagnosis_cache_epoch: int = 0
+
+
+@dataclass(frozen=True)
+class RuntimeAiDiagnosisConfig:
+    enabled: bool
+    base_url: str
+    api_key: str
+    timeout_seconds: int | float
+    max_logs: int
+    max_chars: int
+    api_key_decrypt_error: bool = False
+    config_load_error: bool = False
+    source: Literal["db", "env"] = "env"
+
+    @property
+    def is_configured(self) -> bool:
+        if self.config_load_error or self.api_key_decrypt_error:
+            return False
+        return bool(normalize_dify_base_url(self.base_url) and (self.api_key or "").strip())
 
 
 class TelegramApiCredentialError(ValueError):
@@ -499,6 +536,55 @@ def normalize_logging_from_env(env_cfg: Any) -> LoggingConfigValues:
     )
 
 
+def _normalize_bool_value(raw: Any, *, fallback: bool, source: str) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in _TRUE_STRINGS:
+            return True
+        if cleaned in _FALSE_STRINGS:
+            return False
+    logger.warning(f"Invalid bool from {source}: {raw!r}, falling back to {fallback}")
+    return fallback
+
+
+def normalize_ai_diagnosis_env_defaults(env_cfg: Any) -> AiDiagnosisEnvDefaults:
+    raw_url = getattr(env_cfg, "DIFY_BASE_URL", SAFE_DIFY_BASE_URL)
+    normalized_url = normalize_dify_base_url(raw_url) or ""
+    raw_key = (getattr(env_cfg, "DIFY_API_KEY", "") or "").strip()
+    return AiDiagnosisEnvDefaults(
+        dify_enabled=_normalize_bool_value(
+            getattr(env_cfg, "DIFY_ENABLED", SAFE_DIFY_ENABLED),
+            fallback=SAFE_DIFY_ENABLED,
+            source="env.DIFY_ENABLED",
+        ),
+        dify_base_url=normalized_url,
+        has_api_key=bool(raw_key),
+        dify_timeout_seconds=_normalize_bounded_int(
+            getattr(env_cfg, "DIFY_TIMEOUT_SECONDS", SAFE_DIFY_TIMEOUT_SECONDS),
+            min_value=5,
+            max_value=120,
+            fallback=SAFE_DIFY_TIMEOUT_SECONDS,
+            source="env.DIFY_TIMEOUT_SECONDS",
+        ),
+        dify_max_logs=_normalize_bounded_int(
+            getattr(env_cfg, "DIFY_MAX_LOGS", SAFE_DIFY_MAX_LOGS),
+            min_value=1,
+            max_value=100,
+            fallback=SAFE_DIFY_MAX_LOGS,
+            source="env.DIFY_MAX_LOGS",
+        ),
+        dify_max_chars=_normalize_bounded_int(
+            getattr(env_cfg, "DIFY_MAX_CHARS", SAFE_DIFY_MAX_CHARS),
+            min_value=4000,
+            max_value=60000,
+            fallback=SAFE_DIFY_MAX_CHARS,
+            source="env.DIFY_MAX_CHARS",
+        ),
+    )
+
+
 def _resolve_cache_key(db_factory: Any) -> object:
     kw = getattr(db_factory, "kw", None)
     if isinstance(kw, dict) and kw.get("bind") is not None:
@@ -576,6 +662,14 @@ class SystemSettingService:
     # ── Logging ──
     LOG_LEVEL = "log_level"
     LOG_RETENTION_DAYS = "log_retention_days"
+
+    # ── AI Diagnosis (Dify Workflow) ──
+    DIFY_ENABLED = "dify_enabled"
+    DIFY_BASE_URL = "dify_base_url"
+    DIFY_API_KEY = "dify_api_key"
+    DIFY_TIMEOUT_SECONDS = "dify_timeout_seconds"
+    DIFY_MAX_LOGS = "dify_max_logs"
+    DIFY_MAX_CHARS = "dify_max_chars"
 
     QUEUE_DEFAULTS = {
         TELEGRAM_TASK_QUEUE_DELAY_MIN: ("0", "同账号任务排队时的最小随机等待秒数"),
@@ -657,6 +751,23 @@ class SystemSettingService:
     LOGGING_DESCRIPTIONS = {
         LOG_LEVEL: "应用运行日志输出级别（DEBUG/INFO/WARNING/ERROR）",
         LOG_RETENTION_DAYS: "本地滚动日志文件保留天数（1~365）",
+    }
+
+    AI_DIAGNOSIS_KEYS = (
+        DIFY_ENABLED,
+        DIFY_BASE_URL,
+        DIFY_API_KEY,
+        DIFY_TIMEOUT_SECONDS,
+        DIFY_MAX_LOGS,
+        DIFY_MAX_CHARS,
+    )
+    AI_DIAGNOSIS_DESCRIPTIONS = {
+        DIFY_ENABLED: "是否启用发送日志 Dify Workflow AI 失败诊断（true/false）",
+        DIFY_BASE_URL: "Dify API Base URL（仅允许 http/https，归一化至 /v1）",
+        DIFY_API_KEY: "Dify Workflow App API Key（Fernet 加密存储，空串表示已清空）",
+        DIFY_TIMEOUT_SECONDS: "AI 诊断单次外呼超时时间（秒，5~120）",
+        DIFY_MAX_LOGS: "单次 AI 诊断最多纳入日志条数（1~100）",
+        DIFY_MAX_CHARS: "单次 AI 诊断脱敏载荷最大字符预算（4000~60000）",
     }
 
     # ── 分组独立幂等种子（仅对 DB 缺失键写入，已存在键含显式清空态绝不覆写） ──
@@ -1710,6 +1821,453 @@ class SystemSettingService:
         _logging_cache.clear()
         _logging_fallback_cache.clear()
 
+    # ── AI Diagnosis (Dify Workflow，惰性落库 + 三态加密托管) ──
+
+    @staticmethod
+    async def _ensure_ai_diagnosis_rows_for_write(
+        db: AsyncSession, *, env_cfg: Any = None
+    ) -> None:
+        """
+        仅在管理员首次写入 AI 诊断配置时调用（不进 ensure_defaults，保持 D1 惰性落库）。
+        使用方言兼容的 ON CONFLICT DO NOTHING 幂等补齐缺失键，防止并发首写主键冲突。
+        """
+        cfg = env_cfg if env_cfg is not None else get_settings()
+        env_defaults = normalize_ai_diagnosis_env_defaults(cfg)
+        raw_env_key = (getattr(cfg, "DIFY_API_KEY", "") or "").strip()
+
+        seed_rows = [
+            {
+                "key": SystemSettingService.DIFY_ENABLED,
+                "value": "true" if env_defaults.dify_enabled else "false",
+                "description": SystemSettingService.AI_DIAGNOSIS_DESCRIPTIONS[
+                    SystemSettingService.DIFY_ENABLED
+                ],
+            },
+            {
+                "key": SystemSettingService.DIFY_BASE_URL,
+                "value": env_defaults.dify_base_url,
+                "description": SystemSettingService.AI_DIAGNOSIS_DESCRIPTIONS[
+                    SystemSettingService.DIFY_BASE_URL
+                ],
+            },
+            {
+                "key": SystemSettingService.DIFY_API_KEY,
+                "value": encrypt_secret(raw_env_key) if raw_env_key else "",
+                "description": SystemSettingService.AI_DIAGNOSIS_DESCRIPTIONS[
+                    SystemSettingService.DIFY_API_KEY
+                ],
+            },
+            {
+                "key": SystemSettingService.DIFY_TIMEOUT_SECONDS,
+                "value": str(env_defaults.dify_timeout_seconds),
+                "description": SystemSettingService.AI_DIAGNOSIS_DESCRIPTIONS[
+                    SystemSettingService.DIFY_TIMEOUT_SECONDS
+                ],
+            },
+            {
+                "key": SystemSettingService.DIFY_MAX_LOGS,
+                "value": str(env_defaults.dify_max_logs),
+                "description": SystemSettingService.AI_DIAGNOSIS_DESCRIPTIONS[
+                    SystemSettingService.DIFY_MAX_LOGS
+                ],
+            },
+            {
+                "key": SystemSettingService.DIFY_MAX_CHARS,
+                "value": str(env_defaults.dify_max_chars),
+                "description": SystemSettingService.AI_DIAGNOSIS_DESCRIPTIONS[
+                    SystemSettingService.DIFY_MAX_CHARS
+                ],
+            },
+        ]
+
+        bind = db.get_bind()
+        dialect_name = bind.dialect.name if bind is not None else ""
+        if dialect_name == "postgresql":
+            stmt = (
+                pg_insert(SystemSetting)
+                .values(seed_rows)
+                .on_conflict_do_nothing(index_elements=["key"])
+            )
+            await db.execute(stmt)
+        elif dialect_name == "sqlite":
+            stmt = (
+                sqlite_insert(SystemSetting)
+                .values(seed_rows)
+                .on_conflict_do_nothing(index_elements=["key"])
+            )
+            await db.execute(stmt)
+        else:
+            for row in seed_rows:
+                existing = await db.get(SystemSetting, row["key"])
+                if existing is None:
+                    db.add(SystemSetting(**row))
+        await db.flush()
+
+    @staticmethod
+    async def get_ai_diagnosis_overrides(
+        db: AsyncSession, *, env_cfg: Any = None
+    ) -> dict[str, Any]:
+        """严格纯只读（零 add / 零 flush）。空表返回 {} 以保持 .env 兜底及既有测试兼容。"""
+        result = await db.execute(
+            select(SystemSetting.key, SystemSetting.value).where(
+                SystemSetting.key.in_(SystemSettingService.AI_DIAGNOSIS_KEYS)
+            )
+        )
+        rows = {key: value for key, value in result.all()}
+        if not rows:
+            return {}
+
+        cfg = env_cfg if env_cfg is not None else get_settings()
+        env_defaults = normalize_ai_diagnosis_env_defaults(cfg)
+        overrides: dict[str, Any] = {}
+
+        if SystemSettingService.DIFY_ENABLED in rows:
+            overrides["dify_enabled"] = _normalize_bool_value(
+                rows[SystemSettingService.DIFY_ENABLED],
+                fallback=env_defaults.dify_enabled,
+                source=f"db.{SystemSettingService.DIFY_ENABLED}",
+            )
+        if SystemSettingService.DIFY_BASE_URL in rows:
+            raw_url = (rows[SystemSettingService.DIFY_BASE_URL] or "").strip()
+            if not raw_url:
+                overrides["dify_base_url"] = ""
+            else:
+                normalized = normalize_dify_base_url(raw_url)
+                if normalized is None:
+                    logger.warning(
+                        f"Invalid or blocked dify_base_url in db.{SystemSettingService.DIFY_BASE_URL}, treating as unconfigured"
+                    )
+                    overrides["dify_base_url"] = ""
+                else:
+                    overrides["dify_base_url"] = normalized
+        if SystemSettingService.DIFY_API_KEY in rows:
+            # 保留原始 DB 值（"" 表示显式清空，非空表示 Fernet 密文）
+            overrides["dify_api_key_raw"] = rows[SystemSettingService.DIFY_API_KEY] or ""
+        if SystemSettingService.DIFY_TIMEOUT_SECONDS in rows:
+            overrides["dify_timeout_seconds"] = _normalize_bounded_int(
+                rows[SystemSettingService.DIFY_TIMEOUT_SECONDS],
+                min_value=5,
+                max_value=120,
+                fallback=env_defaults.dify_timeout_seconds,
+                source=f"db.{SystemSettingService.DIFY_TIMEOUT_SECONDS}",
+            )
+        if SystemSettingService.DIFY_MAX_LOGS in rows:
+            overrides["dify_max_logs"] = _normalize_bounded_int(
+                rows[SystemSettingService.DIFY_MAX_LOGS],
+                min_value=1,
+                max_value=100,
+                fallback=env_defaults.dify_max_logs,
+                source=f"db.{SystemSettingService.DIFY_MAX_LOGS}",
+            )
+        if SystemSettingService.DIFY_MAX_CHARS in rows:
+            overrides["dify_max_chars"] = _normalize_bounded_int(
+                rows[SystemSettingService.DIFY_MAX_CHARS],
+                min_value=4000,
+                max_value=60000,
+                fallback=env_defaults.dify_max_chars,
+                source=f"db.{SystemSettingService.DIFY_MAX_CHARS}",
+            )
+        return overrides
+
+    @staticmethod
+    def _build_runtime_ai_diagnosis_config(
+        overrides: dict[str, Any], *, env_cfg: Any = None
+    ) -> RuntimeAiDiagnosisConfig:
+        cfg = env_cfg if env_cfg is not None else get_settings()
+        env_defaults = normalize_ai_diagnosis_env_defaults(cfg)
+        source: Literal["db", "env"] = "db" if overrides else "env"
+
+        enabled = overrides.get("dify_enabled", env_defaults.dify_enabled)
+        base_url = overrides.get("dify_base_url", env_defaults.dify_base_url)
+        if "dify_timeout_seconds" in overrides:
+            timeout_seconds: int | float = overrides["dify_timeout_seconds"]
+        else:
+            raw_env_timeout = getattr(cfg, "DIFY_TIMEOUT_SECONDS", env_defaults.dify_timeout_seconds)
+            if (
+                isinstance(raw_env_timeout, float)
+                and math.isfinite(raw_env_timeout)
+                and 0 < raw_env_timeout <= 120
+            ):
+                timeout_seconds = raw_env_timeout
+            else:
+                timeout_seconds = env_defaults.dify_timeout_seconds
+        max_logs = overrides.get("dify_max_logs", env_defaults.dify_max_logs)
+        max_chars = overrides.get("dify_max_chars", env_defaults.dify_max_chars)
+
+        decrypt_error = False
+        if "dify_api_key_raw" not in overrides:
+            api_key = (getattr(cfg, "DIFY_API_KEY", "") or "").strip()
+        else:
+            raw_db_key = overrides["dify_api_key_raw"]
+            if not raw_db_key:
+                # 显式清空态，绝不回退 .env
+                api_key = ""
+            else:
+                try:
+                    api_key = decrypt_secret(raw_db_key)
+                except Exception:
+                    # Fail-Closed：密文损坏时绝不回退 .env，也不泄露密文
+                    logger.warning(
+                        "Failed to decrypt dify_api_key from system_settings (Fail-Closed)"
+                    )
+                    api_key = ""
+                    decrypt_error = True
+
+        return RuntimeAiDiagnosisConfig(
+            enabled=enabled,
+            base_url=base_url,
+            api_key=api_key,
+            timeout_seconds=timeout_seconds,
+            max_logs=max_logs,
+            max_chars=max_chars,
+            api_key_decrypt_error=decrypt_error,
+            source=source,
+        )
+
+    @staticmethod
+    async def get_ai_diagnosis_settings(
+        db: AsyncSession, *, env_cfg: Any = None
+    ) -> AiDiagnosisSettingsOut:
+        """严格纯只读，dify_api_key 永不返回明文。"""
+        cfg = env_cfg if env_cfg is not None else get_settings()
+        env_defaults = normalize_ai_diagnosis_env_defaults(cfg)
+        overrides = await SystemSettingService.get_ai_diagnosis_overrides(db, env_cfg=cfg)
+        runtime = SystemSettingService._build_runtime_ai_diagnosis_config(
+            overrides, env_cfg=cfg
+        )
+
+        if runtime.api_key_decrypt_error:
+            has_api_key = True
+            api_key_masked = "[密文无法解密，请重新保存]"
+        else:
+            has_api_key = bool(runtime.api_key)
+            api_key_masked = mask_secret_value(runtime.api_key) if runtime.api_key else ""
+
+        return AiDiagnosisSettingsOut(
+            dify_enabled=runtime.enabled,
+            dify_base_url=runtime.base_url,
+            has_api_key=has_api_key,
+            api_key_masked=api_key_masked,
+            api_key_decrypt_error=runtime.api_key_decrypt_error,
+            configured=runtime.is_configured,
+            dify_timeout_seconds=runtime.timeout_seconds,
+            dify_max_logs=runtime.max_logs,
+            dify_max_chars=runtime.max_chars,
+            source=runtime.source,
+            env_defaults=env_defaults,
+        )
+
+    @staticmethod
+    async def update_ai_diagnosis_settings_with_audit(
+        db: AsyncSession,
+        payload: AiDiagnosisSettingsUpdate,
+        *,
+        operator: str = "admin",
+        env_cfg: Any = None,
+    ) -> tuple[AiDiagnosisSettingsOut, str]:
+        """
+        按固定键序加锁更新 AI 诊断配置并返回脱敏审计摘要。
+        严格禁止在 commit() 之前记录审计日志或失效缓存，统一由路由层在 commit() 成功后触发。
+        """
+        cfg = env_cfg if env_cfg is not None else get_settings()
+        key_audit_state = "unchanged"
+        new_key_db_value: str | None = None
+
+        if payload.clear_api_key:
+            new_key_db_value = ""
+            key_audit_state = "cleared"
+        elif payload.restore_api_key_from_env:
+            env_key = (getattr(cfg, "DIFY_API_KEY", "") or "").strip()
+            if not env_key:
+                raise ValueError(
+                    "当前环境变量未配置 DIFY_API_KEY，无法从环境变量恢复（原有数据库配置已保留）"
+                )
+            new_key_db_value = encrypt_secret(env_key)
+            key_audit_state = f"restored_from_env(masked={mask_secret_value(env_key)})"
+        elif payload.dify_api_key is not None:
+            new_key_db_value = encrypt_secret(payload.dify_api_key)
+            key_audit_state = f"updated(masked={mask_secret_value(payload.dify_api_key)})"
+
+        await SystemSettingService._ensure_ai_diagnosis_rows_for_write(db, env_cfg=cfg)
+        await db.execute(
+            select(SystemSetting.key)
+            .where(SystemSetting.key.in_(SystemSettingService.AI_DIAGNOSIS_KEYS))
+            .order_by(SystemSetting.key)
+            .with_for_update()
+        )
+
+        ordered_updates: list[tuple[str, str]] = [
+            (SystemSettingService.DIFY_BASE_URL, payload.dify_base_url),
+            (SystemSettingService.DIFY_ENABLED, "true" if payload.dify_enabled else "false"),
+            (SystemSettingService.DIFY_MAX_CHARS, str(payload.dify_max_chars)),
+            (SystemSettingService.DIFY_MAX_LOGS, str(payload.dify_max_logs)),
+            (SystemSettingService.DIFY_TIMEOUT_SECONDS, str(payload.dify_timeout_seconds)),
+        ]
+        if new_key_db_value is not None:
+            ordered_updates.append((SystemSettingService.DIFY_API_KEY, new_key_db_value))
+        ordered_updates.sort(key=lambda item: item[0])
+
+        for key, value in ordered_updates:
+            await db.execute(
+                update(SystemSetting)
+                .where(SystemSetting.key == key)
+                .values(value=value)
+            )
+        await db.flush()
+
+        audit_message = (
+            f"Admin '{operator}' updated ai-diagnosis settings: "
+            f"dify_enabled={payload.dify_enabled}, dify_base_url={payload.dify_base_url!r}, "
+            f"dify_api_key={key_audit_state}, dify_timeout_seconds={payload.dify_timeout_seconds}, "
+            f"dify_max_logs={payload.dify_max_logs}, dify_max_chars={payload.dify_max_chars}"
+        )
+        result = await SystemSettingService.get_ai_diagnosis_settings(db, env_cfg=cfg)
+        return result, audit_message
+
+    @staticmethod
+    async def patch_ai_diagnosis_settings_with_audit(
+        db: AsyncSession,
+        payload: AiDiagnosisSettingsPatch,
+        *,
+        operator: str = "admin",
+        env_cfg: Any = None,
+    ) -> tuple[AiDiagnosisSettingsOut, str]:
+        """
+        CR-03：按固定键序加锁并仅变更显式传入的目标字段（开关、清空密钥、恢复密钥、参数保存互不覆写），
+        严格禁止在 commit() 之前记录审计日志或失效缓存。
+        """
+        cfg = env_cfg if env_cfg is not None else get_settings()
+        key_audit_state: str | None = None
+        new_key_db_value: str | None = None
+
+        if payload.clear_api_key:
+            new_key_db_value = ""
+            key_audit_state = "cleared"
+        elif payload.restore_api_key_from_env:
+            env_key = (getattr(cfg, "DIFY_API_KEY", "") or "").strip()
+            if not env_key:
+                raise ValueError(
+                    "当前环境变量未配置 DIFY_API_KEY，无法从环境变量恢复（原有数据库配置已保留）"
+                )
+            new_key_db_value = encrypt_secret(env_key)
+            key_audit_state = f"restored_from_env(masked={mask_secret_value(env_key)})"
+        elif payload.dify_api_key is not None:
+            new_key_db_value = encrypt_secret(payload.dify_api_key)
+            key_audit_state = f"updated(masked={mask_secret_value(payload.dify_api_key)})"
+
+        await SystemSettingService._ensure_ai_diagnosis_rows_for_write(db, env_cfg=cfg)
+        await db.execute(
+            select(SystemSetting.key)
+            .where(SystemSetting.key.in_(SystemSettingService.AI_DIAGNOSIS_KEYS))
+            .order_by(SystemSetting.key)
+            .with_for_update()
+        )
+
+        ordered_updates: list[tuple[str, str]] = []
+        audit_parts: list[str] = []
+
+        if payload.dify_enabled is not None:
+            ordered_updates.append(
+                (SystemSettingService.DIFY_ENABLED, "true" if payload.dify_enabled else "false")
+            )
+            audit_parts.append(f"dify_enabled={payload.dify_enabled}")
+        if payload.dify_base_url is not None:
+            ordered_updates.append((SystemSettingService.DIFY_BASE_URL, payload.dify_base_url))
+            audit_parts.append(f"dify_base_url={payload.dify_base_url!r}")
+        if new_key_db_value is not None:
+            ordered_updates.append((SystemSettingService.DIFY_API_KEY, new_key_db_value))
+            audit_parts.append(f"dify_api_key={key_audit_state}")
+        if payload.dify_timeout_seconds is not None:
+            ordered_updates.append(
+                (SystemSettingService.DIFY_TIMEOUT_SECONDS, str(payload.dify_timeout_seconds))
+            )
+            audit_parts.append(f"dify_timeout_seconds={payload.dify_timeout_seconds}")
+        if payload.dify_max_logs is not None:
+            ordered_updates.append(
+                (SystemSettingService.DIFY_MAX_LOGS, str(payload.dify_max_logs))
+            )
+            audit_parts.append(f"dify_max_logs={payload.dify_max_logs}")
+        if payload.dify_max_chars is not None:
+            ordered_updates.append(
+                (SystemSettingService.DIFY_MAX_CHARS, str(payload.dify_max_chars))
+            )
+            audit_parts.append(f"dify_max_chars={payload.dify_max_chars}")
+
+        ordered_updates.sort(key=lambda item: item[0])
+        for key, value in ordered_updates:
+            await db.execute(
+                update(SystemSetting)
+                .where(SystemSetting.key == key)
+                .values(value=value)
+            )
+        await db.flush()
+
+        audit_message = (
+            f"Admin '{operator}' patched ai-diagnosis settings: " + ", ".join(audit_parts)
+        )
+        result = await SystemSettingService.get_ai_diagnosis_settings(db, env_cfg=cfg)
+        return result, audit_message
+
+    @staticmethod
+    def invalidate_ai_diagnosis_cache() -> None:
+        global _ai_diagnosis_cache_epoch
+        _ai_diagnosis_cache_epoch += 1
+        _ai_diagnosis_cache.clear()
+        _ai_diagnosis_fallback_cache.clear()
+
+    @staticmethod
+    async def get_cached_ai_diagnosis_config(
+        db_factory: Any = None,
+        *,
+        env_cfg: Any = None,
+    ) -> RuntimeAiDiagnosisConfig:
+        """
+        运行时读取 AI 诊断配置（短事务零持锁 + 3s 进程内缓存 + epoch 守卫 + .env 兜底）：
+        - 仅成功确认 DB 缺键时回退 env_cfg；
+        - CR-01：DB 配置查询异常时严格 Fail-Closed 返回不可用快照且不写入缓存，绝不误回退旧 .env 密钥与地址。
+        """
+        if db_factory is None:
+            return SystemSettingService._build_runtime_ai_diagnosis_config({}, env_cfg=env_cfg)
+
+        cache_key = _resolve_cache_key(db_factory)
+        cached = _cache_get(_ai_diagnosis_cache, _ai_diagnosis_fallback_cache, cache_key)
+        if cached is not None:
+            return SystemSettingService._build_runtime_ai_diagnosis_config(
+                cached, env_cfg=env_cfg
+            )
+
+        observed_epoch = _ai_diagnosis_cache_epoch
+        try:
+            async with db_factory() as db:
+                overrides = await SystemSettingService.get_ai_diagnosis_overrides(
+                    db, env_cfg=env_cfg
+                )
+        except Exception as exc:
+            logger.warning(
+                f"Failed to load ai-diagnosis settings from DB (Fail-Closed): {type(exc).__name__}"
+            )
+            env_defaults = normalize_ai_diagnosis_env_defaults(
+                env_cfg if env_cfg is not None else get_settings()
+            )
+            return RuntimeAiDiagnosisConfig(
+                enabled=False,
+                base_url="",
+                api_key="",
+                timeout_seconds=env_defaults.dify_timeout_seconds,
+                max_logs=env_defaults.dify_max_logs,
+                max_chars=env_defaults.dify_max_chars,
+                api_key_decrypt_error=False,
+                config_load_error=True,
+                source="db",
+            )
+
+        if _ai_diagnosis_cache_epoch == observed_epoch:
+            _cache_set(_ai_diagnosis_cache, _ai_diagnosis_fallback_cache, cache_key, overrides)
+
+        return SystemSettingService._build_runtime_ai_diagnosis_config(
+            overrides, env_cfg=env_cfg
+        )
+
     @staticmethod
     def invalidate_all_caches() -> None:
         SystemSettingService.invalidate_rate_limit_cache()
@@ -1717,3 +2275,4 @@ class SystemSettingService:
         SystemSettingService.invalidate_worker_cache()
         SystemSettingService.invalidate_playbook_engine_cache()
         SystemSettingService.invalidate_logging_cache()
+        SystemSettingService.invalidate_ai_diagnosis_cache()
