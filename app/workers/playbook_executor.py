@@ -73,7 +73,11 @@ from app.services.regex_matcher import (
     finditer_named_groups_in_subprocess,
     finditer_single_group_in_subprocess,
 )
-from app.services.system_setting_service import SystemSettingService
+from app.services.system_setting_service import (
+    SystemSettingService,
+    apply_member_delay_policy,
+    normalize_playbook_engine_from_env,
+)
 from app.services.target_assigner import assign_targets_optimal, parse_account_attrs
 from app.services.task_queue_service import TaskQueueService
 from app.services.telethon_client import bind_telethon_db_factory
@@ -409,6 +413,7 @@ class PlaybookExecutor:
         )
         if overrides:
             lease = max(int(lease), int(hb) * 3)
+        pb_env_defaults = normalize_playbook_engine_from_env(get_settings())
         return {
             "playbook_poll_interval_seconds": overrides.get(
                 "playbook_poll_interval_seconds", settings.PLAYBOOK_POLL_INTERVAL_SECONDS
@@ -420,6 +425,14 @@ class PlaybookExecutor:
             ),
             "regex_test_timeout_seconds": overrides.get(
                 "regex_test_timeout_seconds", settings.REGEX_TEST_TIMEOUT_SECONDS
+            ),
+            "playbook_member_delay_scale": overrides.get(
+                "playbook_member_delay_scale",
+                pb_env_defaults.playbook_member_delay_scale,
+            ),
+            "playbook_member_delay_max_seconds": overrides.get(
+                "playbook_member_delay_max_seconds",
+                pb_env_defaults.playbook_member_delay_max_seconds,
             ),
         }
 
@@ -906,12 +919,15 @@ class PlaybookExecutor:
                         resolved_counts[r_name] = max(len(matched), min_cnt)
 
             rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+            pb_overrides = await SystemSettingService.get_playbook_engine_overrides(db)
             cap = PlaybookService.estimate_rate_capacity(
                 roles_cfg,
                 snapshot.get("steps") or [],
                 vars_map=snapshot.get("vars") or {},
                 resolved_role_counts=resolved_counts,
                 output_template_warmup=snapshot.get("output_template_warmup"),
+                member_delay_scale=pb_overrides.get("playbook_member_delay_scale"),
+                member_delay_max_seconds=pb_overrides.get("playbook_member_delay_max_seconds"),
                 **rl_overrides,
             )
             if not cap.is_sufficient:
@@ -2627,6 +2643,7 @@ class PlaybookExecutor:
                 role_error: Optional[str] = None
                 is_cooldown_role_shortfall = False
                 rl_overrides: dict[str, Any] = {}
+                pb_overrides: dict[str, Any] = {}
                 cooled_account_map: dict[int, datetime] = {}
                 if (
                     not bool(snapshot.get("ignore_quota_check", False))
@@ -2729,6 +2746,7 @@ class PlaybookExecutor:
                                 )
                 if not role_error:
                     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+                    pb_overrides = await SystemSettingService.get_playbook_engine_overrides(db)
 
             # CR-CODE-R1-01：短事务重查确定实际执行名单后、加锁发信前，对未强放的集合剧本按真实人数复核三层容量
             if not role_error:
@@ -2756,6 +2774,8 @@ class PlaybookExecutor:
                         vars_map=snapshot.get("vars") or {},
                         resolved_role_counts=actual_counts,
                         output_template_warmup=snapshot.get("output_template_warmup"),
+                        member_delay_scale=pb_overrides.get("playbook_member_delay_scale"),
+                        member_delay_max_seconds=pb_overrides.get("playbook_member_delay_max_seconds"),
                         **rl_overrides,
                     )
                     if not cap.is_sufficient:
@@ -3569,7 +3589,13 @@ class PlaybookExecutor:
         if execution_mode == "single":
             account_ids = account_ids[:1]
 
-        delay_range = step.get("delay_between_members")
+        raw_delay_range = step.get("delay_between_members")
+        pb_engine_cfg = await self._resolve_playbook_engine_config(db_factory)
+        delay_range = apply_member_delay_policy(
+            raw_delay_range,
+            scale=pb_engine_cfg["playbook_member_delay_scale"],
+            max_seconds=pb_engine_cfg["playbook_member_delay_max_seconds"],
+        )
         wait_reply = step.get("wait_reply")
         require_all_targets = bool(step.get("require_all_targets", False))
         required_success = (

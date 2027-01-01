@@ -2,7 +2,7 @@ from dataclasses import dataclass
 import math
 import re
 import time
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 from weakref import WeakKeyDictionary
 from zoneinfo import ZoneInfo
 
@@ -46,7 +46,7 @@ from app.services.session_store import decrypt_secret, encrypt_secret
 
 SAFE_RATE_LIMIT_ENABLED = True
 SAFE_RATE_LIMIT_GLOBAL = 30
-SAFE_RATE_LIMIT_ACCOUNT = 10
+SAFE_RATE_LIMIT_ACCOUNT = 15
 SAFE_RATE_LIMIT_GROUP = 5
 SAFE_RATE_LIMIT_WINDOW = 60
 
@@ -74,6 +74,13 @@ SAFE_PLAYBOOK_HEARTBEAT_INTERVAL = 15
 SAFE_PLAYBOOK_RUNNING_LEASE = 90
 SAFE_PLAYBOOK_DRAIN_TIMEOUT = 30.0
 SAFE_REGEX_TEST_TIMEOUT = 1.5
+SAFE_PLAYBOOK_MEMBER_DELAY_SCALE = 1.0
+SAFE_PLAYBOOK_MEMBER_DELAY_MAX_SECONDS = 0.0
+
+PLAYBOOK_MEMBER_DELAY_SCALE_MIN = 0.0
+PLAYBOOK_MEMBER_DELAY_SCALE_MAX = 5.0
+PLAYBOOK_MEMBER_DELAY_MAX_SECONDS_MIN = 0.0
+PLAYBOOK_MEMBER_DELAY_MAX_SECONDS_MAX = 60.0
 
 SAFE_LOG_LEVEL = "INFO"
 SAFE_LOG_RETENTION_DAYS = 30
@@ -454,6 +461,77 @@ def normalize_worker_from_env(env_cfg: Any) -> WorkerConfigValues:
     return _enforce_worker_lease_invariants(raw)
 
 
+def _normalize_strict_range_float(
+    raw: Any,
+    *,
+    min_value: float,
+    max_value: float,
+    fallback: float,
+    source: str,
+) -> float:
+    """严格区间浮点归一化（仅用于新错峰键）：任一侧越界均回退 fallback，不做 clamp。"""
+    parsed = _parse_strict_float(raw)
+    if parsed is None:
+        logger.warning(f"Invalid float from {source}: {raw!r}, falling back to {fallback}")
+        return fallback
+    if parsed < min_value or parsed > max_value:
+        logger.warning(
+            f"Float from {source} out of range ({parsed} not in [{min_value}, {max_value}]), falling back to {fallback}"
+        )
+        return fallback
+    return parsed
+
+
+def normalize_playbook_member_delay_scale(
+    raw: Any,
+    *,
+    fallback: float = SAFE_PLAYBOOK_MEMBER_DELAY_SCALE,
+    source: str,
+) -> float:
+    return _normalize_strict_range_float(
+        raw,
+        min_value=PLAYBOOK_MEMBER_DELAY_SCALE_MIN,
+        max_value=PLAYBOOK_MEMBER_DELAY_SCALE_MAX,
+        fallback=fallback,
+        source=source,
+    )
+
+
+def normalize_playbook_member_delay_max_seconds(
+    raw: Any,
+    *,
+    fallback: float = SAFE_PLAYBOOK_MEMBER_DELAY_MAX_SECONDS,
+    source: str,
+) -> float:
+    return _normalize_strict_range_float(
+        raw,
+        min_value=PLAYBOOK_MEMBER_DELAY_MAX_SECONDS_MIN,
+        max_value=PLAYBOOK_MEMBER_DELAY_MAX_SECONDS_MAX,
+        fallback=fallback,
+        source=source,
+    )
+
+
+def apply_member_delay_policy(
+    delay_range: Optional[list[float]],
+    *,
+    scale: float = SAFE_PLAYBOOK_MEMBER_DELAY_SCALE,
+    max_seconds: float = SAFE_PLAYBOOK_MEMBER_DELAY_MAX_SECONDS,
+) -> Optional[list[float]]:
+    if not isinstance(delay_range, (list, tuple)) or len(delay_range) != 2:
+        return None
+    raw_scale = float(scale)
+    eff_scale = max(0.0, raw_scale) if math.isfinite(raw_scale) else SAFE_PLAYBOOK_MEMBER_DELAY_SCALE
+    lo = max(0.0, float(delay_range[0]) * eff_scale)
+    hi = max(lo, float(delay_range[1]) * eff_scale)
+    raw_cap = float(max_seconds)
+    cap = raw_cap if math.isfinite(raw_cap) else SAFE_PLAYBOOK_MEMBER_DELAY_MAX_SECONDS
+    if cap > 0.0:
+        lo = min(lo, cap)
+        hi = min(hi, cap)
+    return [round(lo, 3), round(hi, 3)]
+
+
 def _enforce_playbook_lease_invariants(values: dict[str, Any]) -> PlaybookEngineConfigValues:
     hb = int(values["playbook_heartbeat_interval_seconds"])
     min_required = hb * 3
@@ -464,6 +542,14 @@ def _enforce_playbook_lease_invariants(values: dict[str, Any]) -> PlaybookEngine
         playbook_running_lease_seconds=lease,
         playbook_drain_timeout_seconds=float(values["playbook_drain_timeout_seconds"]),
         regex_test_timeout_seconds=float(values["regex_test_timeout_seconds"]),
+        playbook_member_delay_scale=float(
+            values.get("playbook_member_delay_scale", SAFE_PLAYBOOK_MEMBER_DELAY_SCALE)
+        ),
+        playbook_member_delay_max_seconds=float(
+            values.get(
+                "playbook_member_delay_max_seconds", SAFE_PLAYBOOK_MEMBER_DELAY_MAX_SECONDS
+            )
+        ),
     )
 
 
@@ -505,6 +591,20 @@ def normalize_playbook_engine_from_env(env_cfg: Any) -> PlaybookEngineConfigValu
             max_value=30.0,
             fallback=SAFE_REGEX_TEST_TIMEOUT,
             source="env.REGEX_TEST_TIMEOUT_SECONDS",
+        ),
+        "playbook_member_delay_scale": normalize_playbook_member_delay_scale(
+            getattr(env_cfg, "PLAYBOOK_MEMBER_DELAY_SCALE", SAFE_PLAYBOOK_MEMBER_DELAY_SCALE),
+            fallback=SAFE_PLAYBOOK_MEMBER_DELAY_SCALE,
+            source="env.PLAYBOOK_MEMBER_DELAY_SCALE",
+        ),
+        "playbook_member_delay_max_seconds": normalize_playbook_member_delay_max_seconds(
+            getattr(
+                env_cfg,
+                "PLAYBOOK_MEMBER_DELAY_MAX_SECONDS",
+                SAFE_PLAYBOOK_MEMBER_DELAY_MAX_SECONDS,
+            ),
+            fallback=SAFE_PLAYBOOK_MEMBER_DELAY_MAX_SECONDS,
+            source="env.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS",
         ),
     }
     return _enforce_playbook_lease_invariants(raw)
@@ -658,6 +758,8 @@ class SystemSettingService:
     PLAYBOOK_RUNNING_LEASE_SECONDS = "playbook_running_lease_seconds"
     PLAYBOOK_DRAIN_TIMEOUT_SECONDS = "playbook_drain_timeout_seconds"
     REGEX_TEST_TIMEOUT_SECONDS = "regex_test_timeout_seconds"
+    PLAYBOOK_MEMBER_DELAY_SCALE = "playbook_member_delay_scale"
+    PLAYBOOK_MEMBER_DELAY_MAX_SECONDS = "playbook_member_delay_max_seconds"
 
     # ── Logging ──
     LOG_LEVEL = "log_level"
@@ -735,6 +837,8 @@ class SystemSettingService:
         PLAYBOOK_RUNNING_LEASE_SECONDS,
         PLAYBOOK_DRAIN_TIMEOUT_SECONDS,
         REGEX_TEST_TIMEOUT_SECONDS,
+        PLAYBOOK_MEMBER_DELAY_SCALE,
+        PLAYBOOK_MEMBER_DELAY_MAX_SECONDS,
     )
     PLAYBOOK_ENGINE_DESCRIPTIONS = {
         PLAYBOOK_POLL_INTERVAL_SECONDS: "剧本引擎巡检与自愈基础间隔（秒）",
@@ -742,6 +846,8 @@ class SystemSettingService:
         PLAYBOOK_RUNNING_LEASE_SECONDS: "剧本运行僵死判定租期（秒，>= 心跳间隔 * 3）",
         PLAYBOOK_DRAIN_TIMEOUT_SECONDS: "剧本独占启动前等待同账号日常队列排空超时（秒）",
         REGEX_TEST_TIMEOUT_SECONDS: "剧本正则在线测试子进程超时（秒）",
+        PLAYBOOK_MEMBER_DELAY_SCALE: "协同剧本多账号错峰发言全局倍率（0~5，1.0=按模板原值，0=无间隔）",
+        PLAYBOOK_MEMBER_DELAY_MAX_SECONDS: "协同剧本多账号错峰发言单次上限（秒，0~60，0=不限制）",
     }
 
     LOGGING_KEYS = (
@@ -888,6 +994,12 @@ class SystemSettingService:
             ),
             SystemSettingService.REGEX_TEST_TIMEOUT_SECONDS: str(
                 env_defaults.regex_test_timeout_seconds
+            ),
+            SystemSettingService.PLAYBOOK_MEMBER_DELAY_SCALE: str(
+                env_defaults.playbook_member_delay_scale
+            ),
+            SystemSettingService.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS: str(
+                env_defaults.playbook_member_delay_max_seconds
             ),
         }
         for key in SystemSettingService.PLAYBOOK_ENGINE_KEYS:
@@ -1625,6 +1737,20 @@ class SystemSettingService:
                 fallback=env_defaults.regex_test_timeout_seconds,
                 source=f"db.{SystemSettingService.REGEX_TEST_TIMEOUT_SECONDS}",
             )
+        if SystemSettingService.PLAYBOOK_MEMBER_DELAY_SCALE in rows:
+            overrides["playbook_member_delay_scale"] = normalize_playbook_member_delay_scale(
+                rows[SystemSettingService.PLAYBOOK_MEMBER_DELAY_SCALE],
+                fallback=env_defaults.playbook_member_delay_scale,
+                source=f"db.{SystemSettingService.PLAYBOOK_MEMBER_DELAY_SCALE}",
+            )
+        if SystemSettingService.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS in rows:
+            overrides["playbook_member_delay_max_seconds"] = (
+                normalize_playbook_member_delay_max_seconds(
+                    rows[SystemSettingService.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS],
+                    fallback=env_defaults.playbook_member_delay_max_seconds,
+                    source=f"db.{SystemSettingService.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS}",
+                )
+            )
         return overrides
 
     @staticmethod
@@ -1646,6 +1772,13 @@ class SystemSettingService:
             ),
             "regex_test_timeout_seconds": overrides.get(
                 "regex_test_timeout_seconds", env_defaults.regex_test_timeout_seconds
+            ),
+            "playbook_member_delay_scale": overrides.get(
+                "playbook_member_delay_scale", env_defaults.playbook_member_delay_scale
+            ),
+            "playbook_member_delay_max_seconds": overrides.get(
+                "playbook_member_delay_max_seconds",
+                env_defaults.playbook_member_delay_max_seconds,
             ),
         }
         return _enforce_playbook_lease_invariants(merged)
@@ -1670,7 +1803,7 @@ class SystemSettingService:
             .order_by(SystemSetting.key)
             .with_for_update()
         )
-        ordered_values = (
+        ordered_values: list[tuple[str, str]] = [
             (
                 SystemSettingService.PLAYBOOK_POLL_INTERVAL_SECONDS,
                 str(payload.playbook_poll_interval_seconds),
@@ -1691,7 +1824,22 @@ class SystemSettingService:
                 SystemSettingService.REGEX_TEST_TIMEOUT_SECONDS,
                 str(payload.regex_test_timeout_seconds),
             ),
-        )
+        ]
+        if payload.playbook_member_delay_scale is not None:
+            ordered_values.append(
+                (
+                    SystemSettingService.PLAYBOOK_MEMBER_DELAY_SCALE,
+                    str(payload.playbook_member_delay_scale),
+                )
+            )
+        if payload.playbook_member_delay_max_seconds is not None:
+            ordered_values.append(
+                (
+                    SystemSettingService.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS,
+                    str(payload.playbook_member_delay_max_seconds),
+                )
+            )
+        ordered_values.sort(key=lambda pair: pair[0])
         for key, value in ordered_values:
             await db.execute(
                 update(SystemSetting)
@@ -1699,8 +1847,7 @@ class SystemSettingService:
                 .values(value=value)
             )
         await db.flush()
-        env_defaults = normalize_playbook_engine_from_env(get_settings())
-        return PlaybookEngineSettingsOut(**payload.model_dump(), env_defaults=env_defaults)
+        return await SystemSettingService.get_playbook_engine_settings(db)
 
     @staticmethod
     def invalidate_playbook_engine_cache() -> None:

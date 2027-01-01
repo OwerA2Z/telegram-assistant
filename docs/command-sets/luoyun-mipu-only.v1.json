@@ -115,8 +115,8 @@
           "min_success": 2,
           "require_all_targets": false,
           "delay_between_members": [
-            1.5,
-            3.0
+            0.8,
+            1.5
           ],
           "command": ".加入落云秘圃 {{ctx.room_id}}",
           "save_success_accounts_to": "joined_members",

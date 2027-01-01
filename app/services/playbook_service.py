@@ -74,6 +74,10 @@ from app.services.playbook_quota import (
 )
 from app.services.regex_matcher import RegexValidationError, validate_regex_pattern
 from app.services.system_setting_service import (
+    apply_member_delay_policy,
+    normalize_playbook_engine_from_env,
+    normalize_playbook_member_delay_max_seconds,
+    normalize_playbook_member_delay_scale,
     normalize_rate_limit_bool,
     normalize_rate_limit_from_env,
     normalize_rate_limit_value,
@@ -2111,6 +2115,8 @@ class PlaybookService:
         global_rate_limit: Optional[int] = None,
         account_rate_limit: Optional[int] = None,
         rate_window_seconds: Optional[int] = None,
+        member_delay_scale: Optional[float] = None,
+        member_delay_max_seconds: Optional[float] = None,
         output_template_warmup: Optional[dict[str, Any]] = None,
         trace: Optional[dict[str, Any]] = None,
     ) -> PlaybookCapacityCheck:
@@ -2166,6 +2172,25 @@ class PlaybookService:
                 rate_window_seconds,
                 fallback=env_defaults.window_seconds,
                 source="estimate_rate_capacity.rate_window_seconds",
+            )
+        )
+        pb_env_defaults = normalize_playbook_engine_from_env(get_settings())
+        eff_delay_scale = (
+            pb_env_defaults.playbook_member_delay_scale
+            if member_delay_scale is None
+            else normalize_playbook_member_delay_scale(
+                member_delay_scale,
+                fallback=pb_env_defaults.playbook_member_delay_scale,
+                source="estimate_rate_capacity.member_delay_scale",
+            )
+        )
+        eff_delay_max = (
+            pb_env_defaults.playbook_member_delay_max_seconds
+            if member_delay_max_seconds is None
+            else normalize_playbook_member_delay_max_seconds(
+                member_delay_max_seconds,
+                fallback=pb_env_defaults.playbook_member_delay_max_seconds,
+                source="estimate_rate_capacity.member_delay_max_seconds",
             )
         )
         all_unlimited = (not enabled) or (
@@ -2491,7 +2516,11 @@ class PlaybookService:
                         cur_groups[str(append_to).strip()] = None
                     return [(list(evs), cur_t, cur_groups, pk_g, pk_a, True, must_w, may_w)]
 
-                delay_range = s_dict.get("delay_between_members")
+                delay_range = apply_member_delay_policy(
+                    s_dict.get("delay_between_members"),
+                    scale=eff_delay_scale,
+                    max_seconds=eff_delay_max,
+                )
                 min_delay = (
                     float(delay_range[0])
                     if isinstance(delay_range, list) and len(delay_range) == 2
@@ -3127,6 +3156,7 @@ class PlaybookService:
         pb: Playbook,
         *,
         rate_limit_overrides: Optional[dict[str, Any]] = None,
+        playbook_engine_overrides: Optional[dict[str, Any]] = None,
         runtime_meta: Optional[PlaybookRuntimeMeta] = None,
         output_templates_map: Optional[dict[int, PlaybookOutputTemplate]] = None,
         now: Optional[datetime] = None,
@@ -3153,12 +3183,15 @@ class PlaybookService:
                 cap_warmup = expanded["output_template_warmup"]
 
         cap_check: Optional[PlaybookCapacityCheck] = None
+        pb_ov = playbook_engine_overrides or {}
         try:
             cap_check = PlaybookService.estimate_rate_capacity(
                 pb_roles,
                 cap_steps,
                 vars_map=pb_vars,
                 output_template_warmup=cap_warmup,
+                member_delay_scale=pb_ov.get("playbook_member_delay_scale"),
+                member_delay_max_seconds=pb_ov.get("playbook_member_delay_max_seconds"),
                 **(rate_limit_overrides or {}),
             )
         except Exception as exc:

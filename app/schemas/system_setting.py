@@ -27,7 +27,7 @@ class TelegramTaskQueueSettingsOut(BaseModel):
 class RateLimitConfigValues(BaseModel):
     enabled: bool = True
     global_limit: int = Field(default=30, ge=0, le=100000)
-    account_limit: int = Field(default=10, ge=0, le=100000)
+    account_limit: int = Field(default=15, ge=0, le=100000)
     group_limit: int = Field(default=5, ge=0, le=100000)
     window_seconds: int = Field(default=60, ge=1, le=86400)
 
@@ -207,6 +207,8 @@ class PlaybookEngineConfigValues(BaseModel):
     playbook_running_lease_seconds: int = Field(default=90, ge=15, le=3600)
     playbook_drain_timeout_seconds: float = Field(default=30.0, ge=1.0, le=600.0)
     regex_test_timeout_seconds: float = Field(default=1.5, ge=0.2, le=30.0)
+    playbook_member_delay_scale: float = Field(default=1.0, ge=0.0, le=5.0)
+    playbook_member_delay_max_seconds: float = Field(default=0.0, ge=0.0, le=60.0)
 
 
 class PlaybookEngineSettingsUpdate(BaseModel):
@@ -215,6 +217,8 @@ class PlaybookEngineSettingsUpdate(BaseModel):
     playbook_running_lease_seconds: StrictInt = Field(ge=15, le=3600)
     playbook_drain_timeout_seconds: float = Field(ge=1.0, le=600.0)
     regex_test_timeout_seconds: float = Field(ge=0.2, le=30.0)
+    playbook_member_delay_scale: Optional[float] = Field(default=None, ge=0.0, le=5.0)
+    playbook_member_delay_max_seconds: Optional[float] = Field(default=None, ge=0.0, le=60.0)
 
     @field_validator("playbook_poll_interval_seconds", mode="before")
     @classmethod
@@ -230,6 +234,20 @@ class PlaybookEngineSettingsUpdate(BaseModel):
     @classmethod
     def check_regex_timeout(cls, v):
         return _validate_strict_finite_float(v, field_label="正则测试超时")
+
+    @field_validator("playbook_member_delay_scale", mode="before")
+    @classmethod
+    def check_member_delay_scale(cls, v):
+        if v is None:
+            return None
+        return _validate_strict_finite_float(v, field_label="多账号错峰间隔倍率")
+
+    @field_validator("playbook_member_delay_max_seconds", mode="before")
+    @classmethod
+    def check_member_delay_max_seconds(cls, v):
+        if v is None:
+            return None
+        return _validate_strict_finite_float(v, field_label="多账号错峰单次上限")
 
     @model_validator(mode="after")
     def validate_playbook_lease(self):

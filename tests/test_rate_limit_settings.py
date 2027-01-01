@@ -1598,3 +1598,53 @@ async def test_ac06_playbook_api_precheck_runtime_recheck_and_ignore_flag(monkey
     finally:
         await engine.dispose()
         SystemSettingService.invalidate_rate_limit_cache()
+
+
+@pytest.mark.asyncio
+async def test_ac04_default_account_rate_limit_is_15_and_env_db_override_precedence(monkeypatch):
+    """AC04：核验默认 ACCOUNT_RATE_LIMIT / SAFE_RATE_LIMIT_ACCOUNT 为 15，且 DB 覆盖优先于默认。"""
+    from app.core.config import Settings
+    from app.services.system_setting_service import (
+        SAFE_RATE_LIMIT_ACCOUNT,
+        normalize_rate_limit_from_env,
+    )
+
+    assert SAFE_RATE_LIMIT_ACCOUNT == 15
+    assert Settings.model_fields["ACCOUNT_RATE_LIMIT"].default == 15
+
+    clean_env = SimpleNamespace(
+        GLOBAL_RATE_LIMIT=30,
+        ACCOUNT_RATE_LIMIT=15,
+        GROUP_RATE_LIMIT=5,
+        RATE_WINDOW_SECONDS=60,
+    )
+    monkeypatch.setattr(ss_module, "get_settings", lambda: clean_env)
+    assert normalize_rate_limit_from_env(clean_env).account_limit == 15
+
+    SystemSettingService.invalidate_rate_limit_cache()
+    engine, sf = await _create_test_db()
+    try:
+        async with sf() as db:
+            empty_out = await SystemSettingService.get_rate_limit_settings(db)
+            assert empty_out.account_limit == 15
+            assert empty_out.env_defaults.account_limit == 15
+
+            await SystemSettingService.update_rate_limit_settings(
+                db,
+                RateLimitSettingsUpdate(
+                    enabled=True,
+                    global_limit=40,
+                    account_limit=10,
+                    group_limit=40,
+                    window_seconds=60,
+                ),
+            )
+            await db.commit()
+
+        async with sf() as db:
+            saved_out = await SystemSettingService.get_rate_limit_settings(db)
+            assert saved_out.account_limit == 10
+            assert saved_out.env_defaults.account_limit == 15
+    finally:
+        await engine.dispose()
+        SystemSettingService.invalidate_rate_limit_cache()

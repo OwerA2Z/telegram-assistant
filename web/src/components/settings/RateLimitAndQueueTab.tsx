@@ -193,7 +193,7 @@ export function RateLimitAndQueueTab() {
           统一控制定时任务、任务集合和协同剧本的发信频率上限，防止短时间发送过多触发官方限制。保存后
           <Typography.Text strong>立即生效</Typography.Text>，无需重启服务。某一层填{" "}
           <Typography.Text strong>0</Typography.Text> 表示该层不限制；多账号协同剧本建议放宽单群上限（填{" "}
-          <code>0</code> 或 <code>&gt;= 40</code>），保留单账号（如 <code>10</code>）与全局（如 <code>40~60</code>）防风控保护。
+          <code>0</code> 或 <code>&gt;= 40</code>），保留单账号（如 <code>15</code>）与全局（如 <code>40~60</code>）防风控保护。
         </div>
 
         {rateLimitAllDisabled && (

@@ -1451,3 +1451,312 @@ async def test_cr_code_04_real_prepare_database_and_lifespan_entry_assertions(
         logger.remove(warn_sink)
         await engine.dispose()
 
+
+@pytest.mark.asyncio
+async def test_ac01_ac03_playbook_member_delay_settings_compat_validation_and_list_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    AC01 & AC03：
+    1) 空表 GET /api/system-settings/playbook-engine 零写入返回默认 scale=1.0 / max=0.0；
+    2) 合法 7 字段 PUT 持久化并立即失效缓存；
+    3) 旧版 5 字段 PUT 返回 200 且保留已保存的 scale/max 不被覆盖；
+    4) 越界与非法值（负数、>5、>60、bool、NaN）返回 422；
+    5) DB 脏值安全回退 env 默认；
+    6) GET /api/playbooks 的 capacity_check 同步反映 DB 全局错峰倍率/上限。
+    """
+    import json
+    from sqlalchemy import select
+
+    SystemSettingService.invalidate_playbook_engine_cache()
+    engine, factory = await _make_db_and_client()
+    try:
+        async with factory() as db:
+            await bootstrap_runtime_secrets(db)
+            admin = await AdminUserService.create(db, "pb_delay_admin", "StrongPass!123")
+            await db.commit()
+        token = create_access_token({"sub": admin.username, "uid": admin.id})
+        headers = {"Authorization": f"Bearer {token}"}
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1) 空表只读 GET -> 零写入返回默认 1.0 / 0.0
+            r_get = await client.get("/api/system-settings/playbook-engine", headers=headers)
+            assert r_get.status_code == 200
+            d0 = r_get.json()["data"]
+            assert d0["playbook_member_delay_scale"] == 1.0
+            assert d0["playbook_member_delay_max_seconds"] == 0.0
+            assert d0["env_defaults"]["playbook_member_delay_scale"] == 1.0
+            assert d0["env_defaults"]["playbook_member_delay_max_seconds"] == 0.0
+            async with factory() as db:
+                rows_cnt = len((await db.execute(select(SystemSetting))).scalars().all())
+                assert rows_cnt == 0
+
+            # 2) 合法 7 字段 PUT 持久化并立即失效缓存
+            cached_before = await SystemSettingService.get_cached_playbook_engine_config(factory)
+            assert cached_before.playbook_member_delay_scale == 1.0
+
+            r_put7 = await client.put(
+                "/api/system-settings/playbook-engine",
+                headers=headers,
+                json={
+                    "playbook_poll_interval_seconds": 2.0,
+                    "playbook_heartbeat_interval_seconds": 15,
+                    "playbook_running_lease_seconds": 90,
+                    "playbook_drain_timeout_seconds": 30.0,
+                    "regex_test_timeout_seconds": 1.5,
+                    "playbook_member_delay_scale": 0.5,
+                    "playbook_member_delay_max_seconds": 1.2,
+                },
+            )
+            assert r_put7.status_code == 200
+            d7 = r_put7.json()["data"]
+            assert d7["playbook_member_delay_scale"] == 0.5
+            assert d7["playbook_member_delay_max_seconds"] == 1.2
+            cached_after = await SystemSettingService.get_cached_playbook_engine_config(factory)
+            assert cached_after.playbook_member_delay_scale == 0.5
+            assert cached_after.playbook_member_delay_max_seconds == 1.2
+
+            # 3) 旧版 5 字段 PUT 保持向后兼容，返回 200 且保留已保存的 scale=0.5 / max=1.2
+            r_put5 = await client.put(
+                "/api/system-settings/playbook-engine",
+                headers=headers,
+                json={
+                    "playbook_poll_interval_seconds": 3.0,
+                    "playbook_heartbeat_interval_seconds": 15,
+                    "playbook_running_lease_seconds": 90,
+                    "playbook_drain_timeout_seconds": 25.0,
+                    "regex_test_timeout_seconds": 2.0,
+                },
+            )
+            assert r_put5.status_code == 200
+            d5 = r_put5.json()["data"]
+            assert d5["playbook_poll_interval_seconds"] == 3.0
+            assert d5["playbook_member_delay_scale"] == 0.5
+            assert d5["playbook_member_delay_max_seconds"] == 1.2
+
+            # 4) 越界与非法值（scale=-0.1/5.1/True, max=-1/61/True, 字符串/NaN）返回 422
+            base_payload = {
+                "playbook_poll_interval_seconds": 2.0,
+                "playbook_heartbeat_interval_seconds": 15,
+                "playbook_running_lease_seconds": 90,
+                "playbook_drain_timeout_seconds": 30.0,
+                "regex_test_timeout_seconds": 1.5,
+            }
+            for bad_patch in (
+                {"playbook_member_delay_scale": -0.1},
+                {"playbook_member_delay_scale": 5.1},
+                {"playbook_member_delay_scale": True},
+                {"playbook_member_delay_scale": "0.5"},
+                {"playbook_member_delay_max_seconds": -1.0},
+                {"playbook_member_delay_max_seconds": 61.0},
+                {"playbook_member_delay_max_seconds": False},
+            ):
+                resp_bad = await client.put(
+                    "/api/system-settings/playbook-engine",
+                    headers=headers,
+                    json={**base_payload, **bad_patch},
+                )
+                assert resp_bad.status_code == 422, f"Expected 422 for {bad_patch}"
+
+            # 校验 NaN 拒收（直接通过 Schema 验证，避免 json.dumps 非标准 NaN）
+            from pydantic import ValidationError
+            from app.schemas.system_setting import PlaybookEngineSettingsUpdate
+
+            with pytest.raises(ValidationError):
+                PlaybookEngineSettingsUpdate(
+                    **base_payload, playbook_member_delay_scale=float("nan")
+                )
+            with pytest.raises(ValidationError):
+                PlaybookEngineSettingsUpdate(
+                    **base_payload, playbook_member_delay_max_seconds=float("inf")
+                )
+
+            # 5) DB 脏值（含非数字、下越界与 CR-01 上越界 5.1 / 61）均严格回退 env 默认，绝不 clamp
+            async with factory() as db:
+                for k, bad_v in (
+                    (SystemSettingService.PLAYBOOK_MEMBER_DELAY_SCALE, "not-a-float"),
+                    (SystemSettingService.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS, "-99"),
+                ):
+                    row = await db.get(SystemSetting, k)
+                    assert row is not None
+                    row.value = bad_v
+                await db.commit()
+            SystemSettingService.invalidate_playbook_engine_cache()
+            r_dirty = await client.get("/api/system-settings/playbook-engine", headers=headers)
+            assert r_dirty.status_code == 200
+            assert r_dirty.json()["data"]["playbook_member_delay_scale"] == 1.0
+            assert r_dirty.json()["data"]["playbook_member_delay_max_seconds"] == 0.0
+
+            # CR-01 上越界 DB 脏值（5.1 / 61）在默认 env 下回退 1.0 / 0.0（绝非 clamp 5.0 / 60.0）
+            async with factory() as db:
+                for k, bad_v in (
+                    (SystemSettingService.PLAYBOOK_MEMBER_DELAY_SCALE, "5.1"),
+                    (SystemSettingService.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS, "61"),
+                ):
+                    row = await db.get(SystemSetting, k)
+                    assert row is not None
+                    row.value = bad_v
+                await db.commit()
+            SystemSettingService.invalidate_playbook_engine_cache()
+            r_dirty_high = await client.get("/api/system-settings/playbook-engine", headers=headers)
+            assert r_dirty_high.status_code == 200
+            assert r_dirty_high.json()["data"]["playbook_member_delay_scale"] == 1.0
+            assert r_dirty_high.json()["data"]["playbook_member_delay_max_seconds"] == 0.0
+
+            # 在自定义合法 env（0.7 / 2.5）下，上越界 DB 脏值同样精确回退自定义 env 默认
+            from types import SimpleNamespace
+            from app.services import playbook_service as pb_svc_mod
+            from app.services import system_setting_service as ss_mod
+            from app.workers import playbook_executor as pe_mod
+
+            custom_env = SimpleNamespace(
+                PLAYBOOK_POLL_INTERVAL_SECONDS=2.0,
+                PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS=15,
+                PLAYBOOK_RUNNING_LEASE_SECONDS=90,
+                PLAYBOOK_DRAIN_TIMEOUT_SECONDS=30.0,
+                REGEX_TEST_TIMEOUT_SECONDS=1.5,
+                PLAYBOOK_MEMBER_DELAY_SCALE=0.7,
+                PLAYBOOK_MEMBER_DELAY_MAX_SECONDS=2.5,
+                GLOBAL_RATE_LIMIT=30,
+                ACCOUNT_RATE_LIMIT=15,
+                GROUP_RATE_LIMIT=5,
+                RATE_WINDOW_SECONDS=60,
+            )
+            with monkeypatch.context() as mp:
+                mp.setattr(ss_mod, "get_settings", lambda: custom_env)
+                mp.setattr(pb_svc_mod, "get_settings", lambda: custom_env)
+                mp.setattr(pe_mod, "get_settings", lambda: custom_env)
+                SystemSettingService.invalidate_playbook_engine_cache()
+                r_dirty_custom = await client.get(
+                    "/api/system-settings/playbook-engine", headers=headers
+                )
+                assert r_dirty_custom.status_code == 200
+                assert r_dirty_custom.json()["data"]["playbook_member_delay_scale"] == 0.7
+                assert r_dirty_custom.json()["data"]["playbook_member_delay_max_seconds"] == 2.5
+                pb_exec_custom = PlaybookExecutor()
+                pb_exec_custom.set_db_factory(factory)
+                resolved_custom = await pb_exec_custom._resolve_playbook_engine_config(factory)
+                assert resolved_custom["playbook_member_delay_scale"] == 0.7
+                assert resolved_custom["playbook_member_delay_max_seconds"] == 2.5
+            SystemSettingService.invalidate_playbook_engine_cache()
+
+            # 6) AC03：GET /api/playbooks 的 capacity_check 随 DB 错峰倍率实时变化，且缺键非法 env 三端一致
+            async with factory() as db:
+                pb_cap = Playbook(
+                    owner_user_id=admin.id,
+                    code="pb_delay_cap_sync",
+                    name="错峰容量同步测试",
+                    roles_json=json.dumps(
+                        {
+                            "members": {
+                                "selector": {"mode": "explicit", "account_ids": [1, 2, 3]},
+                                "min_count": 3,
+                            }
+                        }
+                    ),
+                    steps_json=json.dumps(
+                        [
+                            {
+                                "id": "spaced_send",
+                                "type": "send_command",
+                                "target_role": "members",
+                                "execution_mode": "sequential",
+                                "command": ".测试",
+                                "delay_between_members": [40.0, 40.0],
+                            }
+                        ]
+                    ),
+                )
+                db.add(pb_cap)
+                await db.commit()
+
+            # 默认 scale=1.0 时 3 个号间隔 40s，60s 窗内峰值仅 2 条
+            r_list_default = await client.get("/api/playbooks", headers=headers)
+            assert r_list_default.status_code == 200
+            item_default = next(
+                it for it in r_list_default.json()["data"]["items"] if it["code"] == "pb_delay_cap_sync"
+            )
+            assert item_default["capacity_check"]["estimated_peak_group_messages"] == 2
+
+            # 将全局倍率下调至 0.1（间隔变为 4s），60s 窗内 3 个号全部落入窗内 -> 峰值升至 3 条
+            r_fast = await client.put(
+                "/api/system-settings/playbook-engine",
+                headers=headers,
+                json={
+                    **base_payload,
+                    "playbook_member_delay_scale": 0.1,
+                    "playbook_member_delay_max_seconds": 0.0,
+                },
+            )
+            assert r_fast.status_code == 200
+            r_list_fast = await client.get("/api/playbooks", headers=headers)
+            assert r_list_fast.status_code == 200
+            item_fast = next(
+                it for it in r_list_fast.json()["data"]["items"] if it["code"] == "pb_delay_cap_sync"
+            )
+            assert item_fast["capacity_check"]["estimated_peak_group_messages"] == 3
+
+            # CR-01：删除 DB 新键 + 注入非法 env（负倍率 -1.0 / 超上限 5.1 / max=61.0），
+            # GET /api/system-settings/playbook-engine、GET /api/playbooks 预检与执行器三者全部回退 (1.0, 0.0)
+            from sqlalchemy import delete as sa_delete
+
+            async with factory() as db:
+                await db.execute(
+                    sa_delete(SystemSetting).where(
+                        SystemSetting.key.in_(
+                            (
+                                SystemSettingService.PLAYBOOK_MEMBER_DELAY_SCALE,
+                                SystemSettingService.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS,
+                            )
+                        )
+                    )
+                )
+                await db.commit()
+
+            for bad_scale, bad_max in ((-1.0, 61.0), (5.1, -2.0)):
+                invalid_env = SimpleNamespace(
+                    PLAYBOOK_POLL_INTERVAL_SECONDS=2.0,
+                    PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS=15,
+                    PLAYBOOK_RUNNING_LEASE_SECONDS=90,
+                    PLAYBOOK_DRAIN_TIMEOUT_SECONDS=30.0,
+                    REGEX_TEST_TIMEOUT_SECONDS=1.5,
+                    PLAYBOOK_MEMBER_DELAY_SCALE=bad_scale,
+                    PLAYBOOK_MEMBER_DELAY_MAX_SECONDS=bad_max,
+                    GLOBAL_RATE_LIMIT=30,
+                    ACCOUNT_RATE_LIMIT=15,
+                    GROUP_RATE_LIMIT=5,
+                    RATE_WINDOW_SECONDS=60,
+                )
+                with monkeypatch.context() as mp:
+                    mp.setattr(ss_mod, "get_settings", lambda: invalid_env)
+                    mp.setattr(pb_svc_mod, "get_settings", lambda: invalid_env)
+                    mp.setattr(pe_mod, "get_settings", lambda: invalid_env)
+                    SystemSettingService.invalidate_playbook_engine_cache()
+
+                    r_inv_get = await client.get(
+                        "/api/system-settings/playbook-engine", headers=headers
+                    )
+                    assert r_inv_get.status_code == 200
+                    assert r_inv_get.json()["data"]["playbook_member_delay_scale"] == 1.0
+                    assert r_inv_get.json()["data"]["playbook_member_delay_max_seconds"] == 0.0
+
+                    r_inv_list = await client.get("/api/playbooks", headers=headers)
+                    assert r_inv_list.status_code == 200
+                    inv_item = next(
+                        it
+                        for it in r_inv_list.json()["data"]["items"]
+                        if it["code"] == "pb_delay_cap_sync"
+                    )
+                    # 回退 1.0 -> 40s 间隔 60s 窗峰值仍为 2（绝不退化为 0 间隔的 3）
+                    assert inv_item["capacity_check"]["estimated_peak_group_messages"] == 2
+
+                    pb_exec_inv = PlaybookExecutor()
+                    pb_exec_inv.set_db_factory(factory)
+                    resolved_inv = await pb_exec_inv._resolve_playbook_engine_config(factory)
+                    assert resolved_inv["playbook_member_delay_scale"] == 1.0
+                    assert resolved_inv["playbook_member_delay_max_seconds"] == 0.0
+    finally:
+        app.dependency_overrides.clear()
+        SystemSettingService.invalidate_playbook_engine_cache()
+        await engine.dispose()
+

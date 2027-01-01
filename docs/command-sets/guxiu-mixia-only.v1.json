@@ -121,8 +121,8 @@
           "execution_mode": "sequential",
           "command": ".共探秘匣",
           "delay_between_members": [
-            2.0,
-            4.5
+            0.8,
+            1.5
           ],
           "min_success": 2,
           "append_success_accounts_to": "active_players",
@@ -244,7 +244,7 @@
           "mode": "bot_keyword_or_timeout",
           "observer_role": "leader",
           "duration_seconds": 30,
-          "poll_interval_seconds": 1.0,
+          "poll_interval_seconds": 0.5,
           "cursor_mode": "continue",
           "ignore_replies_to_others": true,
           "keywords": [
@@ -268,8 +268,8 @@
           "execution_mode": "sequential",
           "command": ".分宝",
           "delay_between_members": [
-            2.0,
-            4.0
+            0.5,
+            1.2
           ],
           "require_all_targets": true,
           "deadline_window": "share_loot_window",

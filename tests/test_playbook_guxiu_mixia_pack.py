@@ -122,11 +122,13 @@ def test_guxiu_mixia_only_pack_schema_and_template_parity():
     pb_only = only_raw["playbooks"][0]
     assert pb_only == pb_full
 
-    # 核对两处成员随机延迟已精准更新且关键配额/调度参数未漂移
+    # 核对两处成员随机延迟与 wait_box_open 轮询已精准更新且关键配额/调度参数未漂移
     join_step = _get_step(pb_only, "members_join")
+    wait_open_step = _get_step(pb_only, "wait_box_open")
     share_step = _get_step(pb_only, "share_loot")
-    assert join_step["delay_between_members"] == [2.0, 4.5]
-    assert share_step["delay_between_members"] == [2.0, 4.0]
+    assert join_step["delay_between_members"] == [0.8, 1.5]
+    assert wait_open_step["poll_interval_seconds"] == 0.5
+    assert share_step["delay_between_members"] == [0.5, 1.2]
     assert pb_only["trigger_type"] == "manual"
     assert pb_only["schedule_run_count"] == 6
     assert pb_only["schedule_run_interval_seconds"] == 60
@@ -163,16 +165,17 @@ def test_guxiu_mixia_45s_share_loot_window_budget_and_rate_capacity():
     join_min, join_max = join_step["delay_between_members"]
     join_gaps = max_members - 1
     assert join_gaps == 2
-    assert join_gaps * join_min == pytest.approx(4.0)
-    assert join_gaps * join_max == pytest.approx(9.0)
+    assert join_gaps * join_min == pytest.approx(1.6)
+    assert join_gaps * join_max == pytest.approx(3.0)
     # 4 人局在最后一名小号触发 box_opened 后才启动 45s 分宝窗，members_join 延迟不消耗分宝窗
     assert join_step["start_window_name"] == "share_loot_window"
     assert join_step["start_window_seconds"] == 45
     assert join_step["start_window_when"] == {"var": "ctx.box_opened", "op": "exists"}
     assert break_step["start_window_seconds"] == 45
     assert wait_open_step["start_window_seconds"] == 45
+    assert wait_open_step["poll_interval_seconds"] == 0.5
 
-    # 2) share_loot：满编 4 人共 3 次随机间隔，延迟总上限 12.0s，45s 截止窗内剩余 33.0s 留给 4 次发送与回执
+    # 2) share_loot：满编 4 人共 3 次随机间隔，延迟总上限 3.6s，45s 截止窗内剩余 41.4s 留给 4 次发送与回执
     share_min, share_max = share_step["delay_between_members"]
     share_window_seconds = float(share_step["batch_timeout_seconds"])
     assert share_step["deadline_window"] == "share_loot_window"
@@ -182,18 +185,18 @@ def test_guxiu_mixia_45s_share_loot_window_budget_and_rate_capacity():
     assert full_squad_gaps == 3
     min_share_delay_total = full_squad_gaps * share_min
     max_share_delay_total = full_squad_gaps * share_max
-    assert min_share_delay_total == pytest.approx(6.0)
-    assert max_share_delay_total == pytest.approx(12.0)
+    assert min_share_delay_total == pytest.approx(1.5)
+    assert max_share_delay_total == pytest.approx(3.6)
 
     remaining_for_io_4p = share_window_seconds - max_share_delay_total
-    assert remaining_for_io_4p == pytest.approx(33.0)
-    # 4 人局即使每条发送+Bot回执平均 4s（共 16s）仍保有 17s 安全冗余
-    assert remaining_for_io_4p >= 30.0
+    assert remaining_for_io_4p == pytest.approx(41.4)
+    # 4 人局即使每条发送+Bot回执平均 4s（共 16s）仍保有 >25s 安全冗余
+    assert remaining_for_io_4p >= 40.0
 
-    # 3 人局共 2 次间隔（上限 8.0s），剩余 37.0s
+    # 3 人局共 2 次间隔（上限 2.4s），剩余 42.6s
     three_player_gaps = (int(pb["roles"]["leader"]["min_count"]) + int(pb["roles"]["members"]["min_count"])) - 1
     assert three_player_gaps == 2
-    assert share_window_seconds - three_player_gaps * share_max == pytest.approx(37.0)
+    assert share_window_seconds - three_player_gaps * share_max == pytest.approx(42.6)
 
     # 3) 静态三层限流容量核算（60s 窗口）：延迟增加不引入未知窗口或异常峰值膨胀
     cap = PlaybookService.estimate_rate_capacity(
@@ -410,23 +413,23 @@ async def test_guxiu_mixia_4player_max_delay_fits_45s_share_loot_window_e2e(monk
         assert run is not None
         assert run.status == PlaybookRunStatus.COMPLETED
 
-        # 精确核验随机延迟采样区间与次数：members_join 2 次 [2.0, 4.5]，share_loot 3 次 [2.0, 4.0]
+        # 精确核验随机延迟采样区间与次数：members_join 2 次 [0.8, 1.5]，share_loot 3 次 [0.5, 1.2]
         assert recorded_uniform_ranges == [
-            (2.0, 4.5),
-            (2.0, 4.5),
-            (2.0, 4.0),
-            (2.0, 4.0),
-            (2.0, 4.0),
+            (0.8, 1.5),
+            (0.8, 1.5),
+            (0.5, 1.2),
+            (0.5, 1.2),
+            (0.5, 1.2),
         ]
-        # 唤醒前置观察 1.5s；成员错峰休眠序列精确为 2 次 4.5s + 3 次 4.0s
+        # 唤醒前置观察 1.5s；成员错峰休眠序列精确为 2 次 1.5s + 3 次 1.2s
         assert pre_watch_durations == [1.5]
-        assert recorded_sleeps == [4.5, 4.5, 4.0, 4.0, 4.0]
+        assert recorded_sleeps == [1.5, 1.5, 1.2, 1.2, 1.2]
 
-        # 4 名玩家全部在 45s 截止窗内完成 .分宝（实际消耗 12s 延迟 + 8s 交互 = 20s，余量 25s）
+        # 4 名玩家全部在 45s 截止窗内完成 .分宝（实际消耗 3.6s 延迟 + 8s 交互 = 11.6s，余量 33.4s）
         assert [aid for aid, _ts in state["share_times"]] == [1, 2, 3, 4]
         assert state["share_window_opened_at"] is not None
         share_elapsed = state["share_times"][-1][1] - state["share_window_opened_at"]
-        assert share_elapsed == pytest.approx(20.0)
+        assert share_elapsed == pytest.approx(11.6)
         assert share_elapsed < 45.0
 
         async with session_factory() as db:
@@ -525,8 +528,9 @@ async def test_guxiu_mixia_only_pack_api_import_export_roundtrip_and_errors(monk
                 assert pb.group_id == 1
                 assert pb.bot_identifier == "hantianzun*_bot"
                 steps = json.loads(pb.steps_json)
-                assert next(s for s in steps if s["id"] == "members_join")["delay_between_members"] == [2.0, 4.5]
-                assert next(s for s in steps if s["id"] == "share_loot")["delay_between_members"] == [2.0, 4.0]
+                assert next(s for s in steps if s["id"] == "members_join")["delay_between_members"] == [0.8, 1.5]
+                assert next(s for s in steps if s["id"] == "wait_box_open")["poll_interval_seconds"] == 0.5
+                assert next(s for s in steps if s["id"] == "share_loot")["delay_between_members"] == [0.5, 1.2]
 
             # 3) 重复导入（dry_run=true & dry_run=false）幂等更新，不产生重复记录
             r_dry_update = await client.post(
@@ -549,28 +553,79 @@ async def test_guxiu_mixia_only_pack_api_import_export_roundtrip_and_errors(monk
             assert r_apply_update.json()["data"]["playbooks_created"] == 0
             assert r_apply_update.json()["data"]["playbooks_updated"] == 1
 
-            # 4) 模拟旧版延迟（[1.0, 2.0] / [0.5, 1.0]）被独立包覆盖更新为新延迟
+            # 4) AC07 / CR-02：模拟全部不同于模板的本地名称、群、Bot、定时、leader/members 账号选择及旧说明/旧步骤，
+            # 以 preserve 模式重导独立包，逐项断言本地配置完整保留且步骤与说明均确实升级
             async with session_factory() as db:
+                db.add(Group(id=2, owner_user_id=1, chat_id=-1002, name="本地秘匣私群", is_active=True))
+                await db.flush()
                 pb = (
                     await db.execute(
                         select(Playbook).where(Playbook.code == "activity_guxiu_mixia")
                     )
                 ).scalar_one()
+                orig_name = pb.name
+                orig_roles_json = pb.roles_json
+                pb.name = "自定义古修秘匣定时"
+                pb.group_id = 2
+                pb.bot_identifier = "@my_custom_guxiu_bot"
+                pb.trigger_type = "cron"
+                pb.trigger_config = json.dumps({"hour": 12, "minute": 0})
+                pb.description = "旧版古修秘匣说明（待升级）"
+                custom_roles = json.loads(pb.roles_json)
+                custom_roles["leader"]["selector"] = {"mode": "explicit", "account_ids": [201]}
+                custom_roles["members"]["selector"] = {
+                    "mode": "explicit",
+                    "account_ids": [202, 203, 204],
+                }
+                pb.roles_json = json.dumps(custom_roles, ensure_ascii=False)
                 old_steps = json.loads(pb.steps_json)
-                next(s for s in old_steps if s["id"] == "members_join")["delay_between_members"] = [1.0, 2.0]
-                next(s for s in old_steps if s["id"] == "share_loot")["delay_between_members"] = [0.5, 1.0]
+                next(s for s in old_steps if s["id"] == "members_join")["delay_between_members"] = [2.0, 4.5]
+                next(s for s in old_steps if s["id"] == "wait_box_open")["poll_interval_seconds"] = 1.0
+                next(s for s in old_steps if s["id"] == "share_loot")["delay_between_members"] = [2.0, 4.0]
                 pb.steps_json = json.dumps(old_steps, ensure_ascii=False)
                 await db.commit()
 
             r_upgrade = await client.post(
                 "/api/command-sets/import",
-                params={"dry_run": "false"},
+                params={"dry_run": "false", "conflict_mode": "preserve"},
                 json=only_raw,
             )
             assert r_upgrade.status_code == 200
             assert r_upgrade.json()["success"] is True
             assert r_upgrade.json()["data"]["playbooks_created"] == 0
             assert r_upgrade.json()["data"]["playbooks_updated"] == 1
+            async with session_factory() as db:
+                pb_preserved = (
+                    await db.execute(
+                        select(Playbook).where(Playbook.code == "activity_guxiu_mixia")
+                    )
+                ).scalar_one()
+                # 本地自定义全部保留
+                assert pb_preserved.name == "自定义古修秘匣定时"
+                assert pb_preserved.group_id == 2
+                assert pb_preserved.bot_identifier == "@my_custom_guxiu_bot"
+                assert pb_preserved.trigger_type == "cron"
+                assert json.loads(pb_preserved.trigger_config) == {"hour": 12, "minute": 0}
+                preserved_roles = json.loads(pb_preserved.roles_json)
+                assert preserved_roles["leader"]["selector"] == {"mode": "explicit", "account_ids": [201]}
+                assert preserved_roles["members"]["selector"] == {
+                    "mode": "explicit",
+                    "account_ids": [202, 203, 204],
+                }
+                # 模板步骤与说明均确实升级
+                upgraded_steps = json.loads(pb_preserved.steps_json)
+                assert next(s for s in upgraded_steps if s["id"] == "members_join")["delay_between_members"] == [0.8, 1.5]
+                assert next(s for s in upgraded_steps if s["id"] == "wait_box_open")["poll_interval_seconds"] == 0.5
+                assert next(s for s in upgraded_steps if s["id"] == "share_loot")["delay_between_members"] == [0.5, 1.2]
+                assert pb_preserved.description == only_raw["playbooks"][0]["description"]
+                # 还原为默认模板绑定供后续 export 往返核验
+                pb_preserved.name = orig_name
+                pb_preserved.group_id = 1
+                pb_preserved.bot_identifier = "hantianzun*_bot"
+                pb_preserved.trigger_type = "manual"
+                pb_preserved.trigger_config = "{}"
+                pb_preserved.roles_json = orig_roles_json
+                await db.commit()
 
             # 5) GET /api/command-sets/export 导出往返核验并再次回导保持幂等
             r_exp = await client.get("/api/command-sets/export")
@@ -591,8 +646,9 @@ async def test_guxiu_mixia_only_pack_api_import_export_roundtrip_and_errors(monk
             assert exp_pb["schedule_continue_on_error"] is False
             assert exp_pb["quota_period"] == "daily"
             assert exp_pb["quota_max_runs"] == 6
-            assert _get_step(exp_pb, "members_join")["delay_between_members"] == [2.0, 4.5]
-            assert _get_step(exp_pb, "share_loot")["delay_between_members"] == [2.0, 4.0]
+            assert _get_step(exp_pb, "members_join")["delay_between_members"] == [0.8, 1.5]
+            assert _get_step(exp_pb, "wait_box_open")["poll_interval_seconds"] == 0.5
+            assert _get_step(exp_pb, "share_loot")["delay_between_members"] == [0.5, 1.2]
 
             r_reimport = await client.post(
                 "/api/command-sets/import",

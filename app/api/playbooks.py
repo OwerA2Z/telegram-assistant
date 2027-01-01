@@ -54,6 +54,7 @@ async def list_playbooks(
     items = await PlaybookService.get_all(db, current_user.id, skip=skip, limit=limit)
     total = await PlaybookService.count(db, current_user.id)
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    pb_overrides = await SystemSettingService.get_playbook_engine_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, items)
     tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
         db, current_user.id, items
@@ -66,6 +67,7 @@ async def list_playbooks(
                 PlaybookService.build_playbook_out(
                     pb,
                     rate_limit_overrides=rl_overrides,
+                    playbook_engine_overrides=pb_overrides,
                     runtime_meta=runtime_meta_map.get(pb.id),
                     output_templates_map=tpl_map,
                 )
@@ -113,6 +115,7 @@ async def create_playbook(
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
     target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    pb_overrides = await SystemSettingService.get_playbook_engine_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
     tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
         db, current_user.id, [target_pb]
@@ -121,6 +124,7 @@ async def create_playbook(
         PlaybookService.build_playbook_out(
             target_pb,
             rate_limit_overrides=rl_overrides,
+            playbook_engine_overrides=pb_overrides,
             runtime_meta=runtime_meta_map.get(target_pb.id),
             output_templates_map=tpl_map,
         ).model_dump()
@@ -289,6 +293,7 @@ async def get_playbook(
     if not pb:
         return JSONResponse(status_code=404, content=error_response("Playbook not found"))
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    pb_overrides = await SystemSettingService.get_playbook_engine_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [pb])
     tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
         db, current_user.id, [pb]
@@ -297,6 +302,7 @@ async def get_playbook(
         PlaybookService.build_playbook_out(
             pb,
             rate_limit_overrides=rl_overrides,
+            playbook_engine_overrides=pb_overrides,
             runtime_meta=runtime_meta_map.get(pb.id),
             output_templates_map=tpl_map,
         ).model_dump()
@@ -348,6 +354,7 @@ async def update_playbook(
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
     target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    pb_overrides = await SystemSettingService.get_playbook_engine_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
     tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
         db, current_user.id, [target_pb]
@@ -356,6 +363,7 @@ async def update_playbook(
         PlaybookService.build_playbook_out(
             target_pb,
             rate_limit_overrides=rl_overrides,
+            playbook_engine_overrides=pb_overrides,
             runtime_meta=runtime_meta_map.get(target_pb.id),
             output_templates_map=tpl_map,
         ).model_dump()
@@ -508,6 +516,7 @@ async def clear_playbook_quota_cooldown(
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
     target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    pb_overrides = await SystemSettingService.get_playbook_engine_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
     tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
         db, current_user.id, [target_pb]
@@ -523,6 +532,7 @@ async def clear_playbook_quota_cooldown(
             "playbook": PlaybookService.build_playbook_out(
                 target_pb,
                 rate_limit_overrides=rl_overrides,
+                playbook_engine_overrides=pb_overrides,
                 runtime_meta=runtime_meta_map.get(target_pb.id),
                 output_templates_map=tpl_map,
             ).model_dump(),
@@ -543,6 +553,7 @@ async def pause_playbook(
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
     target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    pb_overrides = await SystemSettingService.get_playbook_engine_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
     tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
         db, current_user.id, [target_pb]
@@ -551,6 +562,7 @@ async def pause_playbook(
         PlaybookService.build_playbook_out(
             target_pb,
             rate_limit_overrides=rl_overrides,
+            playbook_engine_overrides=pb_overrides,
             runtime_meta=runtime_meta_map.get(target_pb.id),
             output_templates_map=tpl_map,
         ).model_dump()
@@ -569,6 +581,7 @@ async def resume_playbook(
     fresh = await PlaybookService.get_by_id(db, pb.id, current_user.id)
     target_pb = fresh or pb
     rl_overrides = await SystemSettingService.get_rate_limit_overrides(db)
+    pb_overrides = await SystemSettingService.get_playbook_engine_overrides(db)
     runtime_meta_map = await batch_get_playbook_runtime_meta(db, [target_pb])
     tpl_map = await PlaybookOutputTemplateService.load_templates_map_for_playbooks(
         db, current_user.id, [target_pb]
@@ -577,6 +590,7 @@ async def resume_playbook(
         PlaybookService.build_playbook_out(
             target_pb,
             rate_limit_overrides=rl_overrides,
+            playbook_engine_overrides=pb_overrides,
             runtime_meta=runtime_meta_map.get(target_pb.id),
             output_templates_map=tpl_map,
         ).model_dump()

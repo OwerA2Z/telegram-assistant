@@ -843,3 +843,349 @@ async def test_cr_c01_presend_guard_blocks_send_on_cancel_or_unlock_during_prefe
             assert len((await db.execute(select(AccountExclusiveLock))).scalars().all()) == 0
     finally:
         await engine.dispose()
+
+
+def test_ac02_apply_member_delay_policy_invariants():
+    """AC02：核验 apply_member_delay_policy 全部数学不变量与边界行为。"""
+    from app.services.system_setting_service import apply_member_delay_policy
+
+    assert apply_member_delay_policy(None, scale=0.5, max_seconds=1.0) is None
+    assert apply_member_delay_policy([], scale=0.5, max_seconds=1.0) is None
+    assert apply_member_delay_policy([2.0, 4.0], scale=1.0, max_seconds=0.0) == [2.0, 4.0]
+    assert apply_member_delay_policy([2.0, 4.0], scale=0.5, max_seconds=0.0) == [1.0, 2.0]
+    assert apply_member_delay_policy([2.0, 4.0], scale=1.0, max_seconds=1.0) == [1.0, 1.0]
+    assert apply_member_delay_policy([0.5, 4.0], scale=1.0, max_seconds=1.5) == [0.5, 1.5]
+    assert apply_member_delay_policy([2.0, 4.0], scale=0.0, max_seconds=0.0) == [0.0, 0.0]
+    assert apply_member_delay_policy([2.0, 4.0], scale=-1.0, max_seconds=0.0) == [0.0, 0.0]
+
+
+@pytest.mark.asyncio
+async def test_ac02_ac03_executor_global_member_delay_hot_reload_and_precheck_sync(monkeypatch):
+    """
+    AC02 & AC03：
+    1) PlaybookExecutor 执行带 delay_between_members=[2.0, 4.0] 的 sequential 步骤，
+       在 (1.0, 0.0)、(0.5, 0.0)、(1.0, 1.0)、(0.0, 0.0) 下无需重启即时按新区间调用 _interruptible_sleep；
+       步骤 delay_between_members=None 时始终不睡眠。
+    2) PlaybookExecutor 启动前静态预检同步应用全局倍率/上限：倍率压低导致原本跨出 60s 窗的步骤进入同窗时准确拦截。
+    """
+    from app.schemas.system_setting import PlaybookEngineSettingsUpdate
+    from app.services.system_setting_service import SystemSettingService
+    from app.workers.playbook_executor import PlaybookCapacityBlockedError
+
+    SystemSettingService.invalidate_playbook_engine_cache()
+    engine, session_factory = await _make_db()
+    try:
+        async with session_factory() as db:
+            db.add(AdminUser(id=1, username="admin", password_hash="x", is_active=True))
+            db.add(Group(id=1, owner_user_id=1, chat_id=-1001, name="修仙", is_active=True))
+            db.add_all(
+                [
+                    Account(
+                        id=aid,
+                        owner_user_id=1,
+                        name=f"测试号{aid}",
+                        account_type=AccountType.USER,
+                        is_active=True,
+                        status=AccountStatus.ACTIVE,
+                    )
+                    for aid in (1, 2, 3)
+                ]
+            )
+            pb_delayed = Playbook(
+                owner_user_id=1,
+                code="pb_global_delay_test",
+                name="全局错峰测试",
+                group_id=1,
+                bot_identifier="@game_bot",
+                trigger_type="manual",
+                exclusive_lock=False,
+                roles_json=json.dumps(
+                    {
+                        "members": {
+                            "selector": {"mode": "explicit", "account_ids": [1, 2, 3]},
+                            "min_count": 3,
+                        }
+                    }
+                ),
+                steps_json=json.dumps(
+                    [
+                        {
+                            "id": "seq_step",
+                            "type": "send_command",
+                            "target_role": "members",
+                            "execution_mode": "sequential",
+                            "command": ".测试错峰",
+                            "delay_between_members": [2.0, 4.0],
+                            "on_error": "abort",
+                        }
+                    ]
+                ),
+            )
+            pb_no_delay = Playbook(
+                owner_user_id=1,
+                code="pb_no_delay_test",
+                name="无错峰测试",
+                group_id=1,
+                bot_identifier="@game_bot",
+                trigger_type="manual",
+                exclusive_lock=False,
+                roles_json=json.dumps(
+                    {
+                        "members": {
+                            "selector": {"mode": "explicit", "account_ids": [1, 2, 3]},
+                            "min_count": 3,
+                        }
+                    }
+                ),
+                steps_json=json.dumps(
+                    [
+                        {
+                            "id": "no_delay_step",
+                            "type": "send_command",
+                            "target_role": "members",
+                            "execution_mode": "sequential",
+                            "command": ".无错峰",
+                            "on_error": "abort",
+                        }
+                    ]
+                ),
+            )
+            pb_precheck = Playbook(
+                owner_user_id=1,
+                code="pb_precheck_delay_sync",
+                name="预检错峰同源测试",
+                group_id=1,
+                bot_identifier="@game_bot",
+                trigger_type="manual",
+                exclusive_lock=False,
+                roles_json=json.dumps(
+                    {
+                        "members": {
+                            "selector": {"mode": "explicit", "account_ids": [1, 2, 3]},
+                            "min_count": 3,
+                        }
+                    }
+                ),
+                steps_json=json.dumps(
+                    [
+                        {
+                            "id": "wide_delay_step",
+                            "type": "send_command",
+                            "target_role": "members",
+                            "execution_mode": "sequential",
+                            "command": ".宽间隔",
+                            "delay_between_members": [40.0, 40.0],
+                            "on_error": "abort",
+                        }
+                    ]
+                ),
+            )
+            db.add_all([pb_delayed, pb_no_delay, pb_precheck])
+            await db.commit()
+            pb_delayed_id = pb_delayed.id
+            pb_no_delay_id = pb_no_delay.id
+            pb_precheck_id = pb_precheck.id
+
+        executor = PlaybookExecutor()
+        executor.set_db_factory(session_factory)
+        monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
+        monkeypatch.setattr(
+            pe_module.rate_limiter,
+            "check_all",
+            lambda _a, _g: asyncio.sleep(0, result={"allowed": True, "reason": ""}),
+        )
+        monkeypatch.setattr(
+            pe_module.message_engine,
+            "send",
+            lambda *a, **kw: asyncio.sleep(0, result=SendResult(success=True, message_id=1)),
+        )
+
+        observed_uniform: list[tuple[float, float]] = []
+        observed_sleeps: list[float] = []
+
+        def _fake_uniform(a: float, b: float) -> float:
+            observed_uniform.append((float(a), float(b)))
+            return float(b)
+
+        orig_sleep = executor._interruptible_sleep
+
+        async def _spy_sleep(seconds: float, *events) -> bool:
+            if len(events) == 2:
+                return await orig_sleep(seconds, *events)
+            observed_sleeps.append(float(seconds))
+            return True
+
+        monkeypatch.setattr(pe_module.random, "uniform", _fake_uniform)
+        monkeypatch.setattr(executor, "_interruptible_sleep", _spy_sleep)
+
+        async def _set_delay_policy(scale: float, max_s: float) -> None:
+            async with session_factory() as db:
+                await SystemSettingService.update_playbook_engine_settings(
+                    db,
+                    PlaybookEngineSettingsUpdate(
+                        playbook_poll_interval_seconds=2.0,
+                        playbook_heartbeat_interval_seconds=15,
+                        playbook_running_lease_seconds=90,
+                        playbook_drain_timeout_seconds=30.0,
+                        regex_test_timeout_seconds=1.5,
+                        playbook_member_delay_scale=scale,
+                        playbook_member_delay_max_seconds=max_s,
+                    ),
+                )
+                await db.commit()
+            SystemSettingService.invalidate_playbook_engine_cache()
+
+        # 依次验证 (1.0, 0.0) -> (0.5, 0.0) -> (1.0, 1.0) -> (0.0, 0.0) 实时热生效
+        cases = [
+            (1.0, 0.0, [(2.0, 4.0), (2.0, 4.0)], [4.0, 4.0]),
+            (0.5, 0.0, [(1.0, 2.0), (1.0, 2.0)], [2.0, 2.0]),
+            (1.0, 1.0, [(1.0, 1.0), (1.0, 1.0)], [1.0, 1.0]),
+            (0.0, 0.0, [(0.0, 0.0), (0.0, 0.0)], []),
+        ]
+        for scale, max_s, exp_uniform, exp_sleeps in cases:
+            await _set_delay_policy(scale, max_s)
+            observed_uniform.clear()
+            observed_sleeps.clear()
+            run = await executor.trigger_run(pb_delayed_id, 1, session_factory, wait_completion=True)
+            assert run is not None and run.status == PlaybookRunStatus.COMPLETED
+            assert observed_uniform == exp_uniform
+            assert observed_sleeps == exp_sleeps
+
+        # delay_between_members=None 时无论全局设置如何均不睡眠
+        await _set_delay_policy(2.0, 5.0)
+        observed_uniform.clear()
+        observed_sleeps.clear()
+        run_none = await executor.trigger_run(pb_no_delay_id, 1, session_factory, wait_completion=True)
+        assert run_none is not None and run_none.status == PlaybookRunStatus.COMPLETED
+        assert observed_uniform == []
+        assert observed_sleeps == []
+
+        # AC03：启动前预检同步感知全局倍率（群限流=2/60s：scale=1.0 时 40s 间隔仅峰值2放行；scale=0.1 时 4s 间隔峰值3被拦截）
+        from app.schemas.system_setting import RateLimitSettingsUpdate
+
+        async with session_factory() as db:
+            await SystemSettingService.update_rate_limit_settings(
+                db,
+                RateLimitSettingsUpdate(
+                    enabled=True,
+                    global_limit=30,
+                    account_limit=15,
+                    group_limit=2,
+                    window_seconds=60,
+                ),
+            )
+            await db.commit()
+        SystemSettingService.invalidate_rate_limit_cache()
+
+        await _set_delay_policy(1.0, 0.0)
+        run_pre_ok = await executor.trigger_run(
+            pb_precheck_id,
+            1,
+            session_factory,
+            enforce_rate_limit_check=True,
+            wait_completion=True,
+        )
+        assert run_pre_ok is not None and run_pre_ok.status == PlaybookRunStatus.COMPLETED
+
+        await _set_delay_policy(0.1, 0.0)
+        with pytest.raises(PlaybookCapacityBlockedError) as exc_info:
+            await executor.trigger_run(
+                pb_precheck_id,
+                1,
+                session_factory,
+                enforce_rate_limit_check=True,
+                wait_completion=True,
+            )
+        assert exc_info.value.capacity_check.estimated_peak_group_messages == 3
+        assert exc_info.value.capacity_check.is_sufficient is False
+
+        # CR-01：DB 上越界脏值（scale="5.1" / max="61"）与缺 DB 键 + 非法 env（scale=-1.0 / max=61.0）
+        # 均统一回退 env/safe 默认（1.0 / 0.0），绝不 clamp 为 5.0/60.0 或退化为 0 间隔，且执行器与预检完全一致
+        from types import SimpleNamespace
+        from sqlalchemy import delete as sa_delete
+        from app.models.system_setting import SystemSetting
+        from app.services import playbook_service as pb_svc_mod
+        from app.services import system_setting_service as ss_mod
+
+        # (a) DB 上越界脏值 -> 回退默认 env (1.0, 0.0)，执行器按 [2.0, 4.0] 休眠（绝非 clamp 后的 [10.0, 20.0]）
+        async with session_factory() as db:
+            row_scale = await db.get(SystemSetting, SystemSettingService.PLAYBOOK_MEMBER_DELAY_SCALE)
+            row_max = await db.get(SystemSetting, SystemSettingService.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS)
+            assert row_scale is not None and row_max is not None
+            row_scale.value = "5.1"
+            row_max.value = "61"
+            await db.commit()
+        SystemSettingService.invalidate_playbook_engine_cache()
+
+        resolved_dirty_db = await executor._resolve_playbook_engine_config(session_factory)
+        assert resolved_dirty_db["playbook_member_delay_scale"] == 1.0
+        assert resolved_dirty_db["playbook_member_delay_max_seconds"] == 0.0
+        observed_uniform.clear()
+        observed_sleeps.clear()
+        run_dirty_db = await executor.trigger_run(pb_delayed_id, 1, session_factory, wait_completion=True)
+        assert run_dirty_db is not None and run_dirty_db.status == PlaybookRunStatus.COMPLETED
+        assert observed_uniform == [(2.0, 4.0), (2.0, 4.0)]
+        assert observed_sleeps == [4.0, 4.0]
+        # 预检同步回退 scale=1.0 -> pb_precheck (40s 间隔) 60s 窗峰值 2 <= group_limit=2 正常放行
+        run_pre_dirty_db = await executor.trigger_run(
+            pb_precheck_id, 1, session_factory, enforce_rate_limit_check=True, wait_completion=True
+        )
+        assert run_pre_dirty_db is not None and run_pre_dirty_db.status == PlaybookRunStatus.COMPLETED
+
+        # (b) 缺 DB 键 + 非法 env（负倍率 -1.0 / 超上限 max=61.0）-> GET/预检/执行器全部回退 (1.0, 0.0)
+        async with session_factory() as db:
+            await db.execute(
+                sa_delete(SystemSetting).where(
+                    SystemSetting.key.in_(
+                        (
+                            SystemSettingService.PLAYBOOK_MEMBER_DELAY_SCALE,
+                            SystemSettingService.PLAYBOOK_MEMBER_DELAY_MAX_SECONDS,
+                        )
+                    )
+                )
+            )
+            await db.commit()
+        SystemSettingService.invalidate_playbook_engine_cache()
+
+        bad_env = SimpleNamespace(
+            PLAYBOOK_POLL_INTERVAL_SECONDS=2.0,
+            PLAYBOOK_HEARTBEAT_INTERVAL_SECONDS=15,
+            PLAYBOOK_RUNNING_LEASE_SECONDS=90,
+            PLAYBOOK_DRAIN_TIMEOUT_SECONDS=30.0,
+            REGEX_TEST_TIMEOUT_SECONDS=1.5,
+            PLAYBOOK_MEMBER_DELAY_SCALE=-1.0,
+            PLAYBOOK_MEMBER_DELAY_MAX_SECONDS=61.0,
+            GLOBAL_RATE_LIMIT=30,
+            ACCOUNT_RATE_LIMIT=15,
+            GROUP_RATE_LIMIT=2,
+            RATE_WINDOW_SECONDS=60,
+        )
+        monkeypatch.setattr(ss_mod, "get_settings", lambda: bad_env)
+        monkeypatch.setattr(pb_svc_mod, "get_settings", lambda: bad_env)
+        monkeypatch.setattr(pe_module, "get_settings", lambda: bad_env)
+        SystemSettingService.invalidate_playbook_engine_cache()
+
+        async with session_factory() as db:
+            get_bad_env = await SystemSettingService.get_playbook_engine_settings(db)
+        assert get_bad_env.playbook_member_delay_scale == 1.0
+        assert get_bad_env.playbook_member_delay_max_seconds == 0.0
+
+        resolved_bad_env = await executor._resolve_playbook_engine_config(session_factory)
+        assert resolved_bad_env["playbook_member_delay_scale"] == 1.0
+        assert resolved_bad_env["playbook_member_delay_max_seconds"] == 0.0
+
+        observed_uniform.clear()
+        observed_sleeps.clear()
+        run_bad_env = await executor.trigger_run(pb_delayed_id, 1, session_factory, wait_completion=True)
+        assert run_bad_env is not None and run_bad_env.status == PlaybookRunStatus.COMPLETED
+        # 负 env 倍率绝不会使执行器退化为 0 间隔，与预检保持一致按 1.0 执行 [2.0, 4.0]
+        assert observed_uniform == [(2.0, 4.0), (2.0, 4.0)]
+        assert observed_sleeps == [4.0, 4.0]
+        run_pre_bad_env = await executor.trigger_run(
+            pb_precheck_id, 1, session_factory, enforce_rate_limit_check=True, wait_completion=True
+        )
+        assert run_pre_bad_env is not None and run_pre_bad_env.status == PlaybookRunStatus.COMPLETED
+    finally:
+        SystemSettingService.invalidate_playbook_engine_cache()
+        SystemSettingService.invalidate_rate_limit_cache()
+        await engine.dispose()

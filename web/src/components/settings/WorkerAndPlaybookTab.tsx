@@ -84,6 +84,8 @@ export function WorkerAndPlaybookTab() {
         playbook_running_lease_seconds: playbookData.playbook_running_lease_seconds,
         playbook_drain_timeout_seconds: playbookData.playbook_drain_timeout_seconds,
         regex_test_timeout_seconds: playbookData.regex_test_timeout_seconds,
+        playbook_member_delay_scale: playbookData.playbook_member_delay_scale,
+        playbook_member_delay_max_seconds: playbookData.playbook_member_delay_max_seconds,
       });
       playbookInitializedRef.current = true;
     }
@@ -98,9 +100,11 @@ export function WorkerAndPlaybookTab() {
         playbook_running_lease_seconds: updated.playbook_running_lease_seconds,
         playbook_drain_timeout_seconds: updated.playbook_drain_timeout_seconds,
         regex_test_timeout_seconds: updated.regex_test_timeout_seconds,
+        playbook_member_delay_scale: updated.playbook_member_delay_scale,
+        playbook_member_delay_max_seconds: updated.playbook_member_delay_max_seconds,
       });
       queryClient.setQueryData(["system-settings", "playbook-engine"], updated);
-      messageApi.success("剧本引擎设置已保存（新运行立即生效，在途运行按原租期安全完成）");
+      messageApi.success("剧本引擎设置已保存（多账号错峰与巡检参数立即生效，在途运行按原租期安全完成）");
     },
     onError: (err) => messageApi.error(extractApiErrorMessage(err, "保存剧本引擎设置失败")),
   });
@@ -128,6 +132,8 @@ export function WorkerAndPlaybookTab() {
       playbook_running_lease_seconds: Math.trunc(Number(values.playbook_running_lease_seconds)),
       playbook_drain_timeout_seconds: Number(values.playbook_drain_timeout_seconds),
       regex_test_timeout_seconds: Number(values.regex_test_timeout_seconds),
+      playbook_member_delay_scale: Number(values.playbook_member_delay_scale),
+      playbook_member_delay_max_seconds: Number(values.playbook_member_delay_max_seconds),
     });
   };
 
@@ -343,13 +349,37 @@ export function WorkerAndPlaybookTab() {
             </Form.Item>
           </Space>
 
+          <Divider orientation="left" plain>
+            多账号发言错峰全局控制（保存即生效）
+          </Divider>
+          <Space size="middle" wrap align="start">
+            <Form.Item
+              name="playbook_member_delay_scale"
+              label="多账号错峰间隔倍率（0~5，1.0=按模板原值，0=无间隔）"
+              tooltip="按比例缩放所有协同剧本步骤中配置的 delay_between_members，保存后对存量剧本实时热生效"
+              rules={[{ required: true, message: "请输入多账号错峰间隔倍率" }]}
+            >
+              <InputNumber min={0} max={5} step={0.1} precision={2} style={{ width: 210 }} />
+            </Form.Item>
+            <Form.Item
+              name="playbook_member_delay_max_seconds"
+              label="多账号错峰单次上限（秒，0=不限制）"
+              tooltip="对缩放后的单次成员间错峰延迟做硬上限截断（秒），0 表示不设上限"
+              rules={[{ required: true, message: "请输入多账号错峰单次上限" }]}
+            >
+              <InputNumber min={0} max={60} step={0.5} precision={1} style={{ width: 210 }} />
+            </Form.Item>
+          </Space>
+
           {playbookData?.env_defaults && (
             <div style={{ marginBottom: 14, color: "#888", fontSize: 12 }}>
               环境变量默认值：心跳 {playbookData.env_defaults.playbook_heartbeat_interval_seconds}s
               / 租期 {playbookData.env_defaults.playbook_running_lease_seconds}s / 巡检{" "}
               {playbookData.env_defaults.playbook_poll_interval_seconds}s / 排空{" "}
               {playbookData.env_defaults.playbook_drain_timeout_seconds}s / 正则超时{" "}
-              {playbookData.env_defaults.regex_test_timeout_seconds}s
+              {playbookData.env_defaults.regex_test_timeout_seconds}s / 多账号错峰倍率{" "}
+              {playbookData.env_defaults.playbook_member_delay_scale}x / 错峰上限{" "}
+              {playbookData.env_defaults.playbook_member_delay_max_seconds}s
             </div>
           )}
 

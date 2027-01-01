@@ -419,7 +419,7 @@ export const PLAYBOOK_PRESETS: PlaybookPreset[] = [
         target_role: "members",
         execution_mode: "sequential",
         command: "加入 {{ctx.room_id}}",
-        delay_between_members: [1, 2],
+        delay_between_members: [0.5, 1.2],
         on_error: "abort",
       },
       {

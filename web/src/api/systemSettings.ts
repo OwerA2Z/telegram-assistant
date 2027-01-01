@@ -69,6 +69,8 @@ export interface PlaybookEngineConfigValues {
   playbook_running_lease_seconds: number;
   playbook_drain_timeout_seconds: number;
   regex_test_timeout_seconds: number;
+  playbook_member_delay_scale: number;
+  playbook_member_delay_max_seconds: number;
 }
 
 export interface PlaybookEngineSettings extends PlaybookEngineConfigValues {

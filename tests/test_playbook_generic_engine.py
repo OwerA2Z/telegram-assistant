@@ -497,7 +497,7 @@ async def test_ac02_chuhai_lieyao_full_matrix(monkeypatch):
         cfg = get_settings()
         monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 40)
         monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 40)
-        monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 10)
+        monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 15)
         monkeypatch.setattr(pe_module.task_executor, "account_send_lock", _ok_send_lock)
         monkeypatch.setattr(
             pe_module.rate_limiter,
@@ -526,9 +526,15 @@ async def test_ac02_chuhai_lieyao_full_matrix(monkeypatch):
                 sid = _next_id()
                 rid = _next_id()
                 if content == ".探路" and account.id == 1:
-                    day_cnt = sum(1 for a, c in sent_2a if a == 1 and c == ".探路")
-                    txt = scout_day2 if day_cnt == 1 else "遭遇墨蛟翻船，巨浪滔天！"
-                    return InteractiveResult(True, "success", sent_message_id=sid, bot_reply_text=txt, bot_reply_msg_id=rid, extracted_vars={"scout_result": txt})
+                    wr_kws = kwargs.get("extract_vars") or {}
+                    if "scout_result" in wr_kws:
+                        scout_cnt = sum(
+                            1
+                            for w in wait_calls
+                            if "征兆" in (w.get("keywords") or [])
+                        )
+                        txt = scout_day2 if scout_cnt == 2 else "遭遇墨蛟翻船，巨浪滔天！"
+                        return InteractiveResult(True, "success", sent_message_id=sid, bot_reply_text=txt, bot_reply_msg_id=rid, extracted_vars={"scout_result": txt})
                 return InteractiveResult(True, "success", sent_message_id=sid, bot_reply_text=f"ok:{content}", bot_reply_msg_id=rid)
 
             async def wait_2a(account, group, **kwargs):
@@ -570,15 +576,15 @@ async def test_ac02_chuhai_lieyao_full_matrix(monkeypatch):
             assert sum(1 for a, c in sent_2a if c == f".航向 {sea_override}") == 15
             assert [a for a, c in sent_2a if c == ".出海猎妖"] == [1]
             assert [a for a, c in sent_2a if c == ".起锚"] == [1]
-            # 第2日队员发 expect_day2_cmd（4人）；第3日墨蛟翻船队员发 .护船（4人），不误判终局，共3日完成
-            day2_and_3_leader_scouts = [a for a, c in sent_2a if a == 1 and c == ".探路"]
-            assert len(day2_and_3_leader_scouts) == 2
+            # 第2日全员含开船号发 expect_day2_cmd（5人，开船号排第1）；第3日墨蛟翻船全员含开船号发 .护船（5人），不误判终局，共3日完成
             if expect_day2_cmd == ".探路":
-                assert sum(1 for a, c in sent_2a if a in (2, 3, 4, 5) and c == ".探路") == 4
+                # 第2日船长探路(1) + 第2日全员探路(1,2,3,4,5) + 第3日船长探路(1)
+                assert [a for a, c in sent_2a if c == ".探路"] == [1, 1, 2, 3, 4, 5, 1]
             else:
-                assert [a for a, c in sent_2a if c == ".出手"] == [2, 3, 4, 5]
-            # 第1日5人护船 + 第3日4队员护船 = 9条护船
-            assert sum(1 for _, c in sent_2a if c == ".护船") == 9
+                assert [a for a, c in sent_2a if a == 1 and c == ".探路"] == [1, 1]
+                assert [a for a, c in sent_2a if c == ".出手"] == [1, 2, 3, 4, 5]
+            # 第1日5人护船 + 第3日5人护船（含开船号）= 10条护船
+            assert sum(1 for _, c in sent_2a if c == ".护船") == 10
             async with raw_factory() as db:
                 st_ids = [s.step_id for s in (await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_2a.id))).scalars().all()]
                 assert any(sid.startswith("voyage_days[1]/") for sid in st_ids)
@@ -612,7 +618,7 @@ async def test_ac02_chuhai_lieyao_full_matrix(monkeypatch):
         run_2b = await PlaybookExecutor().trigger_run(pb_id, 1, raw_factory, override_vars={"days": 1}, enforce_rate_limit_check=True, wait_completion=True)
         assert run_2b is not None and run_2b.status == PlaybookRunStatus.COMPLETED
         assert [a for a, c in sent_2b if c == ".航向 外海"] == [1, 2, 3, 4]
-        assert [a for a, c in sent_2b if c == ".出手"] == [2, 3, 4]
+        assert [a for a, c in sent_2b if c == ".出手"] == [1, 2, 3, 4]
         assert [c for a, c in sent_2b if a == 5] == [".登船"]  # m4 登船失败后零后续发信
         await _assert_all_locks_released(raw_factory)
 
@@ -881,9 +887,9 @@ async def test_ac03_ownership_pagination_hv_reset_fallback_and_deadline_retry(mo
         monkeypatch.setattr(pe_module.message_engine, "wait_for_bot_message", wait_r06)
         run_r06 = await PlaybookExecutor().trigger_run(pb_id, 1, raw_factory, override_vars={"days": 2}, wait_completion=True)
         assert run_r06 is not None and run_r06.status == PlaybookRunStatus.FAILED
-        # 第1日：未知征兆走船长 .探路 + 未知结果走默认 .护船；第2日：未再次发 .护船 或 .探路
+        # 第1日：未知征兆走船长 .探路 + 未知结果全员(含开船号)走默认 .护船；第2日：未再次发 .护船 或 .探路
         assert [a for a, c in sent_r06 if c == ".探路"] == [1]
-        assert [a for a, c in sent_r06 if c == ".护船"] == [2]
+        assert [a for a, c in sent_r06 if c == ".护船"] == [1, 2]
         ctx_after = json.loads(run_r06.context_vars_json)
         assert "member_action" not in ctx_after and "omen_text" not in ctx_after
 
@@ -1286,7 +1292,7 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
             await PlaybookExecutor().trigger_run(unbounded_pb_id, 1, raw_factory, enforce_rate_limit_check=True)
         assert exc_u.value.capacity_check.estimated_peak_group_messages == 10  # DB 实查 5 人 × 2 步 = 10 > 5
 
-        # ---- 3c: 5人3日出海猎妖（互斥去重峰值 36）在 GROUP=25, GLOBAL=30 下静态如实阻断 ----
+        # ---- 3c: 5人3日出海猎妖（含开船号同步发处理命令，互斥去重峰值 39、船长单账号峰值 11）在 GROUP=25, GLOBAL=30, ACCOUNT=10 下静态如实阻断 ----
         lieyao_def = _get_template_playbook("activity_chuhai_lieyao")
         for s in lieyao_def["steps"]:
             if s.get("delay_between_members"):
@@ -1300,8 +1306,8 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
             lieyao_def["roles"], lieyao_def["steps"], vars_map=lieyao_def["vars"],
             group_rate_limit=25, global_rate_limit=30, account_rate_limit=10, rate_window_seconds=60,
         )
-        assert cap_25.estimated_peak_group_messages == 36
-        assert cap_25.estimated_peak_account_messages == 8
+        assert cap_25.estimated_peak_group_messages == 39
+        assert cap_25.estimated_peak_account_messages == 11
         assert cap_25.is_sufficient is False
 
         # ---- 4a: 真实滑窗 5/60s：4人秘匣先拦截 -> ignore_rate_limit_check=True 放行但不绕真实限流 -> 5/5 撞限 -> require_all_targets 判 FAILED ----
@@ -1395,7 +1401,7 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
             monkeypatch.setattr(rl_module, "redis", _SlidingWindowRedisStub(clock))
             monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", grp_lim)
             monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", glb_lim)
-            monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 10)
+            monkeypatch.setattr(cfg, "ACCOUNT_RATE_LIMIT", 15)
             ex = PlaybookExecutor()
             monkeypatch.setattr(ex, "_now_mono", clock.mono)
             monkeypatch.setattr(ex, "_now_wall", clock.wall)
@@ -1448,14 +1454,14 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
             await _assert_all_locks_released(raw_factory)
             return run, sent_log
 
-        # ---- 4b-②: 5人3日无间隔猎妖在 GROUP=40, GLOBAL=40 下不传强制标记直通并跑通 ----
+        # ---- 4b-②: 5人3日无间隔猎妖在 GROUP=40, GLOBAL=40, ACCOUNT=15 下不传强制标记直通并跑通（共 39 条）----
         run_40, sent_40 = await _run_lieyao_with_real_window(
             grp_lim=40, glb_lim=40, ignore_check=False, inter_day_gap=0.0, backoff_advance=2.0
         )
         assert run_40 is not None and run_40.status == PlaybookRunStatus.COMPLETED
-        assert len(sent_40) == 36
+        assert len(sent_40) == 39
 
-        # ---- 4b-③: 25/60s 40s 反例（CR-03）：先预检阻断 -> 强制放行但不绕真实限流 -> 16+10=26 > 25 第26条撞限 FAILED ----
+        # ---- 4b-③: 25/60s 40s 反例（CR-03）：先预检阻断 -> 强制放行但不绕真实限流 -> 17+11=28 > 25 第26条撞限 FAILED ----
         monkeypatch.setattr(cfg, "GROUP_RATE_LIMIT", 25)
         monkeypatch.setattr(cfg, "GLOBAL_RATE_LIMIT", 30)
         with pytest.raises(PlaybookCapacityBlockedError):
@@ -1465,14 +1471,14 @@ async def test_ac05_short_tx_precheck_matrix_and_real_sliding_window_rate_limits
             grp_lim=25, glb_lim=30, ignore_check=True, inter_day_gap=40.0, backoff_advance=2.0
         )
         assert run_40s_counter is not None and run_40s_counter.status == PlaybookRunStatus.FAILED
-        assert len(sent_40s) == 25  # 前 16 + 次日前 9 = 25 成功，第 26 条撞限且 2 次 2s 退避后仍在 <60s 内失败收口！
+        assert len(sent_40s) == 25  # 前 17 + 次日前 8 = 25 成功，第 26 条撞限且 2 次 2s 退避后仍在 <60s 内失败收口！
 
-        # ---- 4b-④: 25/60s 模拟 Bot 延迟 >=60s 正例（非配置下界）：先预检阻断 -> 强制放行走真实滑窗 -> 峰值16<=25 COMPLETED ----
+        # ---- 4b-④: 25/60s 模拟 Bot 延迟 >=60s 正例（非配置下界）：先预检阻断 -> 强制放行走真实滑窗 -> 峰值17<=25 COMPLETED ----
         run_60s_sim, sent_60s = await _run_lieyao_with_real_window(
             grp_lim=25, glb_lim=30, ignore_check=True, inter_day_gap=60.5, backoff_advance=2.0
         )
         assert run_60s_sim is not None and run_60s_sim.status == PlaybookRunStatus.COMPLETED
-        assert len(sent_60s) == 36
+        assert len(sent_60s) == 39
 
         # ---- 4b-⑤: 25/60s 配置级静态下界正例（独立通用剧本轮尾 wait(fixed, 60)，不传 ignore_rate_limit_check 直通！）----
         spaced_generic_pb = {
@@ -2172,7 +2178,7 @@ async def test_cr_code_01_real_templates_through_real_message_engine(monkeypatch
                 # 使用真实游戏 Bot 行动回执格式，匹配模板 success_keywords
                 bus.post_bot_message(f"你选择【{text.lstrip('.')}】。", reply_to_msg_id=mid)
                 day_state["act_cnt"] += 1
-                need = 5 if day_state["day"] == 1 else 4
+                need = 5
                 if day_state["act_cnt"] == need:
                     day_state["act_cnt"] = 0
                     day_state["day"] += 1
@@ -2191,11 +2197,11 @@ async def test_cr_code_01_real_templates_through_real_message_engine(monkeypatch
             wait_completion=True,
         )
         assert run_1b is not None and run_1b.status == PlaybookRunStatus.COMPLETED
-        # 校验第2日队员发的是 .出手（4人），绝未被先到的 @other_captain 雾锁暗礁带偏成 .探路！
-        assert [a for a, _, t in bus_1b.sent_log if t == ".出手"] == [2, 3, 4, 5]
+        # 校验第2日全员含开船号发的是 .出手（5人，开船号排第1），绝未被先到的 @other_captain 雾锁暗礁带偏成 .探路！
+        assert [a for a, _, t in bus_1b.sent_log if t == ".出手"] == [1, 2, 3, 4, 5]
         assert sum(1 for a, _, t in bus_1b.sent_log if a in (2, 3, 4, 5) and t == ".探路") == 0
-        # 第1日5人护船 + 第3日4队员护船 = 9 条 .护船
-        assert sum(1 for _, _, t in bus_1b.sent_log if t == ".护船") == 9
+        # 第1日5人护船 + 第3日5人护船（含开船号）= 10 条 .护船
+        assert sum(1 for _, _, t in bus_1b.sent_log if t == ".护船") == 10
         async with raw_factory() as db:
             steps_1b = list((await db.execute(select(PlaybookRunStep).where(PlaybookRunStep.run_id == run_1b.id))).scalars().all())
             day1_wait = [s for s in steps_1b if s.step_id == "voyage_days[1]/wait_day_start"]
@@ -2787,13 +2793,31 @@ async def test_cr_code_04_capacity_precheck_soundness_counterexamples_and_positi
         async with raw_factory() as db:
             assert list((await db.execute(select(PlaybookRun).where(PlaybookRun.playbook_id == pb_4d_id))).scalars().all()) == []
 
-        # 4E：保留 36（默认无间隔5人3日猎妖）与 16（轮尾无条件 fixed 60）正例不退化
+        # 4E：保留 39/11（5人3日猎妖含开船号发处理命令）与 16（轮尾无条件 fixed 60）正例不退化，并验证单账号 10 拦 / 11 与默认 15 放行
         lieyao = _get_template_playbook("activity_chuhai_lieyao")
-        cap_36 = PlaybookService.estimate_rate_capacity(
+        cap_39_blocked = PlaybookService.estimate_rate_capacity(
             lieyao["roles"], lieyao["steps"], vars_map=lieyao["vars"],
             group_rate_limit=40, global_rate_limit=40, account_rate_limit=10, rate_window_seconds=60,
         )
-        assert cap_36.estimated_peak_group_messages == 36 and cap_36.is_sufficient is True
+        assert cap_39_blocked.estimated_peak_group_messages == 39
+        assert cap_39_blocked.estimated_peak_account_messages == 11
+        assert cap_39_blocked.is_sufficient is False
+
+        cap_39_11 = PlaybookService.estimate_rate_capacity(
+            lieyao["roles"], lieyao["steps"], vars_map=lieyao["vars"],
+            group_rate_limit=40, global_rate_limit=40, account_rate_limit=11, rate_window_seconds=60,
+        )
+        assert cap_39_11.estimated_peak_group_messages == 39
+        assert cap_39_11.estimated_peak_account_messages == 11
+        assert cap_39_11.is_sufficient is True
+
+        cap_39_15 = PlaybookService.estimate_rate_capacity(
+            lieyao["roles"], lieyao["steps"], vars_map=lieyao["vars"],
+            group_rate_limit=40, global_rate_limit=40, account_rate_limit=15, rate_window_seconds=60,
+        )
+        assert cap_39_15.estimated_peak_group_messages == 39
+        assert cap_39_15.estimated_peak_account_messages == 11
+        assert cap_39_15.is_sufficient is True
 
         cap_16 = PlaybookService.estimate_rate_capacity(
             {
@@ -3939,7 +3963,7 @@ async def test_lieyao_real_bot_transcript_and_default_early_exit(monkeypatch):
         bus_a = _FakeTelegramGroupBus()
         bus_a.register_account(1, 80001, "cap_real", "船长")
         bus_a.register_account(2, 80002, "crew_real", "船员1")
-        st_a = {"day": 1, "sea_cnt": 0, "act_cnt": 0}
+        st_a = {"day": 1, "sea_cnt": 0, "act_cnt": 0, "scouted_days": set()}
 
         def on_send_a(bus: _FakeTelegramGroupBus, acc_id: int, mid: int, text: str):
             if text == ".出海猎妖":
@@ -3977,7 +4001,8 @@ async def test_lieyao_real_bot_transcript_and_default_early_exit(monkeypatch):
                         bus.post_bot_message(
                             "【猎妖船】第3日 · 外海 征兆：暗流翻涌。45 秒内各自应对：.出手 / .护船 / .探路 / .祭符"
                         )
-            elif text == ".探路" and acc_id == 1:
+            elif text == ".探路" and acc_id == 1 and st_a["day"] not in st_a["scouted_days"]:
+                st_a["scouted_days"].add(st_a["day"])
                 if st_a["day"] == 2:
                     bus.post_bot_message("你攀上桅杆看清了：是【雾锁暗礁】，宜由同伴继续探路避险。", reply_to_msg_id=mid)
                 else:
@@ -3985,7 +4010,7 @@ async def test_lieyao_real_bot_transcript_and_default_early_exit(monkeypatch):
             elif text in (".护船", ".出手", ".探路"):
                 bus.post_bot_message(f"你选择【{text.lstrip('.')}】。", reply_to_msg_id=mid)
                 st_a["act_cnt"] += 1
-                need = 2 if st_a["day"] == 1 else 1
+                need = 2
                 if st_a["act_cnt"] == need:
                     st_a["act_cnt"] = 0
                     st_a["day"] += 1
@@ -4008,8 +4033,10 @@ async def test_lieyao_real_bot_transcript_and_default_early_exit(monkeypatch):
         )
         assert run_a is not None and run_a.status == PlaybookRunStatus.COMPLETED
         assert [a for a, _, t in bus_a.sent_log if t == ".航向 外海"] == [1, 2, 1, 2, 1, 2]
-        assert [a for a, _, t in bus_a.sent_log if t == ".探路"] == [1, 2, 1]
-        assert [a for a, _, t in bus_a.sent_log if t == ".护船"] == [1, 2, 2]
+        # 第2日：船长先探路(1)，随后全员(1,2)按雾锁暗礁发 .探路；第3日：船长探路(1)
+        assert [a for a, _, t in bus_a.sent_log if t == ".探路"] == [1, 1, 2, 1]
+        # 第1日：全员(1,2)特殊护船；第3日：全员(1,2)按墨蛟翻船发 .护船
+        assert [a for a, _, t in bus_a.sent_log if t == ".护船"] == [1, 2, 1, 2]
         await _assert_all_locks_released(raw_factory)
 
         # 子场景 B：默认 boat_marker="" 时，第2日等选海域收到【猎妖船·返航】提前沉船广播应触发早停而非死等超时
@@ -4862,36 +4889,52 @@ async def test_lieyao_ship_only_pack_consistency_delays_and_import_roundtrip(mon
     assert len(only_bundle.playbooks) == 1
     assert any(pb.code == "activity_chuhai_lieyao" for pb in full_bundle.playbooks)
 
-    # 3) 校验 4 处成员间随机延迟值及 5 人满编在各截止窗内的最大延迟预算
+    # 3) 校验 4 处成员间随机延迟值、2 处公告轮询、开船号目标组 crew_all 及 5 人满编截止窗最大延迟预算
     top_steps = {s["id"]: s for s in pb_only["steps"]}
     loop_steps = {s["id"]: s for s in top_steps["voyage_days"]["steps"]}
 
-    assert top_steps["members_board"]["delay_between_members"] == [2.0, 4.5]
-    assert loop_steps["choose_sea"]["delay_between_members"] == [1.2, 2.5]
-    assert loop_steps["special_guard"]["delay_between_members"] == [1.5, 3.0]
-    assert loop_steps["members_action"]["delay_between_members"] == [1.5, 3.0]
+    assert top_steps["members_board"]["delay_between_members"] == [0.8, 1.5]
+    assert loop_steps["wait_day_start"]["poll_interval_seconds"] == 0.5
+    assert loop_steps["choose_sea"]["delay_between_members"] == [0.3, 0.8]
+    assert loop_steps["wait_omen"]["poll_interval_seconds"] == 0.5
+    assert loop_steps["special_guard"]["delay_between_members"] == [0.4, 1.0]
+    assert loop_steps["members_action"]["target_group"] == "crew_all"
+    assert loop_steps["members_action"]["delay_between_members"] == [0.4, 1.0]
 
     # 5人满编（1队长+4小号）最大成员间隔总耗时须严格留足截止窗余量
     max_members = int(pb_only["roles"]["members"]["selector"]["limit"])
     max_crew = int(pb_only["roles"]["leader"]["selector"]["limit"]) + max_members
     assert max_members == 4 and max_crew == 5
-    # members_board: 4名小号（3段间隔）<< 120s 集结窗
-    assert (max_members - 1) * top_steps["members_board"]["delay_between_members"][1] <= 15.0
-    # choose_sea: 5人全员（4段间隔）< 30s 选海域窗，至少保留 20s 供 5 次发信回执
+    # members_board: 4名小号（3段间隔，最大 4.5s）<< 120s 集结窗
+    assert (max_members - 1) * top_steps["members_board"]["delay_between_members"][1] <= 5.0
+    # choose_sea: 5人全员（4段间隔，最大 3.2s）< 30s 选海域窗，至少保留 26s 供 5 次发信回执与公告迟读
     sea_window = loop_steps["choose_sea"]["batch_timeout_seconds"]
     assert sea_window == 30
-    assert (max_crew - 1) * loop_steps["choose_sea"]["delay_between_members"][1] <= sea_window - 20.0
-    # special_guard: 5人全员（4段间隔）< 45s 征兆窗，至少保留 33s
+    assert (max_crew - 1) * loop_steps["choose_sea"]["delay_between_members"][1] <= sea_window - 26.0
+    # special_guard: 5人全员（4段间隔，最大 4.0s）< 45s 征兆窗，至少保留 41s
     guard_window = loop_steps["special_guard"]["batch_timeout_seconds"]
     assert guard_window == 45
-    assert (max_crew - 1) * loop_steps["special_guard"]["delay_between_members"][1] <= guard_window - 33.0
-    # members_action: 4名小号（3段间隔）< 45s 征兆窗（同窗含船长 .探路），至少保留 36s
+    assert (max_crew - 1) * loop_steps["special_guard"]["delay_between_members"][1] <= guard_window - 41.0
+    # members_action: 5人全员含开船号（4段间隔，最大 4.0s）< 45s 征兆窗（同窗含船长 .探路），至少保留 41s
     action_window = loop_steps["members_action"]["batch_timeout_seconds"]
     assert action_window == 45
-    assert (max_members - 1) * loop_steps["members_action"]["delay_between_members"][1] <= action_window - 36.0
+    assert (max_crew - 1) * loop_steps["members_action"]["delay_between_members"][1] <= action_window - 41.0
 
-    # 4) 静态限流容量核算仍为 36 条（5人3日无Bot等待最短跨度仍 <60s）
-    cap = PlaybookService.estimate_rate_capacity(
+    # 4) 静态限流容量核算为总峰值 39 / 船长单账号峰值 11（默认 account=15 与 11 放行，10 阻断）
+    cap_default = PlaybookService.estimate_rate_capacity(
+        pb_only["roles"],
+        pb_only["steps"],
+        vars_map=pb_only["vars"],
+        group_rate_limit=40,
+        global_rate_limit=40,
+        account_rate_limit=15,
+        rate_window_seconds=60,
+    )
+    assert cap_default.estimated_peak_group_messages == 39
+    assert cap_default.estimated_peak_account_messages == 11
+    assert cap_default.is_sufficient is True
+
+    cap_acc_10 = PlaybookService.estimate_rate_capacity(
         pb_only["roles"],
         pb_only["steps"],
         vars_map=pb_only["vars"],
@@ -4900,8 +4943,9 @@ async def test_lieyao_ship_only_pack_consistency_delays_and_import_roundtrip(mon
         account_rate_limit=10,
         rate_window_seconds=60,
     )
-    assert cap.estimated_peak_group_messages == 36
-    assert cap.is_sufficient is True
+    assert cap_acc_10.estimated_peak_group_messages == 39
+    assert cap_acc_10.estimated_peak_account_messages == 11
+    assert cap_acc_10.is_sufficient is False
 
     # 5) 通过 FastAPI /api/command-sets/import (dry_run + apply + 幂等更新) 与 /export 实测解析导入
     engine, raw_factory = await _make_db()
@@ -4981,11 +5025,148 @@ async def test_lieyao_ship_only_pack_consistency_delays_and_import_roundtrip(mon
             assert exp_lieyao["bot_identifier"] == "hantianzun*_bot"
             exp_top = {s["id"]: s for s in exp_lieyao["steps"]}
             exp_loop = {s["id"]: s for s in exp_top["voyage_days"]["steps"]}
-            assert exp_top["members_board"]["delay_between_members"] == [2.0, 4.5]
-            assert exp_loop["choose_sea"]["delay_between_members"] == [1.2, 2.5]
-            assert exp_loop["special_guard"]["delay_between_members"] == [1.5, 3.0]
-            assert exp_loop["members_action"]["delay_between_members"] == [1.5, 3.0]
+            assert exp_top["members_board"]["delay_between_members"] == [0.8, 1.5]
+            assert exp_loop["wait_day_start"]["poll_interval_seconds"] == 0.5
+            assert exp_loop["choose_sea"]["delay_between_members"] == [0.3, 0.8]
+            assert exp_loop["wait_omen"]["poll_interval_seconds"] == 0.5
+            assert exp_loop["special_guard"]["delay_between_members"] == [0.4, 1.0]
+            assert exp_loop["members_action"]["target_group"] == "crew_all"
+            assert exp_loop["members_action"]["delay_between_members"] == [0.4, 1.0]
+
+            # 6) AC07 / CR-02：preserve 模式重导新版猎妖船独立包：
+            # 预置全部不同于模板的本地名称、群、Bot、定时、leader/members 账号选择及旧说明/旧步骤，
+            # 重导后逐项断言本地配置完整保留且步骤与说明确实升级。
+            async with raw_factory() as db:
+                db.add(Group(id=2, owner_user_id=1, chat_id=-1002, name="本地猎妖私群", is_active=True))
+                await db.flush()
+                pb_row = (
+                    await db.execute(
+                        select(Playbook).where(Playbook.code == "activity_chuhai_lieyao")
+                    )
+                ).scalar_one()
+                pb_row.name = "自定义猎妖定时船"
+                pb_row.group_id = 2
+                pb_row.bot_identifier = "@my_custom_lieyao_bot"
+                pb_row.trigger_type = "cron"
+                pb_row.trigger_config = json.dumps({"hour": 20, "minute": 30})
+                pb_row.description = "旧版猎妖说明：队员发处理命令，峰值36条"
+                custom_roles = json.loads(pb_row.roles_json)
+                custom_roles["leader"]["selector"] = {"mode": "explicit", "account_ids": [101]}
+                custom_roles["members"]["selector"] = {
+                    "mode": "explicit",
+                    "account_ids": [102, 103, 104, 105],
+                }
+                pb_row.roles_json = json.dumps(custom_roles, ensure_ascii=False)
+                old_steps = json.loads(pb_row.steps_json)
+                next(s for s in old_steps if s["id"] == "members_board")["delay_between_members"] = [2.0, 4.5]
+                old_loop = next(s for s in old_steps if s["id"] == "voyage_days")["steps"]
+                next(s for s in old_loop if s["id"] == "wait_day_start")["poll_interval_seconds"] = 1.0
+                next(s for s in old_loop if s["id"] == "choose_sea")["delay_between_members"] = [1.2, 2.5]
+                next(s for s in old_loop if s["id"] == "wait_omen")["poll_interval_seconds"] = 1.0
+                next(s for s in old_loop if s["id"] == "special_guard")["delay_between_members"] = [1.5, 3.0]
+                next(s for s in old_loop if s["id"] == "members_action")["target_group"] = "crew_members"
+                next(s for s in old_loop if s["id"] == "members_action")["delay_between_members"] = [1.5, 3.0]
+                pb_row.steps_json = json.dumps(old_steps, ensure_ascii=False)
+                await db.commit()
+
+            resp_preserve = await client.post(
+                "/api/command-sets/import",
+                params={"dry_run": "false", "conflict_mode": "preserve"},
+                json=only_raw,
+            )
+            assert resp_preserve.status_code == 200
+            assert resp_preserve.json()["success"] is True
+            async with raw_factory() as db:
+                pb_after = (
+                    await db.execute(
+                        select(Playbook).where(Playbook.code == "activity_chuhai_lieyao")
+                    )
+                ).scalar_one()
+                # 本地自定义全部保留
+                assert pb_after.name == "自定义猎妖定时船"
+                assert pb_after.group_id == 2
+                assert pb_after.bot_identifier == "@my_custom_lieyao_bot"
+                assert pb_after.trigger_type == "cron"
+                assert json.loads(pb_after.trigger_config) == {"hour": 20, "minute": 30}
+                roles_after = json.loads(pb_after.roles_json)
+                assert roles_after["leader"]["selector"] == {"mode": "explicit", "account_ids": [101]}
+                assert roles_after["members"]["selector"] == {
+                    "mode": "explicit",
+                    "account_ids": [102, 103, 104, 105],
+                }
+                # 模板步骤与说明均已确实升级
+                upgraded_steps = json.loads(pb_after.steps_json)
+                upgraded_top = {s["id"]: s for s in upgraded_steps}
+                upgraded_loop = {s["id"]: s for s in upgraded_top["voyage_days"]["steps"]}
+                assert upgraded_top["members_board"]["delay_between_members"] == [0.8, 1.5]
+                assert upgraded_loop["wait_day_start"]["poll_interval_seconds"] == 0.5
+                assert upgraded_loop["choose_sea"]["delay_between_members"] == [0.3, 0.8]
+                assert upgraded_loop["wait_omen"]["poll_interval_seconds"] == 0.5
+                assert upgraded_loop["special_guard"]["delay_between_members"] == [0.4, 1.0]
+                assert upgraded_loop["members_action"]["target_group"] == "crew_all"
+                assert upgraded_loop["members_action"]["delay_between_members"] == [0.4, 1.0]
+                assert pb_after.description == pb_only["description"]
+                assert "峰值39条" in pb_after.description and "全员含开船号" in pb_after.description
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
+
+
+def test_all_command_set_packs_parity_json_bot_and_tightened_delays():
+    """AC06：核验全仓 8 份命令集 JSON 与主模板逐字段一致、符合 [json-bot] 约定，并校验 R05 收紧后的多账号延迟。"""
+    from app.schemas.command_set import CommandSetBundleV1
+
+    cmd_dir = Path(__file__).resolve().parent.parent / "docs" / "command-sets"
+    main_path = cmd_dir / "fanren-xiuxian-template.v1.json"
+    main_raw = json.loads(main_path.read_text(encoding="utf-8"))
+    CommandSetBundleV1.model_validate(main_raw)
+    main_by_code = {pb["code"]: pb for pb in main_raw["playbooks"]}
+
+    json_files = sorted(cmd_dir.glob("*.json"))
+    assert len(json_files) == 8
+    for jf in json_files:
+        raw = json.loads(jf.read_text(encoding="utf-8"))
+        CommandSetBundleV1.model_validate(raw)
+        assert raw["defaults"]["group_name"] == "修仙", f"{jf.name} group_name mismatch"
+        assert raw["defaults"]["bot_identifier"] == "hantianzun*_bot", f"{jf.name} bot_identifier mismatch"
+        if jf.name != main_path.name:
+            for pb in raw["playbooks"]:
+                assert pb == main_by_code[pb["code"]], f"{jf.name} diverged from main template on {pb['code']}"
+
+    def _step(code: str, dotted: str) -> dict[str, Any]:
+        cur = main_by_code[code]["steps"]
+        for idx, part in enumerate(dotted.split(".")):
+            found = next(s for s in cur if s["id"] == part)
+            if idx == len(dotted.split(".")) - 1:
+                return found
+            cur = found["steps"]
+        raise AssertionError(dotted)
+
+    assert _step("activity_guxiu_mixia", "members_join")["delay_between_members"] == [0.8, 1.5]
+    assert _step("activity_guxiu_mixia", "wait_box_open")["poll_interval_seconds"] == 0.5
+    assert _step("activity_guxiu_mixia", "share_loot")["delay_between_members"] == [0.5, 1.2]
+
+    assert _step("dungeon_yuejing_night", "members_join")["delay_between_members"] == [0.8, 1.5]
+    assert _step("dungeon_yuejing_night", "visit_loop.send_visit")["delay_between_members"] == [0.6, 1.2]
+    assert _step("dungeon_yuejing_night", "send_palace_challenge")["delay_between_members"] == [0.6, 1.2]
+    assert _step("dungeon_yuejing_night", "boss_loop.send_boss_action")["delay_between_members"] == [0.6, 1.2]
+
+    assert _step("dungeon_cangkun_dongfu", "members_join")["delay_between_members"] == [0.8, 1.5]
+    assert _step("dungeon_cangkun_dongfu", "act4_core_vote")["delay_between_members"] == [0.6, 1.2]
+    assert _step("dungeon_cangkun_dongfu", "act4_rest_vote")["delay_between_members"] == [0.6, 1.2]
+
+    assert _step("dungeon_tianlan_caoyuan", "members_join")["delay_between_members"] == [0.8, 1.5]
+    assert _step("dungeon_tianlan_caoyuan", "shrine_loop.vote_shrine")["delay_between_members"] == [0.6, 1.2]
+    assert _step("dungeon_tianlan_caoyuan", "beast_loop.members_beast_action")["delay_between_members"] == [0.6, 1.2]
+    assert _step("dungeon_tianlan_caoyuan", "beast_loop.party_beast_action")["delay_between_members"] == [0.6, 1.2]
+
+    assert _step("dungeon_luoyun_mipu", "members_join")["delay_between_members"] == [0.8, 1.5]
+    for code in (
+        "dungeon_xutiandian",
+        "dungeon_xiaojigong",
+        "dungeon_kunwushan",
+        "dungeon_zhuimogu",
+        "dungeon_xueseshilian",
+    ):
+        assert _step(code, "members_join")["delay_between_members"] == [0.8, 1.5]
 

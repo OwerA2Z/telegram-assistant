@@ -198,7 +198,7 @@
           "target_role": "members",
           "execution_mode": "sequential",
           "command": ".加入副本 {{ctx.room_id}}",
-          "delay_between_members": [2.5, 5.0],
+          "delay_between_members": [0.8, 1.5],
           "wait_reply": {
             "timeout_seconds": 12,
             "poll_interval_seconds": 1.0,
@@ -299,7 +299,7 @@
           "target_role": "members",
           "execution_mode": "sequential",
           "command": ".加入小极宫 {{ctx.room_id}}",
-          "delay_between_members": [2.5, 5.0],
+          "delay_between_members": [0.8, 1.5],
           "wait_reply": {
             "timeout_seconds": 12,
             "poll_interval_seconds": 1.0,
@@ -400,7 +400,7 @@
           "target_role": "members",
           "execution_mode": "sequential",
           "command": ".加入昆吾山 {{ctx.room_id}}",
-          "delay_between_members": [2.5, 5.0],
+          "delay_between_members": [0.8, 1.5],
           "wait_reply": {
             "timeout_seconds": 12,
             "poll_interval_seconds": 1.0,
@@ -501,7 +501,7 @@
           "target_role": "members",
           "execution_mode": "sequential",
           "command": ".加入坠魔谷 {{ctx.room_id}}",
-          "delay_between_members": [2.5, 5.0],
+          "delay_between_members": [0.8, 1.5],
           "wait_reply": {
             "timeout_seconds": 12,
             "poll_interval_seconds": 1.0,
@@ -602,7 +602,7 @@
           "target_role": "members",
           "execution_mode": "sequential",
           "command": ".加入血色试炼 {{ctx.room_id}}",
-          "delay_between_members": [2.0, 4.5],
+          "delay_between_members": [0.8, 1.5],
           "wait_reply": {
             "timeout_seconds": 12,
             "poll_interval_seconds": 1.0,
@@ -719,7 +719,7 @@
           "target_role": "members",
           "execution_mode": "sequential",
           "command": ".同往",
-          "delay_between_members": [1.5, 3.0],
+          "delay_between_members": [0.8, 1.5],
           "min_success": 2,
           "append_success_accounts_to": "party_all",
           "wait_reply": {
@@ -908,7 +908,7 @@
               "target_group": "party_all",
               "execution_mode": "sequential",
               "require_all_targets": true,
-              "delay_between_members": [1.5, 2.5],
+              "delay_between_members": [0.6, 1.2],
               "command": ".查访 {{ctx.visit_target}}",
               "wait_reply": {
                 "timeout_seconds": 30,
@@ -1046,7 +1046,7 @@
           "target_group": "party_all",
           "execution_mode": "sequential",
           "require_all_targets": true,
-          "delay_between_members": [1.5, 2.5],
+          "delay_between_members": [0.6, 1.2],
           "command": ".迎战 {{assign.palace_target}}",
           "wait_reply": {
             "timeout_seconds": 30,
@@ -1360,7 +1360,7 @@
               "target_group": "party_all",
               "execution_mode": "sequential",
               "require_all_targets": true,
-              "delay_between_members": [1.5, 2.5],
+              "delay_between_members": [0.6, 1.2],
               "command": "{{ctx.boss_action}}",
               "wait_reply": {
                 "timeout_seconds": 30,
@@ -1628,7 +1628,7 @@
           "target_role": "members",
           "execution_mode": "sequential",
           "command": ".共探秘匣",
-          "delay_between_members": [2.0, 4.5],
+          "delay_between_members": [0.8, 1.5],
           "min_success": 2,
           "append_success_accounts_to": "active_players",
           "wait_reply": {
@@ -1697,7 +1697,7 @@
           "mode": "bot_keyword_or_timeout",
           "observer_role": "leader",
           "duration_seconds": 30,
-          "poll_interval_seconds": 1.0,
+          "poll_interval_seconds": 0.5,
           "cursor_mode": "continue",
           "ignore_replies_to_others": true,
           "keywords": ["禁制轰然开启", "禁制轰开", "秘匣已开", "开启分宝"],
@@ -1715,7 +1715,7 @@
           "target_group": "active_players",
           "execution_mode": "sequential",
           "command": ".分宝",
-          "delay_between_members": [2.0, 4.0],
+          "delay_between_members": [0.5, 1.2],
           "require_all_targets": true,
           "deadline_window": "share_loot_window",
           "batch_timeout_seconds": 45,
@@ -1749,7 +1749,7 @@
     {
       "code": "activity_chuhai_lieyao",
       "name": "出海猎妖（2-5人3日猎妖船）",
-      "description": "通用可编辑示例模板：2-5人 .出海猎妖 -> .登船 -> .起锚（集结失败 .散船）-> 3日循环（30秒内全员 .航向，45秒内特殊征兆全员 .护船，常规征兆船长 .探路并按结果映射队员发 .探路/.出手/.护船）-> 等待返航。可配置 vars.boat_marker 做本船归属防串船；无间隔5人3日峰值36条，建议在后台「系统设置 → 发送限流」实时调整单群限流>=40（或设为 0 不限）、全局限流>=40，保存即时生效免重启（若用25/60s须确认真实批间间隔>=60s）。",
+      "description": "通用可编辑示例模板：2-5人 .出海猎妖 -> .登船 -> .起锚（集结失败 .散船）-> 3日循环（30秒内全员 .航向，45秒内特殊征兆全员 .护船，常规征兆船长 .探路并按结果映射全员含开船号发 .探路/.出手/.护船）-> 等待返航。可配置 vars.boat_marker 做本船归属防串船；无间隔5人3日峰值39条、船长单账号峰值11条，建议在后台「系统设置 → 发送限流」实时调整单群限流>=40（或设为 0 不限）、全局限流>=40、单账号限流>=12（默认15），保存即时生效免重启（若用25/60s须确认真实批间间隔>=60s）。",
       "trigger_type": "manual",
       "quota_period": "weekly",
       "quota_max_runs": 5,
@@ -1811,7 +1811,7 @@
           "target_role": "members",
           "execution_mode": "sequential",
           "command": ".登船",
-          "delay_between_members": [2.0, 4.5],
+          "delay_between_members": [0.8, 1.5],
           "min_success": 1,
           "save_success_accounts_to": "crew_members",
           "append_success_accounts_to": "crew_all",
@@ -1864,7 +1864,7 @@
               "mode": "bot_keyword_or_timeout",
               "observer_role": "leader",
               "duration_seconds": 90,
-              "poll_interval_seconds": 1.0,
+              "poll_interval_seconds": 0.5,
               "cursor_mode": "continue",
               "ignore_replies_to_others": true,
               "ownership_match": "{{vars.boat_marker}}",
@@ -1888,7 +1888,7 @@
               "target_group": "crew_all",
               "execution_mode": "sequential",
               "command": ".航向 {{vars.sea_area}}",
-              "delay_between_members": [1.2, 2.5],
+              "delay_between_members": [0.3, 0.8],
               "require_all_targets": true,
               "deadline_window": "sea_window",
               "batch_timeout_seconds": 30,
@@ -1915,7 +1915,7 @@
               "mode": "bot_keyword_or_timeout",
               "observer_role": "leader",
               "duration_seconds": 90,
-              "poll_interval_seconds": 1.0,
+              "poll_interval_seconds": 0.5,
               "cursor_mode": "continue",
               "ignore_replies_to_others": true,
               "ownership_match": "{{vars.boat_marker}}",
@@ -1945,7 +1945,7 @@
               "target_group": "crew_all",
               "execution_mode": "sequential",
               "command": ".护船",
-              "delay_between_members": [1.5, 3.0],
+              "delay_between_members": [0.4, 1.0],
               "require_all_targets": true,
               "deadline_window": "omen_window",
               "batch_timeout_seconds": 45,
@@ -2032,10 +2032,10 @@
                   { "var": "ctx.omen_text", "op": "not_contains", "value": "罗盘乱转，船底传来闷响" }
                 ]
               },
-              "target_group": "crew_members",
+              "target_group": "crew_all",
               "execution_mode": "sequential",
               "command": "{{ctx.member_action}}",
-              "delay_between_members": [1.5, 3.0],
+              "delay_between_members": [0.4, 1.0],
               "require_all_targets": true,
               "deadline_window": "omen_window",
               "batch_timeout_seconds": 45,
@@ -2805,8 +2805,8 @@
           "execution_mode": "sequential",
           "require_all_targets": true,
           "delay_between_members": [
-            1.5,
-            3.0
+            0.8,
+            1.5
           ],
           "command": ".加入苍坤洞府 {{ctx.room_id}}",
           "append_success_accounts_to": "party_all",
@@ -3026,8 +3026,8 @@
           "execution_mode": "sequential",
           "require_all_targets": true,
           "delay_between_members": [
-            1.5,
-            2.5
+            0.6,
+            1.2
           ],
           "command": ".苍坤抉择 {{vars.act4_choice}}",
           "wait_reply": {
@@ -3075,8 +3075,8 @@
           "execution_mode": "sequential",
           "require_all_targets": true,
           "delay_between_members": [
-            1.5,
-            2.5
+            0.6,
+            1.2
           ],
           "command": ".苍坤抉择 {{vars.act4_choice}}",
           "wait_reply": {
@@ -3350,8 +3350,8 @@
           "execution_mode": "sequential",
           "min_success": 1,
           "delay_between_members": [
-            1.5,
-            3.0
+            0.8,
+            1.5
           ],
           "command": ".同行",
           "save_success_accounts_to": "joined_members",
@@ -3613,8 +3613,8 @@
               "execution_mode": "sequential",
               "require_all_targets": true,
               "delay_between_members": [
-                1.5,
-                2.5
+                0.6,
+                1.2
               ],
               "command": "{{ctx.shrine_vote_cmd}}",
               "deadline_window": "shrine_window",
@@ -3930,8 +3930,8 @@
               "execution_mode": "sequential",
               "require_all_targets": true,
               "delay_between_members": [
-                1.5,
-                2.5
+                0.6,
+                1.2
               ],
               "command": "{{ctx.beast_action}}",
               "deadline_window": "beast_window",
@@ -3995,8 +3995,8 @@
               "execution_mode": "sequential",
               "require_all_targets": true,
               "delay_between_members": [
-                1.5,
-                2.5
+                0.6,
+                1.2
               ],
               "command": "{{ctx.beast_action}}",
               "deadline_window": "beast_window",
@@ -4206,8 +4206,8 @@
           "min_success": 2,
           "require_all_targets": false,
           "delay_between_members": [
-            1.5,
-            3.0
+            0.8,
+            1.5
           ],
           "command": ".加入落云秘圃 {{ctx.room_id}}",
           "save_success_accounts_to": "joined_members",
